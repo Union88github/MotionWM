@@ -457,15 +457,18 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
         }
     );
     // Windows refuses every change to the window of an administrator, so no rule can manage it.
-    assert_eq!(
-        custom.evaluate(&WindowIdentity {
+    for process_inaccessible in [false, true] {
+        let id = WindowIdentity {
             process_name: "ElevatedTool".to_owned(),
+            process_inaccessible,
             out_of_reach: true,
             is_resizable: true,
             ..Default::default()
-        }),
-        WindowRuleAction::Ignore
-    );
+        };
+        let decision = custom.decide(&id);
+        assert_eq!(decision.action, WindowRuleAction::Ignore);
+        assert_eq!(decision.reason, "runs as administrator");
+    }
     assert_eq!(
         custom.evaluate(&WindowIdentity {
             process_name: "VALORANT-Win64-Shipping".to_owned(),

@@ -2,13 +2,17 @@
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
 };
 use windows::core::Result;
 
@@ -24,6 +28,19 @@ impl Win32Backend {
             level_of(HANDLE(process.as_raw_handle()))
         });
         is_above(level_of(unsafe { GetCurrentProcess() }), level)
+    }
+
+    /// Whether Windows denies a change to this window. The change itself does nothing.
+    pub(super) fn refuses_changes(hwnd: isize) -> bool {
+        let nothing = SWP_ASYNCWINDOWPOS
+            | SWP_NOACTIVATE
+            | SWP_NOMOVE
+            | SWP_NOOWNERZORDER
+            | SWP_NOSENDCHANGING
+            | SWP_NOSIZE
+            | SWP_NOZORDER;
+        unsafe { SetWindowPos(HWND(hwnd as *mut _), None, 0, 0, 0, 0, nothing) }
+            .is_err_and(|err| err.code() == ERROR_ACCESS_DENIED.to_hresult())
     }
 }
 
@@ -76,5 +93,27 @@ mod tests {
         assert!(!is_above(Ok(high), Ok(medium)));
         assert!(!is_above(Ok(high), Ok(high)));
         assert!(is_above(Ok(medium), Err(ERROR_ACCESS_DENIED.into())));
+    }
+
+    #[test]
+    fn a_window_with_the_same_rights_takes_changes() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        let (class, name) = (w!("STATIC"), w!(""));
+        let style = WINDOW_EX_STYLE(0);
+        let window = unsafe {
+            CreateWindowExW(
+                style, class, name, WS_POPUP, 0, 0, 9, 9, None, None, None, None,
+            )
+        }
+        .unwrap();
+        let hwnd = window.0 as isize;
+        assert!(!Win32Backend::refuses_changes(hwnd));
+        unsafe { DestroyWindow(window) }.unwrap();
+        // It is gone, which is something else than denied.
+        assert!(!Win32Backend::refuses_changes(hwnd));
     }
 }
