@@ -1,7 +1,7 @@
 //! Persistent per-window GPU texture pool and resource lifetime manager.
 //!
 //! Enforces strict GPU texture ownership invariants:
-//! - Immutable while displayed (`Rc::strong_count == 1` required before in-place reuse).
+//! - Immutable. A newer picture of the same size takes the place of the old one.
 //! - Last-known-good snapshots are never overwritten by incomplete/rejected frames.
 //! - Stale captures from obsolete animation generations are rejected.
 //! - Priority-aware LRU eviction protects currently displayed and visible windows
@@ -176,7 +176,7 @@ pub struct TexturePoolStats {
     pub hits: u64,
     pub misses: u64,
     pub uploads: u64,
-    pub surface_reuses: u64,
+    pub replacements: u64,
     pub fresh_allocs: u64,
     pub rejected_incomplete: u64,
     pub rejected_stale_gen: u64,
@@ -197,6 +197,8 @@ struct WindowPoolState<T> {
     dominant_bg_bgra: Option<[u8; 4]>,
     edge_bands: Option<SafeEdgeBands>,
     baseline_edge_density: f32,
+    is_opaque: bool,
+    page_alpha: u8,
     variants: Vec<WindowSlot<T>>,
     /// Sizes whose picture had to go, newest last. Only the diagnostics want to know.
     lost: Vec<((u32, u32), CacheEvictReason)>,
@@ -213,6 +215,8 @@ impl<T> Default for WindowPoolState<T> {
             dominant_bg_bgra: None,
             edge_bands: None,
             baseline_edge_density: 0.0,
+            is_opaque: false,
+            page_alpha: u8::MAX,
             variants: Vec::new(),
             lost: Vec::new(),
         }
@@ -435,6 +439,21 @@ impl<T> TexturePoolCore<T> {
         self.windows.get(&window).map_or((None, None, 0.0), |st| {
             (st.dominant_bg_bgra, st.edge_bands, st.baseline_edge_density)
         })
+    }
+
+    pub fn is_opaque(&self, window: WindowId) -> bool {
+        self.windows.get(&window).is_some_and(|st| st.is_opaque)
+    }
+
+    pub fn page_alpha(&self, window: WindowId) -> u8 {
+        self.windows
+            .get(&window)
+            .map_or(u8::MAX, |st| st.page_alpha)
+    }
+
+    pub fn note_opaque(&mut self, window: WindowId, is_opaque: bool, page_alpha: u8) {
+        let st = self.windows.entry(window).or_default();
+        (st.is_opaque, st.page_alpha) = (is_opaque, page_alpha);
     }
 
     /// Releases all GPU resources (e.g. on D3D11 device loss or display hotplug).
@@ -773,16 +792,15 @@ impl<T> TexturePoolCore<T> {
         }
     }
 
-    /// Finds an exact-size existing buffer for `(window, width, height, scale)` that is NOT
-    /// actively referenced (`can_overwrite == true`), allowing zero-allocation GPU reuse.
-    pub fn find_reusable_mut(
+    /// Finds the entry of a window for exactly this size and scale whose picture can go
+    /// (`can_replace == true`), so that a newer one takes its place.
+    pub fn find_replaceable_mut(
         &mut self,
         window: WindowId,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         scale: SnapshotScale,
         generation: u64,
-        can_overwrite: impl Fn(&T) -> bool,
+        can_replace: impl Fn(&GpuTextureMeta, &T) -> bool,
     ) -> Option<(&mut GpuTextureMeta, &mut T)> {
         let st = self.windows.get_mut(&window)?;
         if generation < st.min_generation {
@@ -790,9 +808,10 @@ impl<T> TexturePoolCore<T> {
             return None;
         }
         let idx = st.variants.iter().position(|slot| {
-            slot.meta.matches_exact_surface(width, height, scale) && can_overwrite(&slot.payload)
+            slot.meta.matches_exact_surface(width, height, scale)
+                && can_replace(&slot.meta, &slot.payload)
         })?;
-        self.stats.surface_reuses = self.stats.surface_reuses.saturating_add(1);
+        self.stats.replacements = self.stats.replacements.saturating_add(1);
         self.stats.uploads = self.stats.uploads.saturating_add(1);
         let slot = &mut st.variants[idx];
         Some((&mut slot.meta, &mut slot.payload))
@@ -965,11 +984,15 @@ fn newest_valid_index<T>(variants: &[WindowSlot<T>]) -> Option<usize> {
 }
 
 #[cfg(windows)]
+mod stock;
+#[cfg(windows)]
 mod upload;
+#[cfg(windows)]
+pub(crate) use stock::Memory;
 #[cfg(windows)]
 pub(crate) use upload::bytes_per_pixel;
 #[cfg(windows)]
-pub use upload::{GpuSnapshotHandle, GpuTexturePool};
+pub use upload::{GpuSnapshotHandle, GpuTexturePool, Upload};
 
 #[cfg(test)]
 mod tests;

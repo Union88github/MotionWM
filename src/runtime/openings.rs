@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::sync::mpsc::TryRecvError;
 
 use super::*;
+use crate::layout::TilePlacement;
 use crate::win32::DiscoveredWindow;
 
 /// The overlay waits this long for a new window to show up.
@@ -21,6 +22,8 @@ const OPEN_MS: u64 = 1_000;
 const GIVE_UP_MS: u64 = 60_000;
 /// An app that is still starting can take a while to answer.
 const ANSWER_MS: u32 = 800;
+/// Each of them takes a part of a millisecond, whenever the command key goes down.
+const MOST_AWAY: usize = 12;
 
 struct Opening {
     fingerprint: HandleFingerprint,
@@ -204,6 +207,64 @@ impl LiveSession {
         self.openings.windows.insert(hwnd, opening);
     }
 
+    /// The windows that one sees in their tiles on a display. `None` if one fills it.
+    fn resting_tiles(&self, monitor: usize) -> Option<Vec<(WindowId, isize, Rect)>> {
+        let model = self.controller.model();
+        let mut tiles = Vec::new();
+        model.collect_visible_placements(&mut tiles);
+        tiles.retain(|p| p.monitor == monitor);
+        let fills = |p: &TilePlacement| {
+            let mode = model.window(p.window).map(|w| w.mode);
+            matches!(mode, Some(WindowMode::NativeFullscreen { .. }))
+        };
+        if tiles.iter().any(fills) {
+            return None;
+        }
+        let tiles = tiles.iter().filter_map(|p| {
+            let hwnd = *self.windows.hwnd_by_win.get(&p.window)?;
+            Some((p.window, hwnd, p.rect))
+        });
+        Some(tiles.collect())
+    }
+
+    /// Something may move soon. It starts with the next frame if the overlays only have to
+    /// show up.
+    pub(super) fn get_ready(&mut self, now_ns: u64) {
+        let model = self.controller.model();
+        let focused = model.focused_window();
+        let displays = 0..model.monitor_count();
+        let areas: Vec<_> = displays
+            .filter_map(|m| Some((m, model.monitor_spec(m)?.work_rect)))
+            .collect();
+        for (monitor, area) in areas {
+            if !self.renderer.covers(area)
+                && let Some(windows) = self.resting_tiles(monitor)
+            {
+                let away = self.windows_away(monitor);
+                self.renderer
+                    .get_ready(area, &windows, &away, focused, now_ns);
+            }
+        }
+    }
+
+    /// The windows on the other workspaces of a display.
+    fn windows_away(&self, monitor: usize) -> Vec<(WindowId, isize)> {
+        let model = self.controller.model();
+        let active = model.active_workspace(monitor);
+        let is_away = |id: WindowId| {
+            model.window(id).is_some_and(|w| {
+                w.monitor == monitor
+                    && Some(w.workspace) != active
+                    && matches!(w.mode, WindowMode::Tiling | WindowMode::Floating { .. })
+            })
+        };
+        let all = self.windows.hwnd_by_win.iter();
+        all.filter(|(id, _)| is_away(**id))
+            .map(|(&id, &hwnd)| (id, hwnd))
+            .take(MOST_AWAY)
+            .collect()
+    }
+
     /// Puts an overlay above a display that looks like it.
     fn cover_display(&mut self, monitor: usize, now_ns: u64) -> bool {
         let model = self.controller.model();
@@ -214,21 +275,9 @@ impl LiveSession {
             return true;
         }
         let focused = model.focused_window();
-        let mut tiles = Vec::new();
-        model.collect_visible_placements(&mut tiles);
-        let windows: Vec<_> = tiles
-            .iter()
-            .filter(|p| p.monitor == monitor)
-            .filter_map(|p| {
-                let hwnd = *self.windows.hwnd_by_win.get(&p.window)?;
-                Some((p.window, hwnd, p.rect))
-            })
-            .collect();
-        let handles: Vec<_> = windows.iter().map(|w| w.1).collect();
-        // The overlay shows only the tiles. Anything else would disappear for a moment.
-        if Win32Backend::shows_others(area, &handles) {
+        let Some(windows) = self.resting_tiles(monitor) else {
             return false;
-        }
+        };
         if self.renderer.can_warm_cache() {
             // The motion starts sooner from pictures that are ready by then.
             let foreground = self.controller.backend().foreground_hwnd();
@@ -260,9 +309,8 @@ impl LiveSession {
                 .monitor
                 .and_then(|m| Some(self.controller.model().monitor_spec(m)?.work_rect))
         {
-            let focused = self.controller.model().focused_window();
             let until_ns = now_ns.saturating_add(TAKE_OVER_NS);
-            self.renderer.extend_stand_by(area, focused, until_ns);
+            self.renderer.extend_stand_by(area, until_ns);
         }
         let place = opening.own_place(win.rect)?;
         let is_paused = self.controller.model().is_paused();
@@ -421,192 +469,9 @@ impl LiveSession {
 
 #[cfg(test)]
 mod tests {
+    use super::test_session::*;
     use super::*;
-    use crate::rules::WindowRule;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HWNDPARENT, RegisterClassW,
-        SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, WINDOW_STYLE, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
-        WS_THICKFRAME,
-    };
-    use windows::core::w;
-
-    /// A window that its app has not shown yet. As a tool window, it is of no interest to
-    /// a manager that runs on this PC.
-    struct App(HWND);
-
-    impl App {
-        fn new(rect: Rect) -> Self {
-            Self::styled(rect, WS_OVERLAPPEDWINDOW)
-        }
-
-        /// One that draws its own title bar, or has none.
-        fn without_caption(rect: Rect) -> Self {
-            Self::styled(rect, WS_POPUP | WS_THICKFRAME)
-        }
-
-        fn styled(rect: Rect, style: WINDOW_STYLE) -> Self {
-            unsafe extern "system" fn proc(
-                hwnd: HWND,
-                msg: u32,
-                w: WPARAM,
-                l: LPARAM,
-            ) -> windows::Win32::Foundation::LRESULT {
-                unsafe { DefWindowProcW(hwnd, msg, w, l) }
-            }
-            let class = w!("MotionWMOpeningTest");
-            unsafe {
-                let module = GetModuleHandleW(None).unwrap();
-                RegisterClassW(&WNDCLASSW {
-                    lpfnWndProc: Some(proc),
-                    hInstance: module.into(),
-                    lpszClassName: class,
-                    ..Default::default()
-                });
-                Self(
-                    CreateWindowExW(
-                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                        class,
-                        w!("opening"),
-                        style,
-                        rect.x,
-                        rect.y,
-                        rect.width,
-                        rect.height,
-                        None,
-                        None,
-                        Some(module.into()),
-                        None,
-                    )
-                    .unwrap(),
-                )
-            }
-        }
-
-        fn id(&self) -> isize {
-            self.0.0 as isize
-        }
-
-        fn show(&self) {
-            let _ = unsafe { ShowWindow(self.0, SW_SHOWNOACTIVATE) };
-        }
-
-        fn rect(&self) -> Rect {
-            let backend = Win32Backend::new();
-            backend.extended_frame_bounds(self.id()).unwrap()
-        }
-    }
-
-    impl Drop for App {
-        fn drop(&mut self) {
-            let _ = unsafe { DestroyWindow(self.0) };
-        }
-    }
-
-    /// A session without hooks for a small part of the main display.
-    fn session(action: &str) -> LiveSession {
-        session_with(action, MotionConfig::default())
-    }
-
-    /// The same without any space around the tiles.
-    fn session_without_gaps() -> LiveSession {
-        let mut config = MotionConfig::default();
-        config.gaps.inner_logical_px = 0;
-        config.gaps.outer_logical_px = 0;
-        session_with("tile", config)
-    }
-
-    fn session_with(action: &str, mut config: MotionConfig) -> LiveSession {
-        config.motion.compositor_slides = true;
-        let config = Arc::new(config);
-        let gaps = config.gap_config();
-        let mut display = inspect_displays(gaps).unwrap().displays;
-        display.retain(|d| d.is_primary);
-        let work = display[0].work_rect;
-        let area = Rect::new(work.x + 80, work.y + 80, 900, 560);
-        (display[0].work_rect, display[0].monitor_rect) = (area, area);
-        let model = desktop_model(&display, &config).unwrap();
-        let origin = Instant::now();
-        let mut controller =
-            Controller::new(model, Win32Backend::new(), RecoveryJournal::in_memory());
-        controller.set_motion(config.motion);
-        LiveSession {
-            bars: Bars {
-                server: None,
-                child: None,
-                binding_mode: Default::default(),
-            },
-            windows: WindowRegistry::new(),
-            focus: FocusTracker::default(),
-            activity: Activity {
-                workspace_keys_applied: 0,
-                last_wm_tick: 0,
-                last_input: 0,
-                last_key_seq: 0,
-                command_key_seq: 0,
-                keys_before_command: 0,
-                took_over: false,
-                mouse_was_down: false,
-                looks_left: 0,
-                looked_at: origin,
-                cursor: None,
-                title_foreground: None,
-            },
-            pending_hides: PendingHides::default(),
-            openings: Openings::default(),
-            last_settle_poll: origin,
-            wincast_message: None,
-            pacer: CompositorPacer::spawn(|_| {}),
-            renderer: ActiveRenderer::new(&display, origin, &config, Arc::new(|| {})),
-            origin,
-            desktop: DesktopState::default(),
-            shutdown_flag: Default::default(),
-            controller,
-            config,
-            config_path: None,
-            rules: rules(action),
-        }
-    }
-
-    fn rules(action: &str) -> RuleEngine {
-        let rule =
-            format!("name = 'test'\nclass_equals = 'MotionWMOpeningTest'\naction = '{action}'");
-        let rule: WindowRule = toml::from_str(&rule).unwrap();
-        RuleEngine::with_builtin_defaults(vec![rule]).unwrap()
-    }
-
-    impl LiveSession {
-        fn now(&self) -> u64 {
-            self.origin.elapsed().as_nanos() as u64
-        }
-
-        fn area(&self) -> Rect {
-            self.controller.model().monitor_spec(0).unwrap().work_rect
-        }
-
-        /// Shows a window that its app has made before, and what the session makes of it.
-        fn opens(&mut self, app: &App) -> WindowMode {
-            app.show();
-            self.window_shown(app.id(), false, self.now());
-            let id = self.windows.by_hwnd[&app.id()].window_id;
-            self.controller.model().window(id).unwrap().mode
-        }
-
-        /// What the loop does about an overlay that is up.
-        fn turn_for(&mut self, ms: u64) {
-            let begun = Instant::now();
-            while begun.elapsed() < Duration::from_millis(ms) {
-                let now = self.now();
-                self.controller.for_each_preview(|area, timeline| {
-                    self.renderer.present_frame(timeline, now, area);
-                });
-                self.renderer.tick_post_slide_hold(now);
-                self.poll_openings(now);
-                thread::sleep(Duration::from_millis(4));
-            }
-        }
-    }
+    use crate::layout::Direction;
 
     #[test]
     fn a_new_window_gets_its_tile_and_an_overlay_before_it_shows() {
@@ -620,11 +485,9 @@ mod tests {
         assert_eq!(session.controller.model().all_windows().count(), 1);
 
         let second = App::new(own);
-        // Something else on this display would vanish behind the overlay.
-        let alone = !Win32Backend::shows_others(area, &[first.id()]);
         session.window_created(second.id(), session.now());
-        assert_eq!(session.renderer.covers(area), alone);
-        assert_eq!(session.openings.windows[&second.id()].still, alone);
+        assert!(session.renderer.covers(area));
+        assert!(session.openings.windows[&second.id()].still);
         let tile = second.rect();
         assert!(area.right() - tile.right() < 40 && tile.width < area.width / 2);
         assert_eq!(session.controller.model().all_windows().count(), 1);
@@ -641,13 +504,161 @@ mod tests {
     }
 
     #[test]
+    fn no_overlay_goes_above_a_game_or_a_video() {
+        let (_turn, mut session) = session_beside();
+        let area = session.area();
+        let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
+        let (tile, video) = (App::normal(place), App::normal(place));
+        for app in [&tile, &video] {
+            assert_eq!(session.opens(app), WindowMode::Tiling);
+        }
+        session.turn_for(900);
+        // The windows in front of all others, from the lowest to the highest.
+        let covers = |session: &mut LiveSession, front: &[&App]| {
+            for app in front {
+                app.come_to_front();
+            }
+            let new = App::new(place);
+            session.window_created(new.id(), session.now());
+            let covers = session.renderer.covers(area);
+            session.turn_for(500);
+            assert!(!session.renderer.covers(area));
+            covers
+        };
+        assert!(covers(&mut session, &[&video, &tile]));
+        let game = App::backdrop(area);
+        game.show();
+        assert!(
+            !covers(&mut session, &[&tile, &game]),
+            "MotionWM leaves it alone"
+        );
+        let pinned = App::new(place);
+        session.opens(&pinned);
+        session.turn_for(900);
+        assert!(
+            !covers(&mut session, &[&tile, &game]),
+            "a window that is always on top lies in front of it"
+        );
+        session.unmanage_window(pinned.id(), false, session.now());
+        drop(pinned);
+        session.turn_for(900);
+        let note = App::backdrop(Rect::new(area.x, area.y, 60, 60));
+        note.show();
+        assert!(
+            !covers(&mut session, &[&tile, &game, &note]),
+            "something small lies in front of it"
+        );
+        assert!(
+            covers(&mut session, &[&game, &tile]),
+            "it lies behind a tile"
+        );
+        let window = session.windows.by_hwnd[&video.id()].window_id;
+        let full = |active| ManagerCommand::SetNativeFullscreen { window, active };
+        video.bare_at(area);
+        session.execute_and_animate(full(true), session.now());
+        assert!(
+            !covers(&mut session, &[&tile, &video]),
+            "a tile in full screen"
+        );
+    }
+
+    /// Whether the tiles of a display could show up right now.
+    fn is_ready(session: &LiveSession, area: Rect) -> bool {
+        let ActiveRenderer::Hybrid { compositor, .. } = &session.renderer else {
+            return false;
+        };
+        compositor.is_ready(area)
+    }
+
+    #[test]
+    fn tiles_are_ready_for_a_command_until_something_changes() {
+        let (_turn, mut session) = session_beside();
+        let area = session.area();
+        let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
+        let (left, right) = (App::normal(place), App::normal(place));
+        for app in [&left, &right] {
+            assert_eq!(session.opens(app), WindowMode::Tiling);
+        }
+        session.turn_for(900);
+        left.come_to_front();
+        right.come_to_front();
+        let gets_ready = |session: &mut LiveSession| {
+            session.get_ready(session.now());
+            assert!(!session.renderer.covers(area), "nobody sees them yet");
+            is_ready(session, area)
+        };
+        assert!(!is_ready(&session, area));
+        assert!(gets_ready(&mut session));
+        let note = App::backdrop(Rect::new(area.x + 20, area.y + 20, 80, 80));
+        note.show();
+        note.come_to_front();
+        assert!(!is_ready(&session, area), "something lies above them");
+        assert!(gets_ready(&mut session));
+        note.move_to(Rect::new(area.x + 40, area.y + 20, 80, 80));
+        assert!(!is_ready(&session, area), "it has moved");
+        assert!(gets_ready(&mut session));
+        drop(note);
+        assert!(!is_ready(&session, area), "it has gone");
+        assert!(gets_ready(&mut session));
+        left.come_to_front();
+        assert!(!is_ready(&session, area), "another window lies in front");
+        assert!(gets_ready(&mut session));
+
+        // Whoever thinks about the second key for longer gets new ones with the next press.
+        let ActiveRenderer::Hybrid { compositor, .. } = &mut session.renderer else {
+            unreachable!();
+        };
+        let now = session.origin.elapsed().as_nanos() as u64;
+        compositor.empty_hidden_stages(now + 9_000_000_000);
+        assert!(compositor.is_ready(area) && !compositor.is_leaving());
+        compositor.empty_hidden_stages(now + 11_000_000_000);
+        assert!(!compositor.is_ready(area));
+        assert!(gets_ready(&mut session));
+    }
+
+    #[test]
+    fn only_the_display_where_something_moves_shows_its_tiles() {
+        let (_turn, mut session) = session_of_two();
+        let area = |session: &LiveSession, monitor| {
+            let spec = session.controller.model().monitor_spec(monitor);
+            spec.unwrap().work_rect
+        };
+        let areas = [0, 1].map(|monitor| area(&session, monitor));
+        let place = |area: Rect| Rect::new(area.x + 60, area.y + 100, 300, 260);
+        let apps = [areas[0], areas[0], areas[1]].map(|area| App::normal(place(area)));
+        for app in &apps {
+            assert_eq!(session.opens(app), WindowMode::Tiling);
+        }
+        let window = session.windows.by_hwnd[&apps[0].id()].window_id;
+        let model = session.controller.model_mut();
+        model.focus_window(window).unwrap();
+        let swap = |session: &mut LiveSession, direction| {
+            let swap = ManagerCommand::SwapDirection { direction };
+            session.execute_and_animate(swap, session.now());
+        };
+        // From here on, the user works on the first display.
+        swap(&mut session, Direction::Right);
+        // On a busy PC, the overlay needs longer to leave.
+        assert!((0..20).any(|_| {
+            session.turn_for(300);
+            session.get_ready(session.now());
+            areas.iter().all(|&area| is_ready(&session, area))
+        }));
+        swap(&mut session, Direction::Left);
+        assert!(session.renderer.covers(areas[0]));
+        assert!(!session.renderer.covers(areas[1]));
+        assert!(is_ready(&session, areas[1]));
+        session.turn_for(900);
+        assert!(!areas.iter().any(|&area| session.renderer.covers(area)));
+    }
+
+    #[test]
     fn the_overlay_does_not_wait_forever_for_a_window() {
         let mut session = session("tile");
         let area = session.area();
         let hidden = App::new(Rect::new(area.x + 200, area.y + 100, 420, 260));
-        let alone = !Win32Backend::shows_others(area, &[]);
         session.window_created(hidden.id(), session.now());
-        assert_eq!(session.renderer.covers(area), alone);
+        assert!(session.renderer.covers(area));
         session.turn_for(500);
         assert!(!session.renderer.covers(area));
         assert!(!session.openings.windows[&hidden.id()].still);
@@ -662,7 +673,7 @@ mod tests {
 
     #[test]
     fn a_window_that_fills_the_display_by_itself_gets_no_tile() {
-        let mut session = session_without_gaps();
+        let (_turn, mut session) = session_without_gaps();
         let area = session.area();
         let game = App::without_caption(area);
         let before = game.rect();
@@ -677,7 +688,7 @@ mod tests {
 
     #[test]
     fn a_window_that_fills_the_display_with_its_tile_is_a_tile() {
-        let mut session = session_without_gaps();
+        let (_turn, mut session) = session_without_gaps();
         let area = session.area();
         let app = App::without_caption(Rect::new(area.x + 200, area.y + 100, 420, 260));
         session.window_created(app.id(), session.now());
@@ -831,8 +842,7 @@ mod tests {
             session.window_created(dialog.id(), session.now());
             let tile = dialog.rect();
             assert!(tile.width > before.width && tile.height > before.height);
-            let owner = main.id();
-            unsafe { SetWindowLongPtrW(dialog.0, GWLP_HWNDPARENT, owner) };
+            dialog.belongs_to(&main);
             if is_centered {
                 let fingerprint = session.openings.windows[&dialog.id()].fingerprint;
                 let moved = Rect::new(tile.x + 60, tile.y - 20, tile.width, tile.height);

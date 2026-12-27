@@ -8,10 +8,10 @@ mod policy;
 mod visibility;
 pub(crate) use policy::{FocusPolicy, MotionIntent};
 
-use crate::commands::{CommandDispatcher, ManagerCommand};
+use crate::commands::{CommandDispatcher, DraggedEdges, ManagerCommand};
 use crate::config::MotionSection;
 use crate::lab::{LifecycleAction, PreviewLifecycle};
-use crate::layout::{Rect, TilePlacement, Visibility, WindowId};
+use crate::layout::{Direction, Rect, TilePlacement, Visibility, WindowId};
 use crate::model::{HandleFingerprint, ModelError, ModelTransition, WindowMode, WorkspaceModel};
 use crate::recovery::{RecoveryJournal, RecoveryReport};
 use crate::timeline::{MotionTimeline, Pose, TrackTarget, TransitionKind};
@@ -429,8 +429,11 @@ impl<B: PlatformBackend> Controller<B> {
             slide,
         } = intent;
         let busy = self.pace.take_busy();
-        let repeats = self.pace.take_repeats();
-        let resizes = matches!(command, ManagerCommand::Resize { .. });
+        let held = self.pace.take_held();
+        let resizes = matches!(
+            command,
+            ManagerCommand::Resize { .. } | ManagerCommand::DragEdges { .. }
+        );
         if !resizes {
             // This one starts from places that all windows have.
             self.forget_waiting(command);
@@ -454,7 +457,12 @@ impl<B: PlatformBackend> Controller<B> {
         } else {
             None
         };
+        let resized = release.and_then(|(window, frame)| {
+            let edges = self.dragged_edges(window, frame)?;
+            Some(ManagerCommand::DragEdges { window, edges })
+        });
         let command = match command {
+            _ if resized.is_some() => resized.unwrap_or(command),
             ManagerCommand::DropTile { x, y }
                 if !release.is_some_and(|(window, frame)| self.moved_tile(window, frame, x, y)) =>
             {
@@ -542,12 +550,15 @@ impl<B: PlatformBackend> Controller<B> {
             return Ok(transition);
         }
         if matches!(command, ManagerCommand::TogglePause) {
-            return self.catch_up(now_ns);
+            return self.catch_up(now_ns, prepare);
         }
 
         let now_ms = now_ns / 1_000_000;
         let kind = if slide.is_some() {
             TransitionKind::WorkspaceSwitch
+        } else if resized.is_some() && transition.before != transition.after {
+            // The neighbors have the whole way before them.
+            TransitionKind::ReflowOrSwap
         } else {
             classify_transition(command, &transition)
         };
@@ -574,7 +585,7 @@ impl<B: PlatformBackend> Controller<B> {
             0
         } else {
             let is_swap = kind == TransitionKind::ReflowOrSwap && is_position_swap(&transition);
-            pace::step_ms(self.timeline().duration_ms(kind, is_swap), repeats)
+            pace::step_ms(self.timeline().duration_ms(kind, is_swap), held)
         };
         // A stack switch replaces the occupant of a stationary slot. A captured
         // preview would show the hidden window at its old size and delay focus.
@@ -692,29 +703,16 @@ impl<B: PlatformBackend> Controller<B> {
                     }
                 }
             }
-            let preview = &mut self.previews[self.current];
-            let source_ids: Vec<_> = tracks.iter().map(|t| u64::from(t.window.0)).collect();
-            preview
-                .timeline
-                .start_timed(transition.generation, now_ns, kind, &tracks, duration_ms);
-            if repeats {
-                preview.timeline.start_softly();
-            }
-            if let Some(area) = home.and_then(|m| Some(self.model.monitor_spec(m)?.work_rect)) {
-                preview.timeline.set_home(area);
-            }
-            let _ = preview
-                .lifecycle
-                .start_or_retarget(now_ms, duration_ms, &source_ids);
-            prepare(
-                &mut preview.timeline,
-                &tracks,
-                kind,
-                transition.focused_window_after,
-            );
-            if !preview.timeline.is_active() {
-                preview.lifecycle.cancel();
-            }
+            let home = home.and_then(|m| Some(self.model.monitor_spec(m)?.work_rect));
+            let adjust = |timeline: &mut MotionTimeline| {
+                if held.is_some() {
+                    timeline.start_softly();
+                }
+                if let Some(area) = home {
+                    timeline.set_home(area);
+                }
+            };
+            self.start_motion(&transition, (kind, duration_ms), tracks, adjust, prepare);
         }
 
         let (should_focus, desktop) = FocusPolicy::after(command, &transition)
@@ -738,13 +736,54 @@ impl<B: PlatformBackend> Controller<B> {
         }
         placement?;
         self.show_late_windows(now_ns);
-        self.queue_hidden_tiles(&transition, now_ms, duration_ms);
+        // Only something that hides makes Chromium look at the window order again.
+        let mut changes = transition.visibility_changes.iter();
+        if changes.any(|c| c.after == Visibility::Hidden) {
+            self.queue_hidden_tiles(now_ms, duration_ms);
+        }
         Ok(transition)
     }
 
-    /// Puts every window where it belongs after a pause. The user may have moved some,
-    /// and others may have closed.
-    pub(crate) fn catch_up(&mut self, now_ns: u64) -> Result<ModelTransition, ControllerError> {
+    /// Starts the motion of `tracks` in the current preview.
+    fn start_motion(
+        &mut self,
+        transition: &ModelTransition,
+        (kind, duration_ms): (TransitionKind, u64),
+        mut tracks: Vec<TrackTarget>,
+        adjust: impl FnOnce(&mut MotionTimeline),
+        prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
+    ) {
+        // What comes last lies on top.
+        tracks.sort_by_key(|t| self.model.is_on_top(t.window));
+        let now_ns = transition.timestamp_ns;
+        let preview = &mut self.previews[self.current];
+        let source_ids: Vec<_> = tracks.iter().map(|t| u64::from(t.window.0)).collect();
+        preview
+            .timeline
+            .start_timed(transition.generation, now_ns, kind, &tracks, duration_ms);
+        preview.timeline.set_on_top(|id| self.model.is_on_top(id));
+        adjust(&mut preview.timeline);
+        let _ = preview
+            .lifecycle
+            .start_or_retarget(now_ns / 1_000_000, duration_ms, &source_ids);
+        prepare(
+            &mut preview.timeline,
+            &tracks,
+            kind,
+            transition.focused_window_after,
+        );
+        if !preview.timeline.is_active() {
+            preview.lifecycle.cancel();
+        }
+    }
+
+    /// Lets every window glide to where it belongs after a pause. The user may have moved
+    /// some, and others may have closed.
+    fn catch_up(
+        &mut self,
+        now_ns: u64,
+        prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
+    ) -> Result<ModelTransition, ControllerError> {
         let mut model = self.model.clone();
         let windows: Vec<_> = model.all_windows().copied().collect();
         for (win, fp) in windows.iter().filter_map(|w| Some((w, w.handle?))) {
@@ -754,7 +793,7 @@ impl<B: PlatformBackend> Controller<B> {
                 let _ = model.set_minimized(win.id, !was);
             }
         }
-        self.place_desktop(model, now_ns, false)
+        self.place_desktop(model, now_ns, false, prepare)
     }
 
     /// Shows a window that leaves the workspaces. It must not stay hidden, so a failure is
@@ -780,9 +819,71 @@ impl<B: PlatformBackend> Controller<B> {
         motion: MotionSection,
         now_ns: u64,
         restore_focus: bool,
-    ) -> Result<(), ControllerError> {
+        prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
+    ) -> Result<ModelTransition, ControllerError> {
         self.set_motion(motion);
-        self.place_desktop(model, now_ns, restore_focus).map(|_| ())
+        self.place_desktop(model, now_ns, restore_focus, prepare)
+    }
+
+    /// Where windows that the user sees are now, in the order of their `tiles`. The others,
+    /// which have none any more, come first.
+    fn places_on_screen(
+        &self,
+        model: &WorkspaceModel,
+        tiles: &[TilePlacement],
+    ) -> Vec<TilePlacement> {
+        let gone = model
+            .all_windows()
+            .filter(|w| !tiles.iter().any(|p| p.window == w.id))
+            .map(|w| TilePlacement {
+                window: w.id,
+                monitor: w.monitor,
+                workspace: w.workspace,
+                rect: Rect::default(),
+            });
+        let seen = |place: TilePlacement| {
+            let fp = model.window(place.window)?.handle?;
+            let screen = model.monitor_spec(place.monitor)?.monitor_rect;
+            let rect = self.backend.extended_frame_bounds(fp.hwnd)?;
+            let (x, y) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
+            let is_here = screen.overlaps(Rect::new(x, y, 1, 1));
+            let is_seen = self.backend.is_window_valid(fp)
+                && self.backend.is_uncloaked(fp.hwnd)
+                && !self.backend.is_window_hidden(fp.hwnd)
+                && !self.backend.is_window_minimized(fp.hwnd);
+            let rests = Self::bounds_match(place.rect, rect);
+            let rect = if rests { place.rect } else { rect };
+            (is_here && is_seen).then_some(TilePlacement { rect, ..place })
+        };
+        gone.chain(tiles.iter().copied()).filter_map(seen).collect()
+    }
+
+    /// Lets the windows glide to their places on displays that are the same as before.
+    fn glide(
+        &mut self,
+        transition: &ModelTransition,
+        prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
+    ) {
+        let kind = TransitionKind::ReflowOrSwap;
+        let duration_ms = self
+            .timeline()
+            .duration_ms(kind, is_position_swap(transition));
+        if duration_ms == 0 || self.model.is_paused() || self.model.dragging_window().is_some() {
+            return;
+        }
+        let mut tracks = reflow_tracks(transition, kind, None);
+        if self.previews[0].timeline.moves_workspaces() {
+            self.keep_hidden_windows(&mut tracks, transition);
+        }
+        tracks.retain(|track| {
+            let window = self.model.window(track.window);
+            !window
+                .and_then(|w| w.handle)
+                .is_some_and(|fp| self.hidden_by_app(fp))
+        });
+        if !tracks.is_empty() {
+            self.start_motion(transition, (kind, duration_ms), tracks, |_| {}, prepare);
+        }
     }
 
     fn place_desktop(
@@ -790,6 +891,7 @@ impl<B: PlatformBackend> Controller<B> {
         mut model: WorkspaceModel,
         now_ns: u64,
         restore_focus: bool,
+        prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
     ) -> Result<ModelTransition, ControllerError> {
         let mut after = Vec::new();
         let minima: Vec<_> = model
@@ -825,14 +927,25 @@ impl<B: PlatformBackend> Controller<B> {
                 });
             }
         }
-        let transition = ModelTransition {
+        // Windows itself moves windows around when a display changes.
+        let screens = |model: &WorkspaceModel| {
+            let specs = (0..model.monitor_count()).filter_map(|i| model.monitor_spec(i));
+            let screens = specs.map(|s| (s.id.clone(), s.monitor_rect, s.dpi));
+            screens.collect::<Vec<_>>()
+        };
+        let before = if screens(&self.model) == screens(&model) {
+            self.places_on_screen(&model, &after)
+        } else {
+            Vec::new()
+        };
+        let mut transition = ModelTransition {
             generation: model.bump_generation(),
             timestamp_ns: now_ns,
             focused_monitor_before: self.model.focused_monitor(),
             focused_monitor_after: model.focused_monitor(),
             focused_window_before: self.model.focused_window(),
             focused_window_after: model.focused_window(),
-            before: Vec::new(),
+            before,
             after,
             visibility_changes: changes,
             reflow_suppressed_by_drag: false,
@@ -854,6 +967,11 @@ impl<B: PlatformBackend> Controller<B> {
         self.set_motion(motion);
         self.model = model;
         self.last_command_generation = transition.generation;
+        if !transition.before.is_empty() {
+            self.glide(&transition, prepare);
+        }
+        // Each window gets its place again, also one that Windows did not put there before.
+        transition.before.clear();
         self.apply_placement(
             &transition,
             TransitionKind::WorkspaceSwitch,
@@ -869,6 +987,10 @@ impl<B: PlatformBackend> Controller<B> {
                 target.transferred = true;
             }
         }
+        self.show_late_windows(now_ns);
+        let motion_ms = self.timeline().scheduled_end_ms();
+        let motion_ms = motion_ms.map_or(0, |end| end.saturating_sub(now_ns / 1_000_000));
+        self.queue_hidden_tiles(now_ns / 1_000_000, motion_ms);
         Ok(transition)
     }
 
@@ -1443,6 +1565,38 @@ impl<B: PlatformBackend> Controller<B> {
         }
     }
 
+    /// Where the window was when the user began to drag it, if that is longer ago.
+    pub fn set_drag_start(&mut self, frame: Rect) {
+        if self.model.dragging_window().is_some() {
+            self.drag_start = Some(frame);
+        }
+    }
+
+    /// The sides of a tile that the user has moved, if they have resized its window.
+    fn dragged_edges(&self, window: WindowId, frame: Rect) -> Option<DraggedEdges> {
+        let start = self.drag_start?;
+        let managed = self.model.window(window)?;
+        if self.model.is_paused() || managed.mode != WindowMode::Tiling {
+            return None;
+        }
+        let mut tiles = Vec::new();
+        self.model.collect_visible_placements(&mut tiles);
+        let tile = tiles.iter().find(|t| t.window == window)?.rect;
+        let pick = |sides: [Direction; 2]| {
+            let moved = sides.map(|side| frame.edge(side) - start.edge(side));
+            match moved.map(|px: i32| px.unsigned_abs() > SETTLE_TOLERANCE_PX) {
+                [true, false] => Ok(Some((sides[0], tile.edge(sides[0]) + moved[0]))),
+                [false, true] => Ok(Some((sides[1], tile.edge(sides[1]) + moved[1]))),
+                [false, false] => Ok(None),
+                // The whole window has moved.
+                [true, true] => Err(()),
+            }
+        };
+        let x = pick([Direction::Left, Direction::Right]).ok()?;
+        let y = pick([Direction::Up, Direction::Down]).ok()?;
+        (x.is_some() || y.is_some()).then_some([x, y])
+    }
+
     fn moved_tile(&self, window: WindowId, frame: Rect, x: i32, y: i32) -> bool {
         let Some(start) = self.drag_start else {
             return false;
@@ -1859,6 +2013,7 @@ fn reflow_tracks(
     {
         changed.push(before.monitor);
     }
+    // Windows itself fades a window out that closes, above everything else.
     let mut tracks: Vec<_> = transition
         .after
         .iter()
@@ -1883,20 +2038,6 @@ fn reflow_tracks(
             }
         })
         .collect();
-    if let Some(closed) = closing_window
-        && let Some(before) = transition.before.iter().find(|p| p.window == closed)
-        && changed.contains(&before.monitor)
-    {
-        tracks.insert(
-            0,
-            TrackTarget {
-                window: closed,
-                start: Pose::opaque(before.rect),
-                end: Pose::exit_popout(before.rect),
-                native_scale: false,
-            },
-        );
-    }
     // The presenter draws back to front. Keep the active tile above its
     // neighbors while they cross, regardless of its destination slot.
     if kind == TransitionKind::ReflowOrSwap
@@ -2000,9 +2141,9 @@ fn classify_transition(command: ManagerCommand, transition: &ModelTransition) ->
         }
         ManagerCommand::MoveAndFollow { .. } => TransitionKind::MoveAndFollow,
         ManagerCommand::OpenWindow { .. } => TransitionKind::Open,
-        ManagerCommand::Resize { .. } | ManagerCommand::EndUserDrag => {
-            TransitionKind::SmallAdjustment
-        }
+        ManagerCommand::Resize { .. }
+        | ManagerCommand::DragEdges { .. }
+        | ManagerCommand::EndUserDrag => TransitionKind::SmallAdjustment,
         _ => TransitionKind::ReflowOrSwap,
     }
 }

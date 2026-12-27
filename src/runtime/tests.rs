@@ -159,7 +159,13 @@ mod live {
     fn failed_install_commits_model_before_reporting_placement_error() {
         let (mut controller, next) = rejecting_desktop();
         assert!(matches!(
-            controller.install_desktop(next, MotionConfig::default().motion, 0, false),
+            controller.install_desktop(
+                next,
+                MotionConfig::default().motion,
+                0,
+                false,
+                |_, _, _, _| {}
+            ),
             Err(crate::controller::ControllerError::Platform(
                 PlatformError::AccessDenied(41)
             ))
@@ -177,7 +183,14 @@ mod live {
         let motion = MotionConfig::default().motion;
         assert!(
             desktop
-                .install(&mut controller, next, motion, 10_000_000, false)
+                .install(
+                    &mut controller,
+                    next,
+                    motion,
+                    10_000_000,
+                    false,
+                    |_, _, _, _| {}
+                )
                 .is_err()
         );
         assert!(desktop.placement_pending);
@@ -197,10 +210,21 @@ mod live {
         )
         .unwrap();
         let due = desktop.refresh_at.unwrap();
-        assert!(!desktop.take_due_refresh(due - 1, controller.model()));
-        assert!(desktop.take_due_refresh(due, controller.model()));
+        assert!(!desktop.take_due_refresh(due - 1, controller.model(), false));
+        // A motion that runs gets the time to end.
+        assert!(!desktop.take_due_refresh(due + 999, controller.model(), true));
+        assert!(desktop.is_refresh_due(due + 1000, controller.model(), true));
+        assert!(desktop.take_due_refresh(due, controller.model(), false));
+        let now_ns = due * 1_000_000;
         desktop
-            .install(&mut controller, retry, motion, due * 1_000_000, false)
+            .install(
+                &mut controller,
+                retry,
+                motion,
+                now_ns,
+                false,
+                |_, _, _, _| {},
+            )
             .unwrap();
         assert!(!desktop.placement_pending);
         assert_eq!(desktop.refresh_at, None);
@@ -210,6 +234,75 @@ mod live {
             controller.model().window(WindowId(1)).unwrap().mode,
             WindowMode::Fullscreen { .. }
         ));
+    }
+
+    #[test]
+    fn windows_glide_into_other_room_as_long_as_the_display_is_the_same() {
+        let desktop = |screen: Rect, room: Rect, outer_gap| {
+            let mut spec = empty_model().monitor_spec(0).unwrap().clone();
+            (spec.monitor_rect, spec.work_rect) = (screen, room);
+            spec.outer_gap_logical_px = outer_gap;
+            let mut model = WorkspaceModel::new(vec![spec], 0).unwrap();
+            model
+                .open_window(WindowId(1), Some(FP), None, None, None)
+                .unwrap();
+            model
+        };
+        let mut controller = rejecting_desktop().0;
+        controller.backend_mut().reject = false;
+        let start = Rect::new(30, 40, 500, 400);
+        controller.backend_mut().bounds = Some(start);
+        let mut now_ns = 0;
+        let mut install = |model: WorkspaceModel, motion| {
+            now_ns += 1_000_000_000;
+            let mut way = None;
+            let prepare = |timeline: &mut MotionTimeline, tracks: &[TrackTarget], kind, _| {
+                assert!(timeline.is_active() && kind == TransitionKind::ReflowOrSwap);
+                way = Some((tracks[0].start.rect, tracks[0].end.rect));
+            };
+            let placed = controller.install_desktop(model, motion, now_ns, false, prepare);
+            placed.unwrap();
+            assert_eq!(controller.has_active_previews(), way.is_some());
+            (way, controller.backend().bounds.unwrap())
+        };
+        let on = MotionConfig::default().motion;
+        let off = crate::config::MotionSection {
+            enabled: false,
+            ..on
+        };
+        let screen = Rect::new(0, 0, 1200, 800);
+        let below_bar = Rect::new(0, 60, 1200, 740);
+        let [all, less, tight] = [
+            screen.inset(8),
+            below_bar.inset(8),
+            Rect::new(4, 64, 1192, 732),
+        ];
+        assert_eq!(
+            install(desktop(screen, screen, 8), on),
+            (Some((start, all)), all)
+        );
+        // Nothing changes.
+        assert_eq!(install(desktop(screen, screen, 8), on), (None, all));
+        // A bar comes, and then the user wants other gaps.
+        let glides = |from, to| (Some((from, to)), to);
+        assert_eq!(
+            install(desktop(screen, below_bar, 8), on),
+            glides(all, less)
+        );
+        assert_eq!(
+            install(desktop(screen, below_bar, 4), on),
+            glides(less, tight)
+        );
+        // Windows moves everything itself when the display is another one.
+        let small = Rect::new(0, 0, 1000, 700);
+        let other = small.inset(8);
+        assert_eq!(install(desktop(small, small, 8), on), (None, other));
+        // Without animations, and while the user moves windows alone, they jump.
+        let room = Rect::new(0, 50, 1000, 650);
+        assert_eq!(install(desktop(small, room, 8), off), (None, room.inset(8)));
+        let mut paused = desktop(small, small, 8);
+        paused.set_paused(true);
+        assert_eq!(install(paused, on), (None, other));
     }
 
     /// Two displays with this much room for windows.
@@ -325,48 +418,10 @@ mod live {
     fn quiet_session(displays: Vec<DisplayInfo>, server: CompatWsServer) -> LiveSession {
         let mut config = MotionConfig::default();
         config.motion.renderer = Some(crate::config::RendererMode::Hybrid);
-        let origin = Instant::now();
-        let model = desktop_model(&displays, &config).unwrap();
-        LiveSession {
-            bars: Bars {
-                server: Some(server),
-                child: None,
-                binding_mode: ((false, None), None),
-            },
-            windows: WindowRegistry::new(),
-            focus: FocusTracker::default(),
-            activity: Activity {
-                workspace_keys_applied: 0,
-                last_wm_tick: 0,
-                last_input: 0,
-                last_key_seq: 0,
-                command_key_seq: 0,
-                keys_before_command: 0,
-                took_over: false,
-                mouse_was_down: false,
-                looks_left: 0,
-                looked_at: origin,
-                cursor: None,
-                title_foreground: None,
-            },
-            pending_hides: PendingHides::default(),
-            openings: Default::default(),
-            last_settle_poll: origin,
-            wincast_message: None,
-            pacer: CompositorPacer::spawn(|_| {}),
-            renderer: ActiveRenderer::new(&displays, origin, &config, Arc::new(|| {})),
-            origin,
-            desktop: DesktopState {
-                displays,
-                shell: Win32Backend::shell_window(),
-                ..Default::default()
-            },
-            shutdown_flag: Arc::default(),
-            controller: Controller::new(model, Win32Backend::new(), RecoveryJournal::in_memory()),
-            rules: RuleEngine::with_builtin_defaults(Vec::new()).unwrap(),
-            config: Arc::new(config),
-            config_path: None,
-        }
+        let rules = RuleEngine::with_builtin_defaults(Vec::new()).unwrap();
+        let mut session = test_session::bare(displays, config, rules);
+        session.bars.server = Some(server);
+        session
     }
 
     #[test]
@@ -466,6 +521,26 @@ mod live {
         session.config = Arc::new(other.clone());
         session.renderer = stand_in();
         assert_eq!(waits(&mut session, 11_000), None);
+    }
+
+    #[test]
+    fn nothing_moves_while_windows_has_its_animations_switched_off() {
+        use crate::config::RendererMode;
+        let displays = room(LEFT, MAIN);
+        let model = desktop_model(&displays, &MotionConfig::default()).unwrap();
+        let state = BarStateSnapshot::from_model(&model, false, &|_| None);
+        let server = CompatWsServer::start("127.0.0.1:0", state, None).unwrap();
+        let mut session = quiet_session(displays, server);
+        for (animates, mode) in [(false, RendererMode::Native), (true, RendererMode::Hybrid)] {
+            session.follow_animations(animates);
+            assert_eq!(session.renderer.mode(), mode);
+            assert_eq!(session.config.motion.is_on(), animates);
+            assert_eq!(session.config.motion.border_fade().is_zero(), !animates);
+        }
+        // Some want them anyway.
+        Arc::make_mut(&mut session.config).motion.follow_windows = false;
+        session.follow_animations(false);
+        assert_eq!(session.renderer.mode(), RendererMode::Hybrid);
     }
 
     #[test]

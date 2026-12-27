@@ -16,6 +16,8 @@ pub struct FrameLook {
     /// Windows draws neither border nor shadow around a fullscreen or region window.
     pub framed: bool,
     pub rounded: bool,
+    /// Palettes and other tool windows have smaller corners and a faint shadow.
+    pub small: bool,
     /// Windows with a dark title bar cast a stronger shadow.
     pub dark: bool,
     pub active: bool,
@@ -23,6 +25,8 @@ pub struct FrameLook {
     /// On an HDR display, how bright the window looks at its upper, lower left and lower
     /// right corners, in sixteenths of white.
     pub hdr_page: Option<[u8; 3]>,
+    /// One sees through the window, so it cannot hide a part of its shadow.
+    pub is_glass: bool,
 }
 
 impl FrameLook {
@@ -34,20 +38,21 @@ impl FrameLook {
         self.scale().round() as i32
     }
 
-    /// How far the content stays inside the tile, so that it ends below the border.
+    /// How far the content stays inside the tile, so that it ends below the border. It would
+    /// shine through one that is not opaque, so there it ends just before the next pixel.
     pub fn inset_px(self) -> f32 {
-        if self.framed {
-            self.border_px() as f32 / 2.0
-        } else {
-            0.0
+        match (self.framed, self.border_bgra[3]) {
+            (false, _) => 0.0,
+            (true, u8::MAX) => self.border_px() as f32 / 2.0,
+            (true, _) => self.border_px() as f32 - 0.25,
         }
     }
 
     pub fn radius_px(self) -> f32 {
-        if self.rounded && self.framed {
-            CORNER_LOGICAL_PX * self.scale()
-        } else {
-            0.0
+        match (self.rounded && self.framed, self.small) {
+            (false, _) => 0.0,
+            (true, false) => CORNER_LOGICAL_PX * self.scale(),
+            (true, true) => CORNER_LOGICAL_PX / 2.0 * self.scale(),
         }
     }
 }
@@ -94,6 +99,8 @@ fn frame_dpi(corner_px: i32) -> Option<u32> {
 const SMALL: f32 = 64.7;
 /// This much of a corner inside the window keeps its size.
 const KEPT: f32 = 9.5;
+/// The shadow ends before this distance from the window, in logical pixels.
+const REACH: f32 = 64.0;
 /// How many pixels are stretched. The shadow has fewer shades there.
 const SHADES: i32 = 64;
 
@@ -110,7 +117,7 @@ struct Blur {
 
 /// Fitted to the shadows of Windows 11 at 125 % and 175 %, around windows of many sizes, to
 /// within 1 % of white: one for a light from above, and one for the light all around.
-const fn blurs(dark: bool, active: bool) -> [Blur; 2] {
+const fn blurs(look: FrameLook) -> [Blur; 2] {
     const fn pair(above: f32, (around, sigma, spread): (f32, f32, f32)) -> [Blur; 2] {
         [
             Blur {
@@ -127,7 +134,16 @@ const fn blurs(dark: bool, active: bool) -> [Blur; 2] {
             },
         ]
     }
-    match (dark, active) {
+    if look.small {
+        let blur = Blur {
+            alpha: 0.107,
+            sigma: 4.85,
+            down: 9.8,
+            spread: -1.1,
+        };
+        return [blur, Blur { alpha: 0.0, ..blur }];
+    }
+    match (look.dark, look.active) {
         (false, false) => pair(0.187, (0.165, 7.3, -0.9)),
         (false, true) => pair(0.276, (0.221, 14.1, -0.4)),
         (true, false) => pair(0.362, (0.433, 7.6, -1.4)),
@@ -212,10 +228,15 @@ struct ShadowShape {
     scale: f32,
 }
 
+/// Whatever is this far to the right of a display casts no shadow on it.
+pub(crate) fn shadow_reach(dpi: u32) -> i32 {
+    (REACH * dpi as f32 / 96.0).ceil() as i32
+}
+
 impl ShadowShape {
     fn new(look: FrameLook) -> Self {
         Self {
-            blurs: blurs(look.dark, look.active),
+            blurs: blurs(look),
             scale: look.scale(),
         }
     }
@@ -324,16 +345,20 @@ pub use visuals::*;
 
 #[cfg(windows)]
 mod visuals {
+    use super::super::place::{Axis, Glide, Place};
     use super::*;
-    use crate::render::compositor::edge_fill::{Pixel, color_surface, light};
-    use crate::render::compositor::scheduler::win_sched;
+    use crate::render::compositor::edge_fill::{Pixel, light, paint_colors};
+    use crate::render::compositor::scheduler::win_sched::{self, Begin};
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::SlideTiming;
     use std::collections::HashMap;
     use std::rc::Rc;
     use windows::Win32::Graphics::DirectComposition::{
         DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionDesktopDevice,
-        IDCompositionScaleTransform, IDCompositionSurface, IDCompositionVisual2,
+        IDCompositionSurface, IDCompositionVisual2,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
     };
     use windows::core::Result;
 
@@ -370,7 +395,10 @@ mod visuals {
                 let px: Vec<Pixel> = (0..w * h)
                     .map(|i| paint((col, i % w), (row, i / w)))
                     .collect();
-                let surface = color_surface(gpu, device, &px, false, w as u32, h as u32)?;
+                let (w, h) = (w as u32, h as u32);
+                let (format, alpha) = (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED);
+                let surface = unsafe { device.CreateSurface(w, h, format, alpha)? };
+                paint_colors(gpu, &surface, &px, false, w)?;
                 slices.push(((col, row), surface));
             }
             Ok(Self {
@@ -387,6 +415,7 @@ mod visuals {
         ) -> Result<Self> {
             let shape = ShadowShape::new(look);
             let (across, down) = shape.ends();
+            let radius = look.radius_px();
             let columns = PARTS.map(|part| {
                 let spots = (0..across.len(part)).map(|i| across.spot(part, i, shape.scale));
                 spots.map(|x| shape.column(x)).collect::<Vec<_>>()
@@ -401,11 +430,16 @@ mod visuals {
                 (across, down),
                 around(),
                 |(col, x), (row, y)| {
+                    let inside = match look.is_glass {
+                        true => window_cover(across.depth(col, x), down.depth(row, y), radius),
+                        false => 0.0,
+                    };
                     let (x, y) = (
                         columns[col as usize][x as usize],
                         rows[row as usize][y as usize],
                     );
-                    Pixel::from((shape.alpha(x, y) * 255.0).round() as u8) << 24
+                    let alpha = shape.alpha(x, y) * (1.0 - inside);
+                    Pixel::from((alpha * 255.0).round() as u8) << 24
                 },
             )
         }
@@ -461,9 +495,10 @@ mod visuals {
                 run: 1,
             };
             Self::new(gpu, device, (ends, ends), parts, |(col, x), (row, y)| {
+                let [b, g, r, alpha] = look.border_bgra;
                 let share = share(ends.depth(col, x), ends.depth(row, y));
+                let share = share * f32::from(alpha) / 255.0;
                 let part = |v: u8| Pixel::from((f32::from(v) * share).round() as u8);
-                let [b, g, r, _] = look.border_bgra;
                 part(b) | part(g) << 8 | part(r) << 16 | part(255) << 24
             })
         }
@@ -504,14 +539,14 @@ mod visuals {
     /// Shadows and borders that were drawn before. A desktop has only a few.
     #[derive(Default)]
     pub struct FrameSkins {
-        shadows: HashMap<(u32, bool, bool), Rc<Skin>>,
+        shadows: HashMap<(u32, [bool; 5]), Rc<Skin>>,
         borders: HashMap<BorderKey, Rc<Skin>>,
         /// What borders share with pages of this brightness.
         shared: HashMap<(BorderKey, Option<u8>), Rc<Skin>>,
     }
 
-    /// What a border depends on: scale, round corners and color.
-    type BorderKey = (u32, bool, [u8; 4]);
+    /// What a border depends on: scale, round corners, small ones, and color.
+    type BorderKey = (u32, [bool; 2], [u8; 4]);
 
     /// The shadow of a window, its border, and the pixels that border and page share.
     struct Worn {
@@ -544,9 +579,12 @@ mod visuals {
             device: &IDCompositionDesktopDevice,
             look: FrameLook,
         ) -> Result<Worn> {
-            let key = (look.dpi, look.dark, look.active);
+            let round = [look.radius_px() > 0.0, look.small];
+            let is_cut = [look.is_glass, look.is_glass && round[0]];
+            let key = [look.dark, look.active, look.small, is_cut[0], is_cut[1]];
+            let key = (look.dpi, key);
             let shadow = drawn(&mut self.shadows, key, || Skin::shadow(gpu, device, look))?;
-            let key = (look.dpi, look.radius_px() > 0.0, look.border_bgra);
+            let key = (look.dpi, round, look.border_bgra);
             let border = drawn(&mut self.borders, key, || Skin::border(gpu, device, look))?;
             let mut shared = |corner: usize| {
                 let page = look.hdr_page.map(|page| page[corner]);
@@ -565,7 +603,7 @@ mod visuals {
     struct Slice {
         part: (Part, Part),
         visual: IDCompositionVisual2,
-        scale: IDCompositionScaleTransform,
+        place: Place,
     }
 
     /// The visuals that show one skin around a tile.
@@ -590,17 +628,15 @@ mod visuals {
             for part in parts {
                 unsafe {
                     let visual: IDCompositionVisual2 = device.CreateVisual()?;
-                    let scale = device.CreateScaleTransform()?;
-                    visual.SetTransform(&scale)?;
                     // Runs end hard at the corners. Filtering would blur that.
                     visual.SetBitmapInterpolationMode(
                         DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                     )?;
                     inner.AddVisual(&visual, false, None)?;
                     slices.push(Slice {
+                        place: Place::new(device, &visual)?,
                         part,
                         visual,
-                        scale,
                     });
                 }
             }
@@ -611,6 +647,13 @@ mod visuals {
                 slices,
                 skin: None,
             })
+        }
+
+        fn renew(&mut self, device: &IDCompositionDesktopDevice) -> Result<()> {
+            for slice in &mut self.slices {
+                slice.place = Place::new(device, &slice.visual)?;
+            }
+            Ok(())
         }
 
         fn show(&self, shown: bool) -> Result<()> {
@@ -646,7 +689,7 @@ mod visuals {
             device: &IDCompositionDesktopDevice,
             from: (f32, f32),
             to: (f32, f32),
-            curve: Option<(SlideTiming, i64)>,
+            curve: Option<(SlideTiming, Begin)>,
             framed: bool,
         ) -> Result<()> {
             let Some(skin) = &self.skin else {
@@ -656,46 +699,23 @@ mod visuals {
             let fits = |ends: Ends, len: f32| len >= 2.0 * ends.inside as f32;
             let size = (from.0.min(to.0), from.1.min(to.1));
             self.show(framed && fits(skin.across, size.0) && fits(skin.down, size.1))?;
-            let animation = |a: f32, b: f32| {
-                curve
-                    .filter(|_| a != b)
-                    .map(|(timing, begin)| {
-                        win_sched::create_curve_animation(device, timing, begin, a, b)
-                    })
-                    .transpose()
-            };
             // Three slices share every offset and every stretch.
             let axis = |ends: Ends, from: f32, to: f32| -> Result<_> {
                 let mut moves = Vec::with_capacity(PARTS.len());
                 for part in PARTS {
                     let (a, b) = (ends.place(part, from), ends.place(part, to));
-                    moves.push((animation(a.0, b.0)?, b.0, animation(a.1, b.1)?, b.1));
+                    let offset = Glide::new(device, curve, (a.0, b.0))?;
+                    moves.push((offset, Glide::new(device, curve, (a.1, b.1))?));
                 }
                 Ok(moves)
             };
             let columns = axis(skin.across, from.0, to.0)?;
             let rows = axis(skin.down, from.1, to.1)?;
             for slice in &self.slices {
-                let (x, x_end, wide, wide_end) = &columns[slice.part.0 as usize];
-                let (y, y_end, tall, tall_end) = &rows[slice.part.1 as usize];
-                unsafe {
-                    match x {
-                        Some(x) => slice.visual.SetOffsetX(x)?,
-                        None => slice.visual.SetOffsetX2(*x_end)?,
-                    }
-                    match y {
-                        Some(y) => slice.visual.SetOffsetY(y)?,
-                        None => slice.visual.SetOffsetY2(*y_end)?,
-                    }
-                    match wide {
-                        Some(wide) => slice.scale.SetScaleX(wide)?,
-                        None => slice.scale.SetScaleX2(*wide_end)?,
-                    }
-                    match tall {
-                        Some(tall) => slice.scale.SetScaleY(tall)?,
-                        None => slice.scale.SetScaleY2(*tall_end)?,
-                    }
-                }
+                let (x, width) = &columns[slice.part.0 as usize];
+                let (y, height) = &rows[slice.part.1 as usize];
+                slice.place.set(Axis::X, x, width)?;
+                slice.place.set(Axis::Y, y, height)?;
             }
             Ok(())
         }
@@ -762,6 +782,20 @@ mod visuals {
             Ok(())
         }
 
+        /// Prepares it for another motion, see [`Place`].
+        pub fn renew(&mut self, device: &IDCompositionDesktopDevice) -> Result<()> {
+            self.shadow.renew(device)?;
+            self.border.renew(device)?;
+            self.shared.renew(device)
+        }
+
+        #[cfg(test)]
+        pub fn places(&self) -> Vec<Place> {
+            let parts = [&self.shadow, &self.border, &self.shared];
+            let slices = parts.into_iter().flat_map(|part| &part.slices);
+            slices.map(|slice| slice.place.clone()).collect()
+        }
+
         pub fn place(&self, device: &IDCompositionDesktopDevice, size: (f32, f32)) -> Result<()> {
             let framed = self.look.is_some_and(|look| look.framed);
             self.shadow.place(device, size, size, None, framed)?;
@@ -776,7 +810,7 @@ mod visuals {
             &self,
             device: &IDCompositionDesktopDevice,
             (from, to): (f32, f32),
-            curve: Option<(SlideTiming, i64)>,
+            curve: Option<(SlideTiming, Begin)>,
         ) -> Result<()> {
             let curve = curve.filter(|_| from != to);
             let parts = [&self.shadow, &self.border, &self.shared].map(|part| &part.root);
@@ -803,9 +837,9 @@ mod visuals {
             from: (f32, f32),
             to: (f32, f32),
             timing: SlideTiming,
-            begin_qpc: i64,
+            begin: Begin,
         ) -> Result<()> {
-            let curve = Some((timing, begin_qpc));
+            let curve = Some((timing, begin));
             let framed = self.look.is_some_and(|look| look.framed);
             self.shadow.place(device, from, to, curve, framed)?;
             self.border.place(device, from, to, curve, framed)?;
@@ -824,10 +858,12 @@ mod tests {
             dpi,
             framed: true,
             rounded: true,
+            small: false,
             dark,
             active,
             border_bgra: [0xf8, 0xb8, 0xce, 0xff],
             hdr_page: None,
+            is_glass: false,
         }
     }
 
@@ -914,6 +950,7 @@ mod tests {
                 at(450, 699 + down.outside.1),
             ];
             assert!(rim.iter().all(|&a| a < 0.5), "{rim:?}");
+            assert!(across.outside.0 <= shadow_reach(dpi), "at {dpi} dpi");
             // The stretched shades go on where the corners end.
             let inside = across.inside;
             for (a, b) in [

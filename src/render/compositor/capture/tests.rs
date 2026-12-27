@@ -260,6 +260,7 @@ fn rapid_reversal_never_bypasses_mixed_dpi_stability_and_keeps_fast_native_path(
         pid: 20,
         old_width: 1354,
         old_height: 1736,
+        painted: None,
         target_width: 1408,
         target_height: 1736,
         not_before_ns: 0,
@@ -300,6 +301,7 @@ fn resting_reshape_recaptures_only_the_final_size_in_the_same_content_epoch() {
         pid: 20,
         old_width: 1354,
         old_height: 1736,
+        painted: None,
         target_width: 2729,
         target_height: 858,
         not_before_ns: 0,
@@ -322,13 +324,13 @@ fn resting_reshape_recaptures_only_the_final_size_in_the_same_content_epoch() {
         had_page: false,
     };
     let now = 700_000_000;
-    let idle = target.resting_after_reshape(now).unwrap();
+    let idle = target.resting(now).unwrap();
     assert_eq!((idle.old_width, idle.old_height), (2729, 858));
     assert_eq!(idle.content_epoch, 7);
     assert!(idle.cache_only && idle.generation == 0 && idle.deadline_ns > now);
-    assert!(idle.resting_after_reshape(now).is_none());
+    assert!(idle.resting(now).is_none());
     target.source_dpi = 120;
-    assert!(target.resting_after_reshape(now).is_none());
+    assert!(target.resting(now).is_none());
 }
 
 #[cfg(windows)]
@@ -342,6 +344,7 @@ fn monitor_deadline_honors_paired_reveal_tail_with_bounded_fallback() {
         pid: 20,
         old_width: 1354,
         old_height: 1736,
+        painted: None,
         target_width: 2729,
         target_height: 858,
         not_before_ns: 0,
@@ -393,6 +396,8 @@ fn same_frame_seq_provisional_and_ready_each_receive_own_texture() {
             owner: Arc::new(()),
             width: 200,
             height: 64,
+            is_opaque: false,
+            page_alpha: u8::MAX,
             frame_qpc_100ns: 2000,
             capture_scale: SnapshotScale {
                 dpi_x: 96,
@@ -465,6 +470,7 @@ fn mixed_dpi_target() -> CaptureTarget {
         pid: 20,
         old_width: 1354,
         old_height: 1736,
+        painted: None,
         target_width: 1408,
         target_height: 1736,
         not_before_ns: 0,
@@ -696,6 +702,8 @@ fn snapshot(gpu: &crate::render::d3d11::D3d11Context) -> ValidatedGpuFrame {
         owner: Arc::new(()),
         width: 100,
         height: 64,
+        is_opaque: false,
+        page_alpha: u8::MAX,
         frame_qpc_100ns: 1000,
         capture_scale: SnapshotScale {
             dpi_x: 96,
@@ -722,6 +730,8 @@ mod worker_tests {
         ActiveEntry, EntryPhase, Tracker, WarmPool, Worker, frame_pool_bytes,
     };
     use super::*;
+    use crate::render::win_capture::RoInitGuard;
+    use windows::Graphics::SizeInt32;
 
     fn replace_everything(shared: &CaptureShared) {
         let mut state = shared.commands();
@@ -784,6 +794,179 @@ mod worker_tests {
                 CaptureEvent::FrameReady { .. },
             ]
         ));
+    }
+
+    /// Follows its first capture until that has started or failed.
+    fn wait_for_capture<F: FnMut(CaptureEvent)>(worker: &mut Worker<'_, F>) {
+        let begun = Instant::now();
+        while matches!(
+            worker.active.first().map(|entry| &entry.tracker),
+            Some(Tracker::Opening(_))
+        ) {
+            assert!(begun.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+            worker.receive(0);
+        }
+    }
+
+    #[test]
+    fn a_window_that_nobody_can_capture_is_ready_once_it_has_its_size() {
+        let _ro = RoInitGuard::init();
+        let shared = test_shared();
+        let mut sink = |_| {};
+        let mut worker = Worker::new(Arc::clone(&shared), Instant::now(), None, &mut sink);
+        worker.active_batch_seq = shared.commands().batch_seq;
+        let gone = CaptureTarget {
+            hwnd: 0,
+            deadline_ns: u64::MAX,
+            ..mixed_dpi_target()
+        };
+        worker.apply_batch(WorkerCommandState {
+            replace_all: true,
+            targets: vec![gone],
+            ..Default::default()
+        });
+        assert!(matches!(worker.active[0].tracker, Tracker::Opening(_)));
+        wait_for_capture(&mut worker);
+        assert!(matches!(
+            worker.active[0].tracker,
+            Tracker::Fallback {
+                ticks_remaining: None
+            }
+        ));
+
+        // Without a command, only its picture would have been of use.
+        worker.apply_batch(WorkerCommandState {
+            replace_all: true,
+            warm_targets: vec![CaptureTarget {
+                cache_only: true,
+                ..gone
+            }],
+            ..Default::default()
+        });
+        assert_eq!(worker.active.len(), 1);
+        wait_for_capture(&mut worker);
+        assert!(worker.active.is_empty());
+    }
+
+    /// The next command is there sooner, and may leave the size of the window as it is.
+    #[test]
+    fn an_app_that_has_not_painted_yet_still_has_to_after_the_next_command() {
+        let shared = test_shared();
+        let mut sink = |_| {};
+        let mut worker = Worker::new(Arc::clone(&shared), Instant::now(), None, &mut sink);
+        worker.active_batch_seq = shared.commands().batch_seq;
+        let done = |reason| PollResult::Ready {
+            frame: Frame::default(),
+            capture_startup_us: None,
+            saw_transient: false,
+            saw_blank_pane: false,
+            newest_received_seq: 1,
+            reason,
+        };
+        let resize = |worker: &mut Worker<'_, _>, from: (i32, i32), to: (i32, i32)| {
+            let batch = WorkerCommandState {
+                replace_all: true,
+                targets: vec![CaptureTarget {
+                    hwnd: 0,
+                    old_width: from.0,
+                    old_height: from.1,
+                    target_width: to.0,
+                    target_height: to.1,
+                    deadline_ns: u64::MAX,
+                    ..mixed_dpi_target()
+                }],
+                ..Default::default()
+            };
+            worker.apply_batch(batch);
+            worker.active[0].target.grows_from()
+        };
+        assert_eq!(resize(&mut worker, (300, 200), (400, 200)), (300, 200));
+        assert_eq!(resize(&mut worker, (400, 200), (400, 200)), (300, 200));
+        assert_eq!(resize(&mut worker, (400, 200), (350, 260)), (300, 200));
+        // Nobody knows whether it has painted.
+        worker.handle_poll_result(0, 0, 0.0, done(HandoffReason::BoundsFallback));
+        assert_eq!(resize(&mut worker, (350, 260), (350, 260)), (300, 200));
+        worker.handle_poll_result(0, 0, 0.0, done(HandoffReason::ValidatedFrame));
+        assert_eq!(resize(&mut worker, (350, 260), (500, 260)), (350, 260));
+        // MotionWM has waited for as long as it can, and has seen nothing new.
+        worker.handle_poll_result(0, 0, 0.0, done(HandoffReason::StaticQuiescence));
+        assert_eq!(resize(&mut worker, (500, 260), (500, 260)), (350, 260));
+        let mut seen = done(HandoffReason::StaticQuiescence);
+        if let PollResult::Ready { frame, .. } = &mut seen {
+            frame.captured = Some(test_snapshot());
+        }
+        worker.handle_poll_result(0, 0, 0.0, seen);
+        assert_eq!(resize(&mut worker, (500, 260), (500, 260)), (500, 260));
+        worker.handle_poll_result(0, 0, 0.0, done(HandoffReason::ValidatedFrame));
+        // It was too early for that.
+        let target = worker.owing(CaptureTarget {
+            old_width: 350,
+            old_height: 260,
+            ..mixed_dpi_target()
+        });
+        worker.active.push(ActiveEntry {
+            target,
+            started_at: Instant::now(),
+            phase: EntryPhase::MonitoringUntilHandoff {
+                last_content_hash: 1,
+                confirmed_via_quiescence: false,
+            },
+            tracker: Tracker::Fallback {
+                ticks_remaining: None,
+            },
+        });
+        let revoked = PollResult::Revoked {
+            frame_seq: 2,
+            reason: RejectReason::UnpaintedAlpha,
+        };
+        worker.handle_poll_result(0, 0, 0.0, revoked);
+        assert_eq!(resize(&mut worker, (500, 260), (500, 260)), (350, 260));
+    }
+
+    #[test]
+    fn a_capture_that_starts_goes_on_for_the_next_command() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        let style = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP | WS_VISIBLE);
+        let (class, title) = (w!("STATIC"), w!("captured"));
+        let window = unsafe {
+            CreateWindowExW(
+                style.0, class, title, style.1, 0, 0, 80, 60, None, None, None, None,
+            )
+        }
+        .expect("window");
+        let _ro = RoInitGuard::init();
+        let shared = test_shared();
+        let mut sink = |_| {};
+        let mut worker = Worker::new(Arc::clone(&shared), Instant::now(), None, &mut sink);
+        let command = |width, submitted| WorkerCommandState {
+            replace_all: true,
+            submitted_100ns: Some(submitted),
+            targets: vec![CaptureTarget {
+                hwnd: window.0 as isize,
+                target_width: width,
+                target_height: 60,
+                deadline_ns: u64::MAX,
+                ..mixed_dpi_target()
+            }],
+            ..Default::default()
+        };
+        worker.apply_batch(command(80, 1));
+        worker.apply_batch(command(200, 2));
+        assert_eq!(worker.active.len(), 1);
+        assert!(matches!(worker.active[0].tracker, Tracker::Opening(_)));
+        wait_for_capture(&mut worker);
+        // A program with few rights captures nothing.
+        if let Tracker::Wgc(session) = &worker.active[0].tracker {
+            assert_eq!(session.capture.size.Width, 200);
+            assert_eq!(session.submitted_100ns, Some(2));
+        }
+        let _ = unsafe { DestroyWindow(window) };
     }
 
     #[test]
@@ -1301,6 +1484,35 @@ fn a_dark_page_is_shown_at_once_and_settles_without_a_strictly_valid_frame() {
 fn laid_out(width: i32, page_width: i32) -> Option<PageMap> {
     use crate::render::compositor::validation::page_tests::page;
     Some(page(width as u32 / 16, 60, page_width as u32 / 16))
+}
+
+/// Chromium can be done with the layout before it has drawn the part that is new.
+#[cfg(windows)]
+#[test]
+fn a_finished_page_is_shown_soon_after_a_frame_with_a_bare_part() {
+    use confirm::PollResult;
+    // So little is new that only the text tells the layouts apart, and nobody knows the old one.
+    let mut resize = Resize::new(1354, 1410);
+    (resize.target.source_dpi, resize.target.target_dpi) = (96, 96);
+    let mut bare = dark_page(1, laid_out(1410, 1410));
+    bare.analysis.has_bare_part = true;
+    for (ms, sample) in [(20, bare), (40, dark_page(2, laid_out(1410, 1410)))] {
+        let result = resize.frame(ms, sample);
+        assert!(matches!(
+            result,
+            PollResult::Rejected(RejectReason::OldPage)
+        ));
+    }
+    let mut paint = std::mem::take(&mut resize.paint);
+    let shown = (40..900).find_map(|ms| {
+        let result = paint.on_timer(&resize.check(), &completed_frame(), ms * 10_000)?;
+        Some((ms, matches!(result, PollResult::Provisional(_))))
+    });
+    assert_eq!(
+        shown,
+        Some((88, true)),
+        "once nothing has moved for a while"
+    );
 }
 
 #[cfg(windows)]

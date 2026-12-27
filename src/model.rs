@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(any(windows, test))]
 pub(crate) mod desktop;
+mod edges;
 mod geometry;
 mod modes;
 mod movement;

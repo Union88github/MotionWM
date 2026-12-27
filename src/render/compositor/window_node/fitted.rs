@@ -15,20 +15,26 @@
 //!
 //! An app can move its content, often by half of what the window grows. The body does the
 //! same then, and the parts around it, such as a side bar, stay. See `content`.
+//!
+//! What lies below another piece would shine through the page of a transparent terminal. There,
+//! every piece ends where the next one begins.
 
 use super::content::{Cut, Path};
+#[cfg(windows)]
+use crate::render::compositor::texture_pool::Memory;
 use crate::render::compositor::validation::Hangs;
 #[cfg(windows)]
 use {
     crate::layout::Rect,
     crate::render::compositor::edge_fill::FillSurfaces,
-    crate::render::compositor::scheduler::win_sched,
+    crate::render::compositor::scheduler::win_sched::{self, Begin},
     crate::render::compositor::validation::Layout,
     crate::timeline::SlideTiming,
     std::{cell::RefCell, ops::Deref, rc::Rc},
     windows::Win32::Graphics::DirectComposition::{
         DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_LAYER,
-        IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionVisual2,
+        IDCompositionDesktopDevice, IDCompositionRectangleClip, IDCompositionSurface,
+        IDCompositionVisual2,
     },
     windows::core::Result,
 };
@@ -36,6 +42,15 @@ use {
 /// The width of a caption button of Windows 11 and the height of the caption row. Many apps
 /// draw their own buttons.
 const CAPTION_LOGICAL_PX: (i32, i32) = (46, 40);
+/// As far from both edges as round corners reach.
+const CORNER_LOGICAL_PX: i32 = 8;
+/// Windows blends the pixels next to such a corner, and a page that lies between two pixels
+/// blends them once more.
+const BLEND_PX: i32 = 3;
+
+fn scaled(logical: i32, dpi: u32) -> i32 {
+    logical * if dpi == 0 { 96 } else { dpi as i32 } / 96
+}
 
 /// Width of the border that Windows draws around a window. It rides on the edges even if
 /// nothing else does. One pixel more would hold slices of the text next to it.
@@ -60,6 +75,8 @@ pub struct EdgeBars {
     pub right: i32,
     /// Height of the status bar.
     pub bottom: i32,
+    /// How many pixels at the right and the bottom edge belong to the frame of the window.
+    pub frame: (i32, i32),
     /// The caption buttons, if they could be told from the title next to them.
     pub caption: Option<Buttons>,
 }
@@ -240,6 +257,14 @@ pub struct Margins {
     peak: i32,
     /// The content hangs at the lower edge. The caption row is all that stays above it.
     hangs: Option<Hangs>,
+    dpi: u32,
+    /// The border, and what else belongs to the frame of the window at its right and bottom
+    /// edge.
+    frame: (i32, i32),
+    /// The image shows the window with its round corners. Pictures of apps have none.
+    is_frozen: bool,
+    /// Something shows through the page.
+    is_see_through: bool,
 }
 
 impl Margins {
@@ -247,15 +272,15 @@ impl Margins {
     /// small image keeps most of its area in the body.
     pub fn new(size: (i32, i32), dpi: u32, bars: Option<EdgeBars>) -> Self {
         let border = border_px(dpi);
-        let dpi = if dpi == 0 { 96 } else { dpi as i32 };
         // Any image of two pixels or more keeps a margin, so it can cover any tile.
         let fit = |margin: i32, len: i32| margin.min((len / 3).max(len.min(2) - 1)).max(0);
-        let px = |logical: i32| logical * dpi / 96;
+        let px = |logical| scaled(logical, dpi);
         let (button, head) = CAPTION_LOGICAL_PX;
         let head = px(head);
         let bars = bars.unwrap_or(EdgeBars {
             right: border,
             bottom: border,
+            frame: (border, border),
             caption: None,
         });
         // As many of the three buttons as fit into two thirds of a narrow window.
@@ -284,12 +309,24 @@ impl Margins {
             over_title: false,
             peak: 0,
             hangs: None,
+            dpi,
+            frame: bars.frame,
+            is_frozen: false,
+            is_see_through: false,
+        }
+    }
+
+    pub fn see_through(self, is_see_through: bool) -> Self {
+        Self {
+            is_see_through,
+            ..self
         }
     }
 
     /// Lets the content move away from what stays.
     pub fn around(mut self, cut: Option<&Cut>, size: (i32, i32)) -> Self {
-        let Some(cut) = cut else {
+        // Such content moves over what lies below it.
+        let Some(cut) = cut.filter(|_| !self.is_see_through) else {
             return self;
         };
         let title = cut.title.filter(|t| t.left + t.right < size.0);
@@ -380,14 +417,61 @@ impl Margins {
         Self {
             whole: true,
             gaps: self.gaps,
+            dpi: self.dpi,
+            frame: self.frame,
+            is_see_through: self.is_see_through,
             ..Self::default()
+        }
+    }
+
+    /// The size of a corner with its border, if the image has round ones.
+    fn corner(self) -> i32 {
+        match self.is_frozen && !self.is_see_through {
+            true => {
+                let frame = self.frame.0.max(self.frame.1);
+                scaled(CORNER_LOGICAL_PX, self.dpi) + 2 * frame + BLEND_PX
+            }
+            false => 0,
+        }
+    }
+
+    /// How far a gap reaches below the image, so that nothing shows through its corners.
+    fn under(self, cell: Cell) -> (i32, i32) {
+        match cell {
+            (Band::Stretch, Band::Body) => (self.corner(), 0),
+            (Band::Body, Band::Stretch) => (0, self.corner()),
+            _ => (0, 0),
+        }
+    }
+
+    /// What to freeze of a window, without the border and the corners that would show up in
+    /// the page as soon as there is a gap next to them.
+    fn frozen(self, size: (i32, i32)) -> Piece {
+        let cell = (Band::Body, Band::Body);
+        let (x, y, w, h) = self.sample(cell, size);
+        let (part, spare) = (Rect::new(x, y, w, h), self.spare(cell));
+        let corner = self.corner() as f32;
+        let (left, top) = (corner - x as f32, corner - y as f32);
+        let right = corner - (size.0 - part.right()) as f32 - spare.0;
+        let bottom = corner - (size.1 - part.bottom()) as f32 - spare.1;
+        let round = |is_inside: bool, across: f32, down: f32| {
+            let is_round = is_inside && across > 0.0 && down > 0.0;
+            if is_round { (across, down) } else { (0.0, 0.0) }
+        };
+        let gaps = self.gaps;
+        Piece {
+            part,
+            spare,
+            upper_right: round(gaps.0, right, top),
+            lower_right: round(gaps.0 || gaps.1, right, bottom),
+            lower_left: round(gaps.1, left, bottom),
         }
     }
 
     /// The caption row and the body stay together if nothing moves between them.
     pub fn whole(self) -> Self {
         Self {
-            whole: !self.moves(),
+            whole: !self.moves() && !self.is_see_through,
             ..self
         }
     }
@@ -517,12 +601,47 @@ impl Margins {
         if is_line(col) || is_line(row) {
             return (0.0, 0.0);
         }
-        let ends = |band, gap: bool, margin: i32| band == Body && gap && margin > 0;
-        let spare = |ends: bool| if ends { HALF } else { 0.0 };
+        // Windows draws a faint line inside the border, and it shows up in such a page.
+        let line = if self.is_see_through { 1.0 } else { 0.0 };
+        let spare = |band, gap: bool, margin: i32, frame: i32| match margin {
+            _ if band != Body || !gap => 0.0,
+            // Nothing rides on the edge, so the border is a part of the page.
+            0 => frame as f32 + HALF + line,
+            _ => HALF + line,
+        };
         (
-            spare(ends(col, self.gaps.0, self.right_of(row))),
-            spare(ends(row, self.gaps.1, self.bottom_of(col))),
+            spare(col, self.gaps.0, self.right_of(row), self.frame.0),
+            spare(row, self.gaps.1, self.bottom_of(col), self.frame.1),
         )
+    }
+
+    /// A gap starts under the last line of its neighbor. This is how much later it has to
+    /// start if both would be seen there.
+    fn late(self, cell: Cell) -> (f32, f32) {
+        let (col, row) = cell;
+        let after = |spare: f32| {
+            if self.is_see_through {
+                1.0 - spare
+            } else {
+                0.0
+            }
+        };
+        let across = (col == Band::Stretch).then(|| after(self.spare((Band::Body, row)).0));
+        let down = (row == Band::Stretch).then(|| after(self.spare((col, Band::Body)).1));
+        (across.unwrap_or(0.0), down.unwrap_or(0.0))
+    }
+
+    /// Where a cell ends across and down in a `tile`, because what rides on its edge begins
+    /// there. `None` if that may lie above the cell.
+    fn end_in(self, cell: Cell, tile: (f32, f32)) -> [Option<f32>; 2] {
+        use Band::{Head, Pinned};
+        let (col, row) = cell;
+        let (right, bottom) = (self.right_of(row), self.bottom_of(col));
+        let ends = |is_below: bool, margin: i32| is_below && margin > 0 && self.is_see_through;
+        [
+            ends(col != Pinned, right).then_some(tile.0 - right as f32),
+            ends(row != Pinned && row != Head, bottom).then_some(tile.1 - bottom as f32),
+        ]
     }
 
     /// Whether [`Self::borrowed`] gives a single pixel for the whole width of the cell.
@@ -551,15 +670,23 @@ impl Margins {
         let across = self.across.filter(|_| self.moves_across(row));
         let (side, right) = (self.side_of(row), self.right_of(row));
         let (head, bottom) = (self.head_of(cell), self.bottom_of(col));
-        [
-            band_place(col, size.0, side, right, reach.0, across),
-            match row {
-                Band::Page => (Some(self.page), 1),
-                Band::Peak => (Some(self.peak), 1),
-                Band::Above => (Some(self.peak), (reach.1 - self.peak).max(1)),
-                _ => band_place(row, size.1, head, bottom, reach.1, self.down),
-            },
-        ]
+        let earlier =
+            |(start, scale): (Option<i32>, i32), by| (start.map(|start| start - by), scale + by);
+        let under = self.under(cell);
+        // A gap can begin a bit before the last line of its neighbor, see `late`.
+        let longer = |(start, scale): (Option<i32>, i32), band| {
+            let more = band == Band::Stretch && self.is_see_through;
+            (start, scale + 2 * i32::from(more))
+        };
+        let across = band_place(col, size.0, side, right, reach.0, across);
+        let down = match row {
+            Band::Page => (Some(self.page), 1),
+            Band::Peak => (Some(self.peak), 1),
+            Band::Above => (Some(self.peak), (reach.1 - self.peak).max(1)),
+            _ => band_place(row, size.1, head, bottom, reach.1, self.down),
+        };
+        let (across, down) = (longer(across, col), longer(down, row));
+        [earlier(across, under.0), earlier(down, under.1)]
     }
 
     /// Where a cell starts across and down in a `tile`, in image pixels. `None` if it
@@ -574,6 +701,8 @@ impl Margins {
                 _ => None,
             };
         let (x, y, ..) = self.sample(cell, size);
+        let under = self.under(cell);
+        let (x, y) = (x - under.0, y - under.1);
         let across = self.moves_across(row);
         let down = matches!(col, Before | Body | Stretch);
         [
@@ -638,6 +767,8 @@ pub(super) struct Fitted {
 #[cfg(windows)]
 struct Frame {
     visual: IDCompositionVisual2,
+    /// See [`Margins::end_in`].
+    end: Option<IDCompositionRectangleClip>,
     cell: Cell,
     /// How far a gap stretches its line of pixels, on each axis.
     scale: (i32, i32),
@@ -671,9 +802,10 @@ impl Fitted {
             let bottom = margins.bottom_of(cell.0);
             let reach = (reach.0.max(size.0), reach.1.max(size.1));
             let [(x, sx), (y, sy)] = margins.place_of(cell, size, reach);
+            let late = margins.late(cell);
             unsafe {
-                visual.SetOffsetX2(x.unwrap_or(size.0 - right) as f32)?;
-                visual.SetOffsetY2(y.unwrap_or(size.1 - bottom) as f32)?;
+                visual.SetOffsetX2(x.unwrap_or(size.0 - right) as f32 + late.0)?;
+                visual.SetOffsetY2(y.unwrap_or(size.1 - bottom) as f32 + late.1)?;
                 if (sx, sy) != (1, 1) {
                     let across = if margins.is_one_pixel(cell) {
                         margins.sample(cell, size).2
@@ -683,10 +815,24 @@ impl Fitted {
                     stretch(device, &visual, (across, sy))?;
                 }
                 visual.AddVisual(&content, false, None)?;
-                fitted.root.AddVisual(&visual, false, None)?;
             }
+            let ends = margins.end_in(cell, (0.0, 0.0)) != [None, None];
+            let end = if ends {
+                let (outer, clip) =
+                    unsafe { (device.CreateVisual()?, device.CreateRectangleClip()?) };
+                unsafe {
+                    outer.SetClip(&clip)?;
+                    outer.AddVisual(&visual, false, None)?;
+                    fitted.root.AddVisual(&outer, false, None)?;
+                }
+                Some(clip)
+            } else {
+                unsafe { fitted.root.AddVisual(&visual, false, None)? };
+                None
+            };
             fitted.frames.push(Frame {
                 visual,
+                end,
                 cell,
                 scale: (sx, sy),
             });
@@ -775,6 +921,18 @@ impl Fitted {
                     frame.visual.SetOffsetY2(y)?;
                 }
             }
+            let Some(clip) = &frame.end else {
+                continue;
+            };
+            let [right, bottom] = self.margins.end_in(frame.cell, tile);
+            unsafe {
+                if let Some(right) = right {
+                    clip.SetRight2(right)?;
+                }
+                if let Some(bottom) = bottom {
+                    clip.SetBottom2(bottom)?;
+                }
+            }
         }
         Ok(())
     }
@@ -786,14 +944,14 @@ impl Fitted {
         from: (f32, f32),
         to: (f32, f32),
         timing: SlideTiming,
-        begin_qpc: i64,
+        begin: Begin,
     ) -> Result<()> {
         // DirectComposition shows the last static value until the curve begins.
         self.place(from)?;
         let curve = |a: Option<f32>, b: Option<f32>| {
             a.zip(b)
                 .filter(|(a, b)| a != b)
-                .map(|(a, b)| win_sched::create_curve_animation(device, timing, begin_qpc, a, b))
+                .map(|(a, b)| win_sched::create_curve_animation(device, timing, begin, a, b))
                 .transpose()
         };
         for frame in &self.frames {
@@ -807,6 +965,19 @@ impl Fitted {
                     frame.visual.SetOffsetY(&y)?;
                 }
             }
+            let Some(clip) = &frame.end else {
+                continue;
+            };
+            let [right0, bottom0] = self.margins.end_in(frame.cell, from);
+            let [right1, bottom1] = self.margins.end_in(frame.cell, to);
+            unsafe {
+                if let Some(right) = curve(right0, right1)? {
+                    clip.SetRight(&right)?;
+                }
+                if let Some(bottom) = curve(bottom0, bottom1)? {
+                    clip.SetBottom(&bottom)?;
+                }
+            }
         }
         Ok(())
     }
@@ -817,14 +988,22 @@ impl Fitted {
 pub struct Picture {
     surface: IDCompositionSurface,
     layout: RefCell<Option<Layout>>,
+    /// Goes after the surface.
+    _memory: Option<Memory>,
 }
 
 #[cfg(windows)]
 impl Picture {
+    #[cfg(test)]
     pub fn new(surface: IDCompositionSurface) -> Self {
+        Self::in_memory(surface, None)
+    }
+
+    pub(crate) fn in_memory(surface: IDCompositionSurface, memory: Option<Memory>) -> Self {
         Self {
             surface,
             layout: RefCell::new(None),
+            _memory: memory,
         }
     }
 
@@ -872,40 +1051,70 @@ fn surface_part(
     (x, y, w, h): (i32, i32, i32, i32),
     spare: (f32, f32),
 ) -> Result<IDCompositionVisual2> {
+    let piece = Piece {
+        part: Rect::new(x, y, w, h),
+        spare,
+        ..Piece::default()
+    };
     unsafe {
         let visual = device.CreateVisual()?;
         visual.SetContent(surface)?;
-        cut_part(device, &visual, Rect::new(x, y, w, h), spare)?;
+        piece.cut(device, &visual)?;
         Ok(visual)
     }
 }
 
-#[cfg(windows)]
-/// Cuts a visual to one part of what it shows, and puts that at its origin.
-pub fn show_part(
-    device: &IDCompositionDesktopDevice,
-    visual: &IDCompositionVisual2,
-    part: Rect,
-) -> Result<()> {
-    cut_part(device, visual, part, (0.0, 0.0))
+/// A part of an image, and what is left out at its edges.
+#[derive(Copy, Clone, Default, PartialEq, Debug)]
+pub struct Piece {
+    pub part: Rect,
+    /// The rest of its last pixels, across and down.
+    spare: (f32, f32),
+    /// How far its corners are round, across and down.
+    upper_right: (f32, f32),
+    lower_right: (f32, f32),
+    lower_left: (f32, f32),
 }
 
 #[cfg(windows)]
-fn cut_part(
-    device: &IDCompositionDesktopDevice,
-    visual: &IDCompositionVisual2,
-    part: Rect,
-    spare: (f32, f32),
-) -> Result<()> {
-    unsafe {
-        visual.SetOffsetX2(-part.x as f32)?;
-        visual.SetOffsetY2(-part.y as f32)?;
-        let clip = device.CreateRectangleClip()?;
-        clip.SetLeft2(part.x as f32)?;
-        clip.SetTop2(part.y as f32)?;
-        clip.SetRight2(part.right() as f32 - spare.0)?;
-        clip.SetBottom2(part.bottom() as f32 - spare.1)?;
-        visual.SetClip(&clip)
+impl Piece {
+    /// The same for an image that holds nothing else.
+    pub fn alone(self) -> Self {
+        Self {
+            part: Rect::new(0, 0, self.part.width, self.part.height),
+            ..self
+        }
+    }
+
+    /// Cuts a visual to this part of what it shows, and puts that at its origin.
+    pub fn cut(
+        self,
+        device: &IDCompositionDesktopDevice,
+        visual: &IDCompositionVisual2,
+    ) -> Result<()> {
+        let part = self.part;
+        unsafe {
+            visual.SetOffsetX2(-part.x as f32)?;
+            visual.SetOffsetY2(-part.y as f32)?;
+            let clip = device.CreateRectangleClip()?;
+            clip.SetLeft2(part.x as f32)?;
+            clip.SetTop2(part.y as f32)?;
+            clip.SetRight2(part.right() as f32 - self.spare.0)?;
+            clip.SetBottom2(part.bottom() as f32 - self.spare.1)?;
+            if self.upper_right.0 > 0.0 {
+                clip.SetTopRightRadiusX2(self.upper_right.0)?;
+                clip.SetTopRightRadiusY2(self.upper_right.1)?;
+            }
+            if self.lower_right.0 > 0.0 {
+                clip.SetBottomRightRadiusX2(self.lower_right.0)?;
+                clip.SetBottomRightRadiusY2(self.lower_right.1)?;
+            }
+            if self.lower_left.0 > 0.0 {
+                clip.SetBottomLeftRadiusX2(self.lower_left.0)?;
+                clip.SetBottomLeftRadiusY2(self.lower_left.1)?;
+            }
+            visual.SetClip(&clip)
+        }
     }
 }
 
@@ -968,19 +1177,19 @@ impl FrozenBands {
         size: (i32, i32),
         margins: Margins,
         known: Known,
-        mut freeze: impl FnMut(Rect) -> Result<(IDCompositionVisual2, super::SharedThumbHandle)>,
+        mut freeze: impl FnMut(Piece) -> Result<(IDCompositionVisual2, super::SharedThumbHandle)>,
     ) -> Result<Self> {
-        let margins = match known.bars {
+        let mut margins = match known.bars {
             Some(_) => margins.whole(),
             None => margins.without_bars(),
         };
+        margins.is_frozen = true;
         let nothing = || super::SharedThumbHandle(0);
         let cells = margins
             .cells()
             .map(|cell| {
                 if cell == (Band::Body, Band::Body) {
-                    let (x, y, w, h) = margins.sample(cell, size);
-                    let (visual, thumb) = freeze(Rect::new(x, y, w, h))?;
+                    let (visual, thumb) = freeze(margins.frozen(size))?;
                     return Ok((cell, visual, thumb));
                 }
                 let part = match &known.bars {
@@ -1008,7 +1217,8 @@ impl FrozenBands {
     /// An empty picture that owns no DWM registration.
     #[cfg(test)]
     pub(crate) fn blank(device: &IDCompositionDesktopDevice) -> Self {
-        Self::capture(device, (1, 1), Margins::default(), Known::default(), |_| {
+        let margins = Margins::default();
+        Self::capture(device, (1, 1), margins, Known::default(), |_| {
             let visual = unsafe { device.CreateVisual()? };
             Ok((visual, super::SharedThumbHandle(0)))
         })
@@ -1106,6 +1316,85 @@ mod tests {
             .unwrap_or_else(|| panic!("{at:?} of a {tile:?} tile is uncovered"))
     }
 
+    /// How many pieces show something in the middle of a pixel of the tile.
+    fn layers(m: Margins, size: (i32, i32), tile: (i32, i32), at: (i32, i32)) -> usize {
+        let reach = (tile.0.max(size.0), tile.1.max(size.1));
+        let tile = (tile.0 as f32, tile.1 as f32);
+        let at = (at.0 as f32 + 0.5, at.1 as f32 + 0.5);
+        let shows = |&cell: &Cell| {
+            let [(x, wide), (y, high)] = m.place_of(cell, size, reach);
+            let (.., w, h) = m.borrowed(cell, size);
+            let wide = if m.is_one_pixel(cell) {
+                m.sample(cell, size).2
+            } else {
+                wide
+            };
+            let (spare, late) = (m.spare(cell), m.late(cell));
+            let edge = (m.right_of(cell.1) as f32, m.bottom_of(cell.0) as f32);
+            let from = (
+                x.map_or(tile.0 - edge.0, |x| x as f32) + late.0,
+                y.map_or(tile.1 - edge.1, |y| y as f32) + late.1,
+            );
+            let to = (
+                from.0 + (w as f32 - spare.0) * wide as f32,
+                from.1 + (h as f32 - spare.1) * high as f32,
+            );
+            let ends = m.end_in(cell, tile);
+            (from.0..to.0.min(ends[0].unwrap_or(f32::MAX))).contains(&at.0)
+                && (from.1..to.1.min(ends[1].unwrap_or(f32::MAX))).contains(&at.1)
+        };
+        m.cells().filter(shows).count()
+    }
+
+    #[test]
+    fn the_pieces_of_a_see_through_page_never_lie_on_each_other() {
+        let size = (300, 200);
+        let bars = EdgeBars {
+            right: 12,
+            bottom: 20,
+            frame: (1, 1),
+            caption: None,
+        };
+        for bars in [None, Some(bars)] {
+            let known = Margins::new(size, 96, bars).see_through(true);
+            let frozen = Margins {
+                is_frozen: true,
+                ..known.whole()
+            };
+            let unknown = Margins {
+                is_frozen: true,
+                ..known.without_bars()
+            };
+            for margins in [known, frozen, unknown] {
+                for tile in [(300, 200), (301, 200), (420, 200), (300, 330), (350, 260)] {
+                    let edges = [0, 1, 39, 40, 41, 150, 178, 179, 180, 196, 197, 198, 199];
+                    let xs = (0..tile.0).filter(|x| *x > 280 || [0, 100, 161, 162].contains(x));
+                    for x in xs {
+                        for y in edges.into_iter().chain(200..tile.1) {
+                            let seen = layers(margins, size, tile, (x, y));
+                            // Both gaps begin there, and nobody sees a single pixel.
+                            let is_corner = (size.0 - margins.right - x).abs() <= 2
+                                && (size.1 - margins.bottom - y).abs() <= 2;
+                            assert!(
+                                seen == 1 || is_corner && seen == 2,
+                                "{margins:?} {tile:?} at {x} {y}: {seen}"
+                            );
+                        }
+                    }
+                }
+            }
+            // A smaller tile has its edges on the page.
+            for tile in [(240, 200), (300, 150), (200, 120)] {
+                for (x, y) in (0..tile.0).flat_map(|x| (0..tile.1).map(move |y| (x, y))) {
+                    let seen = layers(known, size, tile, (x, y));
+                    assert_eq!(seen, 1, "{known:?} {tile:?} at {x} {y}");
+                }
+            }
+        }
+        let opaque = Margins::new(size, 96, Some(bars));
+        assert!(layers(opaque, size, (240, 200), (235, 100)) > 1);
+    }
+
     #[test]
     fn a_page_in_one_piece_looks_the_same() {
         let size = (300, 260);
@@ -1131,6 +1420,103 @@ mod tests {
         }
     }
 
+    /// Whether a frozen page shows the middle of a pixel.
+    fn shows(piece: &Piece, (x, y): (i32, i32)) -> bool {
+        let part = piece.part;
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (left, top) = (part.x as f32, part.y as f32);
+        let (right, bottom) = (
+            part.right() as f32 - piece.spare.0,
+            part.bottom() as f32 - piece.spare.1,
+        );
+        // How far the pixel is from the edges of a corner, and how round that is.
+        let is_outside = |across: f32, down: f32, round: (f32, f32)| {
+            let far = |at: f32, round: f32| ((round - at) / round.max(0.01)).max(0.0);
+            let (across, down) = (far(across, round.0), far(down, round.1));
+            across > 0.0 && down > 0.0 && across.hypot(down) > 1.0
+        };
+        (left..right).contains(&x)
+            && (top..bottom).contains(&y)
+            && !is_outside(right - x, y - top, piece.upper_right)
+            && !is_outside(right - x, bottom - y, piece.lower_right)
+            && !is_outside(x - left, bottom - y, piece.lower_left)
+    }
+
+    /// Its border and its corners would lie in the middle of the page once that has grown.
+    #[test]
+    fn a_frozen_page_shows_nothing_of_the_edges_of_its_window() {
+        let size = (300, 260);
+        for (dpi, border, radius) in [(96, 1, 8), (120, 1, 10), (144, 2, 12), (168, 2, 14)] {
+            for axes in [(true, false), (false, true), (true, true)] {
+                let known = Margins::new(size, dpi, None).only(axes);
+                let bars = Margins {
+                    is_frozen: true,
+                    ..known.whole()
+                };
+                let no_bars = Margins {
+                    is_frozen: true,
+                    ..known.without_bars()
+                };
+                for margins in [bars, no_bars] {
+                    let piece = margins.frozen(size);
+                    let cells: Vec<_> = margins.cells().collect();
+                    let tile = (
+                        size.0 + if axes.0 { 90 } else { 0 },
+                        size.1 + if axes.1 { 70 } else { 0 },
+                    );
+                    for (x, y) in (0..size.0).flat_map(|x| (0..size.1).map(move |y| (x, y))) {
+                        let (dx, dy) = (x.min(size.0 - 1 - x), y.min(size.1 - 1 - y));
+                        let to_middle = |d: i32| radius as f32 - d as f32 - 0.5;
+                        let is_corner = dx < radius && dy < radius;
+                        let ring = (radius - border) as f32;
+                        let far = to_middle(dx).hypot(to_middle(dy));
+                        // Windows blends the pixels next to a line that is not straight.
+                        let is_blended = far > ring - 1.0 && to_middle(dx).min(to_middle(dy)) > 2.0;
+                        let is_edge = dx < border
+                            || dy < border
+                            || is_corner && (is_blended || far > ring + 0.5);
+                        // The tile has a border of its own at the edges that do not move.
+                        let is_below_border = |at: i32, len: i32, moves: bool| {
+                            at < border || !moves && at >= len - border
+                        };
+                        // The corners at those edges as well.
+                        let still = |at: i32, len: i32, moves: bool| {
+                            at < radius || !moves && at >= len - radius
+                        };
+                        let is_own = is_below_border(x, size.0, axes.0)
+                            || is_below_border(y, size.1, axes.1)
+                            || still(x, size.0, axes.0) && still(y, size.1, axes.1);
+                        let is_shown = shows(&piece, (x, y));
+                        let place = format!("{x} {y}, {dpi} dpi, {axes:?}, {margins:?}");
+                        assert!(!is_shown || !is_edge || is_own, "{place}");
+                        // Something else shows there instead.
+                        let fills = |&(col, row): &Cell| {
+                            let [(left, sx), (top, sy)] = margins.place_of((col, row), size, tile);
+                            let (_, _, w, h) = margins.sample((col, row), size);
+                            let (Some(left), Some(top)) = (left, top) else {
+                                return false;
+                            };
+                            (col, row) != (Band::Body, Band::Body)
+                                && (left..left + w * sx).contains(&x)
+                                && (top..top + h * sy).contains(&y)
+                        };
+                        assert!(is_shown || is_own || cells.iter().any(fills), "{place}");
+                    }
+                }
+            }
+        }
+        // A photo of the app has neither.
+        let photo = Margins::new(size, 168, None);
+        assert_eq!(photo.under((Band::Stretch, Band::Body)), (0, 0));
+        // Content in the middle ends far from the edges.
+        let middle = Margins {
+            is_frozen: true,
+            ..moving((800, 600), (true, true), (900, 700))
+        };
+        let piece = middle.frozen((800, 600));
+        assert!(piece.lower_right == (0.0, 0.0) && piece.lower_left == (0.0, 0.0));
+    }
+
     fn half(len: i32, tile: i32) -> Option<Path> {
         Some(Path {
             from: (len, 0),
@@ -1144,6 +1530,7 @@ mod tests {
         let bars = EdgeBars {
             right: 12,
             bottom: 30,
+            frame: (1, 1),
             caption: None,
         };
         let cut = Cut {
@@ -1647,6 +2034,7 @@ mod tests {
         let bars = EdgeBars {
             right: 31,
             bottom: 39,
+            frame: (2, 2),
             caption: None,
         };
         let m = Margins::new(size, 168, Some(bars));
@@ -1675,6 +2063,7 @@ mod tests {
         let bars = |width: Option<i32>| EdgeBars {
             right: 2,
             bottom: 2,
+            frame: (2, 2),
             caption: width.map(|width| Buttons { width, free: 350 }),
         };
         let mut seen = SeenBars::default();

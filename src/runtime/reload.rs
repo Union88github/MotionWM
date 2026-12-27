@@ -96,8 +96,11 @@ pub(super) fn drain_requests(
         );
     for (req, reply) in requests {
         let resp = handle(&req);
-        reset_previews |=
-            resp.ok && !matches!(req, IpcRequest::Status | IpcRequest::Explain { .. });
+        reset_previews |= resp.ok
+            && !matches!(
+                req,
+                IpcRequest::Status | IpcRequest::Explain { .. } | IpcRequest::TogglePause
+            );
         if resp.ok && matches!(req, IpcRequest::Reload | IpcRequest::ReloadChecked { .. }) {
             // One accepted revision per placement pass. Leave subsequent requests
             // queued so a later reload cannot acknowledge different bytes.
@@ -147,7 +150,7 @@ fn apply_layout_defaults(
     model.configure_profiles(config, false);
 }
 
-pub(super) fn reload_response(error: Option<crate::controller::ControllerError>) -> IpcResponse {
+pub(super) fn reload_response(error: Option<ControllerError>) -> IpcResponse {
     match error {
         Some(err) => IpcResponse::err(format!(
             "Configuration loaded, but window placement failed. MotionWM will retry. {err}"
@@ -189,6 +192,16 @@ pub(super) fn reload_config(
     PreparedConfig::from_toml_str(&contents).map_err(|e| e.to_string())
 }
 
+/// Looks at the animation switch of Windows. Returns whether that changes anything.
+pub(super) fn follow_animation_switch(config: &mut Arc<MotionConfig>, animates: bool) -> bool {
+    let still = config.motion.follow_windows && !animates;
+    let changed = config.motion.windows_stands_still != still;
+    if changed {
+        Arc::make_mut(config).motion.windows_stands_still = still;
+    }
+    changed
+}
+
 pub(super) fn load_or_default_config(path: Option<&Path>) -> Result<PreparedConfig, String> {
     match path {
         Some(p) => PreparedConfig::load_file(p),
@@ -222,6 +235,9 @@ pub(super) fn refreshed_model(
 const BAR_LEAVES_MS: u64 = 700;
 /// A bar that starts again has its room back within this time.
 const BAR_RETURNS_MS: u64 = 4000;
+
+/// No motion takes longer, and none starts after this one because of a key that stays down.
+const LONGEST_MOTION_MS: u64 = 1000;
 
 /// The graphics driver can need a while until it works again.
 const LOST_DEVICE_MS: u64 = 500;
@@ -316,16 +332,26 @@ impl DesktopState {
         });
     }
 
-    pub(super) fn take_due_refresh(&mut self, now_ms: u64, model: &WorkspaceModel) -> bool {
-        if self.refresh_at.is_some_and(|due| now_ms >= due)
+    /// Whether to look at the displays now. A running motion ends first, or it would break off.
+    pub(super) fn is_refresh_due(&self, now_ms: u64, model: &WorkspaceModel, moves: bool) -> bool {
+        let waits_ms = if moves { LONGEST_MOTION_MS } else { 0 };
+        self.refresh_at
+            .is_some_and(|due| now_ms >= due.saturating_add(waits_ms))
             && !model.is_paused()
             && model.dragging_window().is_none()
-        {
+    }
+
+    pub(super) fn take_due_refresh(
+        &mut self,
+        now_ms: u64,
+        model: &WorkspaceModel,
+        moves: bool,
+    ) -> bool {
+        let is_due = self.is_refresh_due(now_ms, model, moves);
+        if is_due {
             self.refresh_at = None;
-            true
-        } else {
-            false
         }
+        is_due
     }
 
     fn retry(&mut self, now_ms: u64) {
@@ -341,8 +367,9 @@ impl DesktopState {
         motion: crate::config::MotionSection,
         now_ns: u64,
         focus: bool,
-    ) -> Result<(), crate::controller::ControllerError> {
-        let result = controller.install_desktop(model, motion, now_ns, focus);
+        prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
+    ) -> Result<crate::model::ModelTransition, ControllerError> {
+        let result = controller.install_desktop(model, motion, now_ns, focus, prepare);
         self.placement_pending = result.is_err();
         if self.placement_pending {
             self.retry(now_ns / 1_000_000);
@@ -399,10 +426,9 @@ impl LiveSession {
     pub(super) fn refresh_displays(&mut self, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
         self.follow_graphics_driver(now_ms);
-        if !self
-            .desktop
-            .take_due_refresh(now_ms, self.controller.model())
-        {
+        let moves = self.renderer.is_visible() || self.edge_drag.is_some();
+        let model = self.controller.model();
+        if !self.desktop.take_due_refresh(now_ms, model, moves) {
             return;
         }
         let Ok(report) = inspect_displays(self.config.gap_config()) else {
@@ -410,7 +436,19 @@ impl LiveSession {
             return;
         };
         self.follow_explorer(Win32Backend::shell_window(), now_ms);
+        self.follow_animations(Win32Backend::has_animations());
         self.follow_displays(report.displays, now_ns);
+    }
+
+    /// The user can switch the animations of Windows on and off at any time.
+    pub(super) fn follow_animations(&mut self, animates: bool) {
+        if follow_animation_switch(&mut self.config, animates) {
+            self.controller.set_motion(self.config.motion);
+            self.pacer.set_active(false);
+            self.renderer
+                .reconfigure_or_switch(&self.desktop.displays, &self.config);
+            sync_visible_windows(self.controller.model(), &mut self.renderer);
+        }
     }
 
     /// Brings the windows, the overlays and the bars in line with the displays.
@@ -426,9 +464,7 @@ impl LiveSession {
         }
         if displays == self.desktop.displays && !self.desktop.placement_pending {
             if !self.renderer.is_current(&self.config) {
-                self.renderer.cancel_and_hide();
-                self.controller.cancel_previews();
-                self.pacer.set_active(false);
+                self.stop_motion();
                 self.rebuild_renderer();
                 sync_visible_windows(self.controller.model(), &mut self.renderer);
             }
@@ -450,33 +486,20 @@ impl LiveSession {
             &self.config,
             tabs_available(&self.config, self.bars.server.as_ref()),
         );
-        self.renderer.cancel_and_hide();
-        self.pacer.set_active(false);
-        self.renderer.clear_capture();
+        self.let_go_of_edge();
+        self.stop_motion();
         self.focus.pending = None;
         self.focus.launcher = None;
         self.focus.hover.clear();
-        let focus = self
-            .controller
-            .backend()
-            .foreground_hwnd()
-            .is_some_and(|h| self.windows.by_hwnd.contains_key(&h));
-        let placement = self.desktop.install(
-            &mut self.controller,
-            model,
-            self.config.motion,
-            now_ns,
-            focus,
-        );
-
-        if let Err(err) = placement {
-            eprintln!("Display placement failed: {err}");
-        }
         if self.desktop.displays != displays {
             self.desktop.displays = displays;
             self.rebuild_renderer();
         }
-        sync_visible_windows(self.controller.model(), &mut self.renderer);
+        let foreground = self.controller.backend().foreground_hwnd();
+        let focus = foreground.is_some_and(|h| self.windows.by_hwnd.contains_key(&h));
+        if let Err(err) = self.install(model, now_ns, focus) {
+            eprintln!("Display placement failed: {err}");
+        }
         let focused = self.controller.model().focused_window();
         apply_all_decorations(
             &mut self.controller,
@@ -485,17 +508,15 @@ impl LiveSession {
             &self.config,
         );
         self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+        self.check_floats(now_ms);
         ensure_bars(
             &mut self.bars.child,
             self.controller.model(),
             &self.config,
             self.bars.server.as_ref(),
         );
-        if !self.desktop.placement_pending
-            && let Some(ws) = self.bars.server.as_ref()
-        {
-            ws.update_snapshot(build_bar_snapshot(self.controller.model(), &self.windows));
-            ws.publish_event("monitor_updated", json!({}));
+        if !self.desktop.placement_pending {
+            self.tell_bars("monitor_updated");
         }
     }
 
@@ -509,17 +530,14 @@ impl LiveSession {
         let now_ms = now_ns / 1_000_000;
         let previous_paused = self.controller.model().is_paused();
         let previous = Arc::clone(&self.config);
-        let ipc_outcome = self.drain_ipc_requests(ipc_rx, reload_requested, kb_hook);
+        let ipc_outcome = self.drain_ipc_requests(ipc_rx, reload_requested, kb_hook, now_ns);
         let reset_previews = ipc_outcome.reset_previews;
-        if previous_paused && !self.controller.model().is_paused() {
-            if let Err(err) = self.controller.catch_up(now_ns) {
-                eprintln!("Placement after the pause failed: {err}");
-            }
-            sync_visible_windows(self.controller.model(), &mut self.renderer);
-            self.manage_new_windows(now_ns);
+        if ipc_outcome.reloaded || previous_paused != self.controller.model().is_paused() {
+            self.check_floats(now_ms);
         }
 
         if ipc_outcome.reloaded {
+            self.end_drags(now_ns);
             self.desktop.supersede_reload();
             if !self.config.appearance.hover_highlight {
                 self.focus.hover.clear();
@@ -563,10 +581,7 @@ impl LiveSession {
                 && !self.controller.has_active_previews()
                 && !self.renderer.has_post_slide_hold())
         {
-            self.renderer.cancel_and_hide();
-            self.controller.cancel_previews();
-            self.pacer.set_active(false);
-            self.renderer.clear_capture();
+            self.stop_motion();
         }
         if previous.motion != self.config.motion || previous.appearance != self.config.appearance {
             self.renderer
@@ -586,19 +601,10 @@ impl LiveSession {
                 &self.config,
                 tabs_available(&self.config, self.bars.server.as_ref()),
             );
-            let placement = self.desktop.install(
-                &mut self.controller,
-                next,
-                self.config.motion,
-                now_ns,
-                false,
-            );
-
-            if let Err(err) = placement {
+            if let Err(err) = self.install(next, now_ns, false) {
                 eprintln!("Reload placement failed: {err}");
                 placement_error = Some(err);
             }
-            sync_visible_windows(self.controller.model(), &mut self.renderer);
         }
         if let Some(reply) = ipc_outcome.reload_reply {
             if layout_changed && placement_error.is_none() {
@@ -620,8 +626,7 @@ impl LiveSession {
                 &self.config,
                 Some(ws),
             );
-            ws.update_snapshot(build_bar_snapshot(self.controller.model(), &self.windows));
-            ws.publish_event("workspace_updated", json!({}));
+            self.tell_bars("workspace_updated");
         }
 
         reset_previews
@@ -632,6 +637,7 @@ impl LiveSession {
         ipc_rx: &Receiver<IpcCommand>,
         reload_requested: bool,
         kb_hook: &KeyboardHookGuard,
+        now_ns: u64,
     ) -> IpcDrainOutcome {
         drain_requests(ipc_rx, reload_requested, |req| match *req {
             IpcRequest::Explain { hwnd } => {
@@ -694,19 +700,19 @@ impl LiveSession {
                 hidden_windows: Some(self.controller.recovery().hidden_count()),
             },
             IpcRequest::TogglePause => {
-                let next = !self.controller.model().is_paused();
-                self.controller.model_mut().set_paused(next);
-                IpcResponse::ok(format!("paused={next}"))
+                self.execute_and_animate(ManagerCommand::TogglePause, now_ns);
+                IpcResponse::ok(format!("paused={}", self.controller.model().is_paused()))
             }
             IpcRequest::Reload | IpcRequest::ReloadChecked { .. } => {
                 match reload_config(self.config_path.as_deref(), req) {
                     Ok(new) if new.config.bar_compat != self.config.bar_compat => IpcResponse::err(
                         "bar access or listener changed. Restart MotionWM to apply this file.",
                     ),
-                    Ok(new) => {
+                    Ok(mut new) => {
                         if let Err(err) = kb_hook.install_bindings(&new.config, new.bindings) {
                             return IpcResponse::err(err);
                         }
+                        follow_animation_switch(&mut new.config, Win32Backend::has_animations());
                         self.controller.set_motion(new.config.motion);
                         self.config = new.config;
                         self.rules = new.rules;
@@ -882,15 +888,14 @@ pub(super) fn bar_snapshot_for_mode(
 
 impl Bars {
     pub(super) fn start(
-        controller: &mut Controller<Win32Backend>,
+        model: &WorkspaceModel,
         config: &MotionConfig,
         windows: &WindowRegistry,
-        initial_highlighted: Option<WindowId>,
         compat_tx: Sender<CompatCommand>,
         wake_fn: &Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         // Start GlazeWM-compatible WebSocket server for YASB / Caelestia / Zebar / custom bars.
-        let initial_snap = build_bar_snapshot(controller.model(), windows);
+        let initial_snap = build_bar_snapshot(model, windows);
         let bar_ws = if config.bar_compat.enabled {
             let ws_wake = Arc::clone(wake_fn);
             match CompatWsServer::start_with_wake(
@@ -919,19 +924,21 @@ impl Bars {
         let mut bars_child = None;
         if let Some(ws) = &bar_ws {
             ws.set_appearance(&config.appearance);
-            ensure_bars(&mut bars_child, controller.model(), config, Some(ws));
-            if tabs_available(config, bar_ws.as_ref()) {
-                controller.model_mut().configure_profiles(config, true);
-                reapply_visible_bounds(controller, &windows.by_hwnd, initial_highlighted, config);
-                ws.update_snapshot(build_bar_snapshot(controller.model(), windows));
-                ws.publish_event("workspace_updated", json!({}));
-            }
+            ensure_bars(&mut bars_child, model, config, Some(ws));
         }
 
         Self {
             server: bar_ws,
             child: bars_child,
             binding_mode: ((false, None), None),
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        drop(self.server.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }

@@ -8,6 +8,7 @@
 use std::time::Instant;
 
 use crate::layout::Rect;
+use crate::render::compositor::validation::shows_through;
 use crate::timeline::Pose;
 
 pub const ANIMATION_SEGMENTS: usize = 32;
@@ -126,16 +127,120 @@ pub(crate) fn cubic_segment(
     )
 }
 
+/// The same cubic, counted from `late` seconds after its start.
+#[cfg(windows)]
+fn cubic_from(cubic: [f32; 4], late: f64) -> [f32; 4] {
+    let [c0, c1, c2, c3] = cubic.map(f64::from);
+    [
+        c0 + late * (c1 + late * (c2 + late * c3)),
+        c1 + late * (2.0 * c2 + late * 3.0 * c3),
+        c2 + late * 3.0 * c3,
+        c3,
+    ]
+    .map(|c| c as f32)
+}
+
 #[cfg(windows)]
 pub(crate) mod win_sched {
     use super::*;
     use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::DirectComposition::{
-        IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionEffectGroup,
+        COMPOSITION_FRAME_ID_CREATED, COMPOSITION_FRAME_STATS, DCompositionGetFrameId,
+        DCompositionGetStatistics, IDCompositionAnimation, IDCompositionDesktopDevice,
+        IDCompositionEffectGroup,
     };
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::core::Result;
 
     use crate::timeline::SlideTiming;
+
+    /// Half a frame at 60 Hz.
+    const MOST_HALF_NS: u64 = 8_333_333;
+
+    /// When a curve begins.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Begin {
+        /// At this time of the performance counter.
+        At(i64),
+        /// With the first frame that has the curve. Nobody knows ahead when Windows gets to
+        /// that. The frame shows the place that belongs to this time, so it is a first step.
+        FirstFrame { ahead_ns: u64 },
+    }
+
+    /// When something dissolves.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Fade {
+        pub begin: Begin,
+        /// It stays the same for so long at first.
+        pub wait_ns: u64,
+        pub duration_ns: u64,
+    }
+
+    impl Fade {
+        pub(crate) const fn at(begin_qpc: i64, duration_ns: u64) -> Self {
+            Self {
+                begin: Begin::At(begin_qpc),
+                wait_ns: 0,
+                duration_ns,
+            }
+        }
+
+        /// A curve that stays at `value` until it is time.
+        fn held(self, device: &IDCompositionDesktopDevice, value: f32) -> Result<(Curve, f64)> {
+            let curve = Curve::new(device, self.begin)?;
+            let wait = self.wait_ns as f64 / 1e9;
+            if self.wait_ns > 0 {
+                curve.add(0.0, wait, [value, 0.0, 0.0, 0.0])?;
+            }
+            Ok((curve, wait))
+        }
+    }
+
+    /// The first frame of Windows that has a commit.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct FirstFrame(u64);
+
+    impl FirstFrame {
+        /// The last frame that Windows has begun, if it tells.
+        pub(crate) fn last_begun() -> Option<u64> {
+            unsafe { DCompositionGetFrameId(COMPOSITION_FRAME_ID_CREATED) }.ok()
+        }
+
+        /// Commits, and finds out which frame gets that.
+        pub(crate) fn of_commit(device: &IDCompositionDesktopDevice) -> Result<Option<Self>> {
+            let before = Self::last_begun();
+            unsafe { device.Commit()? };
+            if before == Self::last_begun() {
+                return Ok(before.map(|id| Self(id + 1)));
+            }
+            // One has begun meanwhile. That happens in one of 50 motions, and it can have the
+            // commit or not. Windows returns from here when it begins the one that has it.
+            unsafe { device.WaitForCommitCompletion()? };
+            Ok(Self::last_begun().map(Self))
+        }
+
+        /// The time that this frame shows, once it has begun. Curves that begin with their first
+        /// frame have begun then.
+        pub(crate) fn shows_qpc(self) -> Option<i64> {
+            let mut frame = COMPOSITION_FRAME_STATS::default();
+            unsafe { DCompositionGetStatistics(self.0, &mut frame, 0, None, None) }.ok()?;
+            Some(frame.targetTime as i64)
+        }
+    }
+
+    /// The time before a time of the performance counter, on both clocks.
+    pub(crate) fn before(origin: Instant, qpc: i64, by_ns: u64) -> Option<(u64, i64)> {
+        let (mut now, mut hz) = (0, 0);
+        unsafe {
+            QueryPerformanceCounter(&mut now).ok()?;
+            QueryPerformanceFrequency(&mut hz).ok()?;
+        }
+        let now_ns = origin.elapsed().as_nanos() as u64;
+        let hz = i128::from(hz.max(1));
+        let qpc = qpc - (i128::from(by_ns) * hz / 1_000_000_000) as i64;
+        let ahead_ns = i128::from(qpc - now) * 1_000_000_000 / hz;
+        Some((now_ns.checked_add_signed(ahead_ns as i64)?, qpc))
+    }
 
     pub(crate) fn last_composed_ns(
         device: &IDCompositionDesktopDevice,
@@ -148,6 +253,24 @@ pub(crate) mod win_sched {
             stats.currentTime,
             stats.lastFrameTime,
         )
+    }
+
+    /// When a motion has to begin that is committed now. It is in the next frame of Windows,
+    /// and half a frame old by then, so the first step is always the same.
+    pub(crate) fn next_start_ns(
+        device: &IDCompositionDesktopDevice,
+        origin: Instant,
+    ) -> Option<u64> {
+        let stats = unsafe { device.GetFrameStatistics() }.ok()?;
+        let next_ns = dcomp_frame_time_ns(
+            origin.elapsed().as_nanos() as u64,
+            stats.timeFrequency,
+            stats.currentTime,
+            stats.nextEstimatedFrameTime,
+        )?;
+        let rate = stats.currentCompositionRate;
+        let half_ns = 500_000_000 * u64::from(rate.Denominator) / u64::from(rate.Numerator.max(1));
+        next_ns.checked_sub(half_ns.min(MOST_HALF_NS))
     }
 
     pub(crate) fn begin_qpc_at(
@@ -168,47 +291,88 @@ pub(crate) mod win_sched {
     pub(crate) fn create_curve_animation(
         device: &IDCompositionDesktopDevice,
         timing: SlideTiming,
-        begin_qpc: i64,
+        begin: Begin,
         from: f32,
         to: f32,
     ) -> Result<IDCompositionAnimation> {
-        let anim = unsafe { device.CreateAnimation() }?;
-        unsafe {
-            anim.SetAbsoluteBeginTime(begin_qpc)?;
-        }
+        let curve = Curve::new(device, begin)?;
+        let seconds = timing.duration_ns as f64 / 1e9;
         for i in 0..ANIMATION_SEGMENTS {
-            let (offset, [c0, c1, c2, c3]) = cubic_segment(timing, from, to, i);
-            unsafe {
-                anim.AddCubic(offset, c0, c1, c2, c3)?;
+            let (at, cubic) = cubic_segment(timing, from, to, i);
+            curve.add(at, seconds / ANIMATION_SEGMENTS as f64, cubic)?;
+        }
+        curve.end(seconds, to)
+    }
+
+    /// A curve that is made of pieces. All times are in seconds after the start of the motion.
+    struct Curve {
+        animation: IDCompositionAnimation,
+        /// Windows does not get what comes before this.
+        first: f64,
+    }
+
+    impl Curve {
+        fn new(device: &IDCompositionDesktopDevice, begin: Begin) -> Result<Self> {
+            let animation = unsafe { device.CreateAnimation()? };
+            let first = match begin {
+                Begin::At(qpc) => {
+                    unsafe { animation.SetAbsoluteBeginTime(qpc)? };
+                    0.0
+                }
+                Begin::FirstFrame { ahead_ns } => ahead_ns as f64 / 1e9,
+            };
+            Ok(Self { animation, first })
+        }
+
+        fn add(&self, at: f64, length: f64, cubic: [f32; 4]) -> Result<()> {
+            // Rounding must not leave a piece without any length.
+            if at + length <= self.first + 1e-6 {
+                return Ok(());
             }
+            let [c0, c1, c2, c3] = cubic_from(cubic, (self.first - at).max(0.0));
+            let at = (at - self.first).max(0.0);
+            unsafe { self.animation.AddCubic(at, c0, c1, c2, c3) }
         }
-        unsafe {
-            anim.End(timing.duration_ns as f64 / 1e9, to)?;
+
+        fn end(self, at: f64, value: f32) -> Result<IDCompositionAnimation> {
+            unsafe { self.animation.End(at - self.first, value)? };
+            Ok(self.animation)
         }
-        Ok(anim)
     }
 
     /// Follows any `value` of the progress in straight pieces that take less than a frame.
     pub(crate) fn create_animation_along(
         device: &IDCompositionDesktopDevice,
         timing: SlideTiming,
-        begin_qpc: i64,
+        begin: Begin,
         value: impl Fn(f64) -> f32,
     ) -> Result<IDCompositionAnimation> {
-        let seconds = timing.duration_ns.max(1) as f64 / 1e9;
-        let step = seconds / ANIMATION_SEGMENTS as f64;
-        let knot = |i: usize| value(timing.sample(i as f64 / ANIMATION_SEGMENTS as f64));
-        unsafe {
-            let anim = device.CreateAnimation()?;
-            anim.SetAbsoluteBeginTime(begin_qpc)?;
-            for i in 0..ANIMATION_SEGMENTS {
-                let (from, to) = (knot(i), knot(i + 1));
-                let slope = (f64::from(to - from) / step) as f32;
-                anim.AddCubic(i as f64 * step, from, slope, 0.0, 0.0)?;
-            }
-            anim.End(seconds, value(1.0))?;
-            Ok(anim)
+        let fade = Fade {
+            begin,
+            wait_ns: 0,
+            duration_ns: timing.duration_ns,
+        };
+        let value = |at: f64| value(timing.sample(at));
+        create_pieces(device, fade, ANIMATION_SEGMENTS, value)
+    }
+
+    /// `value` is that of a share of the time, from 0 to 1.
+    fn create_pieces(
+        device: &IDCompositionDesktopDevice,
+        fade: Fade,
+        pieces: usize,
+        value: impl Fn(f64) -> f32,
+    ) -> Result<IDCompositionAnimation> {
+        let seconds = fade.duration_ns.max(1) as f64 / 1e9;
+        let step = seconds / pieces as f64;
+        let knot = |i: usize| value(i as f64 / pieces as f64);
+        let (curve, wait) = fade.held(device, value(0.0))?;
+        for i in 0..pieces {
+            let (from, to) = (knot(i), knot(i + 1));
+            let slope = (f64::from(to - from) / step) as f32;
+            curve.add(wait + i as f64 * step, step, [from, slope, 0.0, 0.0])?;
         }
+        curve.end(wait + seconds, value(1.0))
     }
 
     pub(crate) fn apply_linear_opacity_ramp(
@@ -265,45 +429,60 @@ pub(crate) mod win_sched {
         Ok(effect)
     }
 
-    /// Holds `from` until `duration_ns` has passed, then switches to `to`.
-    pub(crate) fn opacity_step(
+    /// Holds `from` until the time has passed, then switches to `to`.
+    fn opacity_step(
         device: &IDCompositionDesktopDevice,
-        begin_qpc: i64,
-        duration_ns: u64,
+        fade: Fade,
         from: f32,
         to: f32,
     ) -> Result<IDCompositionEffectGroup> {
-        unsafe {
-            let anim = device.CreateAnimation()?;
-            anim.SetAbsoluteBeginTime(begin_qpc)?;
-            anim.AddCubic(0.0, from, 0.0, 0.0, 0.0)?;
-            anim.End(duration_ns as f64 / 1e9, to)?;
-            opacity_effect(device, from, &anim)
-        }
+        let (curve, wait) = fade.held(device, from)?;
+        let seconds = fade.duration_ns.max(1) as f64 / 1e9;
+        curve.add(wait, seconds, [from, 0.0, 0.0, 0.0])?;
+        opacity_effect(device, from, &curve.end(wait + seconds, to)?)
     }
 
     /// Fades along `3t^2 - 2t^3`, with no visible start or stop.
     pub(crate) fn opacity_ease(
         device: &IDCompositionDesktopDevice,
-        begin_qpc: i64,
-        duration_ns: u64,
+        fade: Fade,
         (from, to): (f32, f32),
     ) -> Result<IDCompositionEffectGroup> {
-        let seconds = duration_ns.max(1) as f64 / 1e9;
+        let (curve, wait) = fade.held(device, from)?;
+        let seconds = fade.duration_ns.max(1) as f64 / 1e9;
         let delta = f64::from(to - from);
-        unsafe {
-            let anim = device.CreateAnimation()?;
-            anim.SetAbsoluteBeginTime(begin_qpc)?;
-            anim.AddCubic(
-                0.0,
-                from,
-                0.0,
-                (3.0 * delta / seconds.powi(2)) as f32,
-                (-2.0 * delta / seconds.powi(3)) as f32,
-            )?;
-            anim.End(seconds, to)?;
-            opacity_effect(device, from, &anim)
+        let bend = (3.0 * delta / seconds.powi(2)) as f32;
+        let back = (-2.0 * delta / seconds.powi(3)) as f32;
+        curve.add(wait, seconds, [from, 0.0, bend, back])?;
+        opacity_effect(device, from, &curve.end(wait + seconds, to)?)
+    }
+
+    /// Takes away what is on screen while a page comes in above it along [`opacity_ease`].
+    pub(crate) fn opacity_below(
+        device: &IDCompositionDesktopDevice,
+        fade: Fade,
+        page_alpha: u8,
+        from: f32,
+    ) -> Result<IDCompositionEffectGroup> {
+        if !shows_through(page_alpha) {
+            return opacity_step(device, fade, from, 0.0);
         }
+        let value = |at: f64| from * opacity_left(at, page_alpha);
+        let anim = create_pieces(device, fade, ANIMATION_SEGMENTS / 2, value)?;
+        opacity_effect(device, from, &anim)
+    }
+}
+
+/// How opaque a page still has to be below another one that comes in along
+/// [`win_sched::opacity_ease`]. Then the user sees as much through both of them as through one.
+/// If the page is opaque, it has to stay to the end.
+fn opacity_left(at: f64, page_alpha: u8) -> f32 {
+    let new = at * at * (3.0 - 2.0 * at);
+    let alpha = f64::from(page_alpha) / 255.0;
+    if new >= 1.0 {
+        0.0
+    } else {
+        ((1.0 - new) / (1.0 - alpha * new)) as f32
     }
 }
 
@@ -334,6 +513,40 @@ mod tests {
             dcomp_frame_time_ns(100_000_000, 0, 1_000_000, 1_000_000),
             None
         );
+    }
+
+    #[test]
+    fn a_curve_that_begins_later_goes_on_the_same_way() {
+        let place = |[c0, c1, c2, c3]: [f32; 4], t: f64| {
+            let [c0, c1, c2, c3] = [c0, c1, c2, c3].map(f64::from);
+            c0 + t * (c1 + t * (c2 + t * c3))
+        };
+        let curve = [12.0, 900.0, -4000.0, 7000.0];
+        for late in [0.0, 0.004, 0.02] {
+            for t in [0.0, 0.01, 0.05] {
+                let seen = place(cubic_from(curve, late), t);
+                assert!((seen - place(curve, late + t)).abs() < 0.001, "{late} {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_pages_let_through_as_much_as_one_while_they_change_places() {
+        for alpha in [40u8, 128, 204, 249] {
+            let a = f64::from(alpha) / 255.0;
+            for i in 0..=20 {
+                let at = f64::from(i) / 20.0;
+                let new = at * at * (3.0 - 2.0 * at);
+                let old = f64::from(opacity_left(at, alpha));
+                let seen = (1.0 - new * a) * (1.0 - old * a);
+                assert!(
+                    (seen - (1.0 - a)).abs() < 1e-6,
+                    "alpha {alpha} at {at}: {seen}"
+                );
+            }
+        }
+        assert_eq!(opacity_left(0.99, 255), 1.0);
+        assert_eq!(opacity_left(1.0, 255), 0.0);
     }
 
     #[test]

@@ -16,14 +16,22 @@ pub(crate) fn bounds_settled(
 }
 
 #[cfg(windows)]
+mod session;
+
+#[cfg(windows)]
 pub(crate) use platform::*;
+#[cfg(windows)]
+pub(crate) use session::{Capture, CaptureDevice, Opening};
 
 #[cfg(windows)]
 mod platform {
-    use std::time::Instant;
+    use std::sync::Once;
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
 
     use windows::Graphics::Capture::Direct3D11CaptureFrame;
     use windows::Win32::Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM};
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -57,6 +65,13 @@ mod platform {
 
     impl RoInitGuard {
         pub(crate) fn init() -> Self {
+            // Windows works on captures in threads of its own, for a moment longer than they
+            // last. Once no thread of ours needs that code any more, it would unload it below
+            // them, and the process would crash.
+            static KEPT: Once = Once::new();
+            KEPT.call_once(|| {
+                let _ = unsafe { CoIncrementMTAUsage() };
+            });
             match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
                 Ok(()) => Self(true),
                 Err(err) if err.code() == RPC_E_CHANGED_MODE => Self(false),
@@ -71,6 +86,19 @@ mod platform {
                 unsafe { RoUninitialize() };
             }
         }
+    }
+
+    /// Waits for a worker that was told to stop. Windows may never let it go from a call, and
+    /// then it stays behind.
+    pub(crate) fn end_worker(worker: JoinHandle<()>) {
+        let begun = Instant::now();
+        while !worker.is_finished() {
+            if begun.elapsed() > Duration::from_secs(1) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = worker.join();
     }
 
     pub(crate) struct FrameGuard(pub(crate) Direct3D11CaptureFrame);
@@ -110,5 +138,36 @@ mod platform {
             )
         };
         res.0 != 0
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows::Graphics::Capture::GraphicsCaptureSession;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::core::w;
+
+    #[test]
+    fn a_stuck_worker_is_left_behind() {
+        let (keeps_it, waits) = std::sync::mpsc::channel::<()>();
+        let begun = std::time::Instant::now();
+        end_worker(std::thread::spawn(move || {
+            let _ = waits.recv();
+        }));
+        assert!(begun.elapsed().as_secs() < 5);
+        drop(keeps_it);
+    }
+
+    #[test]
+    fn windows_keeps_its_capture_code_after_the_last_capture_thread() {
+        let is_loaded = || unsafe { GetModuleHandleW(w!("GraphicsCapture.dll")) }.is_ok();
+        let capture = std::thread::spawn(move || {
+            let _guard = RoInitGuard::init();
+            let _ = GraphicsCaptureSession::IsSupported();
+            is_loaded()
+        });
+        assert!(capture.join().unwrap(), "nothing has loaded it");
+        assert!(is_loaded());
     }
 }

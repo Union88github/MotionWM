@@ -26,7 +26,7 @@ With three apps side by side and no display above, **Win + Up** gives the focuse
 
 ## Rearrange tiles with the mouse
 
-Drag the title bar and release the pointer where you want the app.
+Hold **Left Win** and drag the app with the left mouse button, from anywhere inside its window. Or drag its title bar. Release the button where you want the app.
 
 - To move the third row to the top, drop it in the top quarter of the first row. The order changes from **1, 2, 3** to **3, 1, 2**. The bottom quarter inserts after a row. For columns, use the left or right quarter.
 - To swap two apps, drop one in the center of the other. Swapping the third and first gives **3, 2, 1**.
@@ -34,6 +34,14 @@ Drag the title bar and release the pointer where you want the app.
 - To move an app to another display, release it over the desired position on that display. The other apps stay on their displays.
 
 A lone tile returns to its assigned size and position when you drop it on the same display. Press **Alt + T** to float an app and move it freely.
+
+## Resize tiles with the mouse
+
+Hold **Left Win** and drag with the right mouse button, from anywhere inside a tile. The edges next to the pointer follow it. Or drag the edge between two tiles, or the corner of a tile. The neighbors follow while you drag. If animations are turned off, they follow when you let go.
+
+- Only the edge that you drag moves. In **Dwindle**, the tiles behind the neighbor share what it gets or loses.
+- An edge stops where an app or its tile would get too small.
+- The edge of the display and the lines between the rows of a **Grid** cannot move. The window goes back to its tile when you let go.
 
 ## Closing a window
 

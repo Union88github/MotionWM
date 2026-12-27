@@ -1,4 +1,5 @@
 use super::*;
+use crate::render::compositor::window_node::fitted::border_px;
 
 fn make_grid(fill: impl Fn(usize, usize) -> TileCell) -> [TileCell; GRID_CELLS] {
     let mut grid = [TileCell::default(); GRID_CELLS];
@@ -44,8 +45,7 @@ fn dual_axis_growth_keeps_the_first_worst_band_and_ordered_strip_hash() {
         has_right_seam: true,
         has_bottom_strip: true,
         has_bottom_seam: true,
-        page: None,
-        fits_sdr: false,
+        ..Default::default()
     };
     let tied = analyze_resize_grid(&grid, 800, 400, 1600, 1280);
     assert_eq!(tied.worst_band_dark_bgr, Some([16; 3]));
@@ -94,6 +94,230 @@ fn reused_readback_clears_disappearing_strips_and_seams() {
                 !grew
             );
         }
+    }
+}
+
+/// What lies below the page shows in its last line then: the frame of the window, which looks
+/// like its border.
+#[cfg(windows)]
+#[test]
+fn a_window_that_grew_is_not_done_before_its_last_line_is_drawn() {
+    let d3d = crate::render::d3d11::D3d11Context::new().expect("D3D11 context");
+    let mut validator = GpuGridValidator::new(d3d.clone());
+    let page = [70, 77, 92, 255];
+    let frames = [[47, 47, 47, 108], [248, 184, 206, 255], [79, 67, 71, 255]];
+    let looks = [
+        // The size before, the frame, and up to where the page is drawn.
+        ("done", (399, 300), (1, 1), (399, 299), false),
+        ("wider", (399, 300), (1, 1), (398, 299), true),
+        ("wider by two", (398, 300), (2, 2), (396, 298), true),
+        ("higher", (400, 299), (1, 1), (399, 298), true),
+        ("both", (399, 299), (1, 1), (398, 298), true),
+        ("only moved", (400, 300), (1, 1), (398, 299), false),
+        // The app was done with a size in between.
+        ("much wider", (360, 300), (1, 1), (398, 299), true),
+        ("much wider and done", (360, 300), (1, 1), (399, 299), false),
+        ("much higher", (400, 120), (1, 2), (399, 297), true),
+        // The app leaves a line of its window free that looks like the border.
+        ("Chromium at 125 %", (360, 250), (2, 2), (398, 298), false),
+        (
+            "Chromium at 125 %, late",
+            (360, 250),
+            (2, 2),
+            (397, 298),
+            true,
+        ),
+        (
+            "Chromium at 125 %, a bit wider",
+            (399, 300),
+            (2, 2),
+            (398, 298),
+            false,
+        ),
+    ];
+    let mut check = |name: &str,
+                     (old, frame): ((u32, u32), (u32, u32)),
+                     pixel: &dyn Fn(u32, u32) -> [u8; 4]| {
+        let window = create_test_bgra_texture(&d3d, 400, 300, true, pixel);
+        let ticket = validator
+            .dispatch_frame(&window, old, (400, 300), 1000, frame, None)
+            .unwrap();
+        let mut grid = ResizeGridResult::default();
+        assert!(
+            validator
+                .try_read_resize_grid(ticket, false, &mut grid)
+                .unwrap()
+        );
+        let analysis = analyze_resize_grid(&grid, old.0 as i32, old.1 as i32, 400, 300);
+        assert_eq!(analysis.has_hole(false), grid.has_open_edge, "{name}");
+        assert!(!analysis.has_hole(true), "{name}");
+        let verdict = evaluate_frame_analysis(&analysis, 0.0, false);
+        let unpainted = FrameVerdict::Rejected(RejectReason::UnpaintedAlpha);
+        assert_eq!(
+            verdict == unpainted,
+            grid.has_open_edge,
+            "{name}: {verdict:?}"
+        );
+        grid.has_open_edge
+    };
+    for (name, old, width, drawn, is_open) in looks {
+        for frame in frames {
+            let is_page = |x, y| x < drawn.0 && y < drawn.1;
+            let window = |x, y| if is_page(x, y) { page } else { frame };
+            assert_eq!(
+                check(name, (old, width), &window),
+                is_open,
+                "{name} {frame:?}"
+            );
+        }
+        // Nothing tells the page from the frame.
+        assert!(!check(name, (old, width), &|_, _| page), "{name}");
+    }
+    // The last line of a page can be the track of a scroll bar.
+    let track = |x, _| match x {
+        399 => frames[1],
+        385.. => [110, 117, 132, 255],
+        _ => page,
+    };
+    for old in [399, 340] {
+        assert!(!check("scroll bar", ((old, 300), (1, 1)), &track));
+    }
+    // A window that lets something shine through tells nothing.
+    let glass = |x, _| {
+        if x < 398 {
+            [70, 77, 92, 200]
+        } else {
+            frames[0]
+        }
+    };
+    assert!(!check("see-through", ((399, 300), (1, 1)), &glass));
+    // Between the page and that line there can be nothing at all.
+    let late = |x, _| match x {
+        399 | 398 => frames[1],
+        393.. => [0; 4],
+        _ => page,
+    };
+    for old in [340, 200] {
+        assert!(check("empty", ((old, 300), (1, 1)), &late));
+    }
+}
+
+/// Chromium at 125 % had laid out its page for a window that was 18 pixels wider, and those
+/// had the color that Windows gives to an empty window.
+#[cfg(windows)]
+#[test]
+fn a_small_new_part_in_a_color_that_the_page_does_not_have_is_not_drawn_yet() {
+    let d3d = crate::render::d3d11::D3d11Context::new().expect("D3D11 context");
+    let mut validator = GpuGridValidator::new(d3d.clone());
+    let size = (400, 300);
+    let mut is_bare_since = |before: Before, pixel: &dyn Fn(u32, u32) -> [u8; 3]| {
+        let old = before.painted;
+        let window = create_test_bgra_texture(&d3d, size.0, size.1, true, |x, y| {
+            let is_frame = x.min(y) < 1 || x + 2 >= size.0 || y + 2 >= size.1;
+            let [b, g, r] = if is_frame {
+                [248, 184, 206]
+            } else {
+                pixel(x, y)
+            };
+            [b, g, r, 255]
+        });
+        let ticket = validator
+            .dispatch_frame(&window, before, size, 1000, (2, 2), Some(120))
+            .unwrap();
+        let mut grid = ResizeGridResult::default();
+        assert_eq!(
+            validator.try_read_resize_grid(ticket, false, &mut grid),
+            Ok(true)
+        );
+        let analysis = analyze_resize_grid(&grid, old.0 as i32, old.1 as i32, size.0 as i32, 300);
+        assert_eq!(analysis.has_bare_part, grid.has_bare_part);
+        grid.has_bare_part
+    };
+    // The app has also painted a size that nobody has seen.
+    let steps = |painted, last| Before { painted, last };
+    for (painted, ended, is_bare) in [(300, 382, true), (382, 382, true), (300, 340, false)] {
+        let late = |x, y| match (x < ended, y / 20 % 2) {
+            (true, 0) => [90, 60, 40],
+            (true, _) => [24, 19, 7],
+            _ => [30; 3],
+        };
+        let before = steps((painted, 300), (382, 300));
+        assert_eq!(is_bare_since(before, &late), is_bare, "{painted} {ended}");
+    }
+    let mut is_bare =
+        |old: (u32, u32), pixel: &dyn Fn(u32, u32) -> [u8; 3]| is_bare_since(old.into(), pixel);
+    let empty = [32, 32, 32];
+    let dark = [24, 19, 7];
+    // A photo that gets darker, and lines of text on it.
+    let photo = |x: u32, y: u32| {
+        let is_text = y % 24 < 11 && x % 90 < 70 && (x * 7 + y * 3) % 5 < 2;
+        let sky = 130 - (y / 3) as u8;
+        if is_text {
+            [220; 3]
+        } else {
+            [sky, sky / 2 + 45, sky / 3 + 50]
+        }
+    };
+    for by in [3, 5, 9, 18, 60, 140] {
+        let old = (size.0 - by, size.1 - by);
+        for page in [&photo as &dyn Fn(u32, u32) -> [u8; 3], &|_, _| dark] {
+            // The app can be done with the page up to the frame that the window had.
+            for ended in [0, 1, 2] {
+                let right = |x, y| if x + ended < old.0 { page(x, y) } else { empty };
+                assert!(is_bare((old.0, 300), &right), "{by} {ended}");
+                let below = |x, y| if y + ended < old.1 { page(x, y) } else { empty };
+                assert!(is_bare((400, old.1), &below), "{by} {ended}");
+                // Windows has drawn its title bar.
+                let title = |x, y| if y < 38 { [60; 3] } else { right(x, y) };
+                assert!(is_bare((old.0, 300), &title), "{by} {ended}");
+            }
+            assert!(!is_bare((old.0, 300), page), "{by}");
+            assert!(!is_bare((400, old.1), page), "{by}");
+            assert!(!is_bare(size, page));
+        }
+        // A margin, whose color is all around the page.
+        let margin = |x: u32, y: u32| {
+            let is_box = (45..old.0 - 3).contains(&x) && (90..old.1).contains(&y);
+            if is_box { [70, 60, 60] } else { empty }
+        };
+        assert!(!is_bare((old.0, 300), &margin), "{by}");
+        assert!(!is_bare((400, old.1), &margin), "{by}");
+    }
+    // Below or beside an empty page is a bar. It goes on to the corner if the app is done.
+    let status_bar = |end: u32| {
+        move |x: u32, y: u32| {
+            if x < end && y >= 268 {
+                [204, 122, 0]
+            } else {
+                [30; 3]
+            }
+        }
+    };
+    let side_bar = |end: u32| {
+        move |x: u32, y: u32| {
+            if x < 70 && y < end { [24; 3] } else { [30; 3] }
+        }
+    };
+    for by in [4, 9, 18, 60, 140] {
+        let old = (size.0 - by, size.1 - by);
+        for ended in [0, 1, 2] {
+            let late = status_bar(old.0 - ended);
+            assert!(is_bare((old.0, 300), &late), "{by} {ended}");
+            let late = side_bar(old.1 - ended);
+            assert!(is_bare((400, old.1), &late), "{by} {ended}");
+        }
+        assert!(!is_bare((old.0, 300), &status_bar(400)), "{by}");
+        assert!(!is_bare((400, old.1), &side_bar(300)), "{by}");
+    }
+    // The scroll bar of a page that is done, just as wide as the new part. Its shortest thumb
+    // can be anywhere.
+    for thumb in (47..268).step_by(7) {
+        let done = |x: u32, y: u32| match x {
+            379.. if (thumb..thumb + 21).contains(&y) => [90; 3],
+            379.. => empty,
+            _ => dark,
+        };
+        assert!(!is_bare((379, 300), &done), "{thumb}");
     }
 }
 
@@ -556,7 +780,7 @@ fn mixed_hdr_and_sdr_readbacks_preserve_srgb_colors_and_alpha() {
         ];
         let pending = requests.map(|(texture, white, expected)| {
             let ticket = validator
-                .dispatch_frame(texture, (64, 64), (384, 384), white, None)
+                .dispatch_frame(texture, (64, 64), (384, 384), white, (1, 1), None)
                 .unwrap();
             assert_eq!(ticket.is_compute, compute);
             (ticket, expected)
@@ -1312,6 +1536,8 @@ fn mixed_dpi_electron_quiescence_waits_past_gpu_rerasterization() {
 #[test]
 fn oled_centered_web_page_uses_quiescence_while_non_oled_and_seam_voids_reject() {
     let oled_painted_seam = FrameAnalysis {
+        has_open_edge: false,
+        has_bare_part: false,
         exposed_cells: 60,
         exposed_opaque_ratio: 1.0,
         unexposed_opaque_ratio: 1.0,
@@ -1421,7 +1647,7 @@ fn the_shader_reads_the_same_page_from_a_window_at_another_size() {
             }
         });
         let ticket = validator
-            .dispatch_frame(&texture, (w, h), (w, h), 1000, Some(120))
+            .dispatch_frame(&texture, (w, h), (w, h), 1000, (1, 1), Some(120))
             .unwrap();
         let mut grid = ResizeGridResult::default();
         assert!(
@@ -1468,8 +1694,9 @@ fn the_shader_finds_where_something_starts_and_ends_inside_of_a_cell() {
             let l = luma(x, y);
             [l, l, l, 255]
         });
+        let border = border_px(dpi) as u32;
         let ticket = validator
-            .dispatch_frame(&texture, size, size, 1000, Some(dpi))
+            .dispatch_frame(&texture, size, size, 1000, (border, border), Some(dpi))
             .unwrap();
         let mut grid = ResizeGridResult::default();
         assert_eq!(

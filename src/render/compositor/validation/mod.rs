@@ -1,8 +1,8 @@
 //! GPU compute-shader frame validation and adaptive per-application repaint profiling.
 //!
-//! Uses a D3D11 `cs_5_0` compute shader (compiled once via inbox `d3dcompiler_47.dll`,
-//! with automatic CPU-grid fallback) to analyze a 16x16 tile grid (9,216 pixels)
-//! across each captured WGC frame on the GPU and read back 4 KiB asynchronously
+//! Uses a D3D11 `cs_5_0` compute shader (`grid.hlsl`, which `build.rs` compiles, with
+//! automatic CPU-grid fallback) to analyze a 16x16 tile grid (9,216 pixels)
+//! across each captured WGC frame on the GPU and read back 6.5 KiB asynchronously
 //! via double-buffered `D3D11_MAP_FLAG_DO_NOT_WAIT` staging buffers.
 //!
 //! Detects:
@@ -22,6 +22,8 @@ mod profiler;
 mod sampling;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod zones;
 
 pub use analysis::{analyze_resize_grid, analyze_tile_grid};
 #[cfg(windows)]
@@ -34,16 +36,21 @@ pub use profiler::{
     AppRepaintProfiler, AppRepaintStats, CategoryRepaintStats, ClientEngineHint, TransitionCategory,
 };
 #[cfg(windows)]
-pub(in crate::render::compositor) use sampling::compile_shader;
+pub(crate) use zones::Before;
 
 use crate::render::compositor::diagnostics::RejectReason;
 
 pub const GRID_DIM: usize = 16;
 pub const GRID_CELLS: usize = GRID_DIM * GRID_DIM;
 pub const STRIP_CELLS: usize = GRID_DIM;
-/// 256 full-grid cells + 16 right outer-edge/strip + 16 bottom outer-edge/strip
-/// + 16 right seam-band + 16 bottom seam-band = 320 cells (5 KiB per slot).
-pub const RESIZE_GRID_CELLS: usize = GRID_CELLS + STRIP_CELLS * 4;
+/// The outer end and the seam of the new part, the last line of the page, the frame of the
+/// window and the page beside it, at the right and at the bottom.
+const EDGE_STRIPS: usize = 10;
+/// All of a small new part, the page before it, and lines across the old edges.
+const PART_STRIPS: usize = 6;
+/// The latter are there for two sizes that the window had.
+const STRIPS: usize = EDGE_STRIPS + PART_STRIPS * 2;
+pub const RESIZE_GRID_CELLS: usize = GRID_CELLS + STRIP_CELLS * STRIPS;
 const SUBGRID_SAMPLES_PER_CELL: u32 = 36; // 6x6 samples per tile
 const FLAT_SPREAD_MAX: u32 = 4;
 
@@ -64,6 +71,16 @@ pub struct ResizeGridResult {
     /// Every sampled color of this HDR capture exists in an ordinary window as well. Never
     /// set without a compute shader.
     pub fits_sdr: bool,
+    /// Nothing shows through the window. Never set without a compute shader.
+    pub is_opaque: bool,
+    /// How opaque most of the window is. See [`shows_through`].
+    pub page_alpha: u8,
+    /// The window has grown, and the app has not drawn the last line of its page yet. Never
+    /// set without a compute shader.
+    pub has_open_edge: bool,
+    /// The window has grown a bit, and the app has not drawn the new part. See the `gpu`
+    /// module. Only for windows whose page is followed.
+    pub has_bare_part: bool,
 }
 
 impl Default for ResizeGridResult {
@@ -80,7 +97,39 @@ impl Default for ResizeGridResult {
             has_bottom_seam: false,
             page: None,
             fits_sdr: false,
+            is_opaque: false,
+            page_alpha: u8::MAX,
+            has_open_edge: false,
+            has_bare_part: false,
         }
+    }
+}
+
+/// Whether the user sees what lies behind a page of this alpha, like that of a terminal with a
+/// transparent background.
+pub(in crate::render::compositor) const fn shows_through(page_alpha: u8) -> bool {
+    page_alpha < 250
+}
+
+#[cfg(windows)]
+impl ResizeGridResult {
+    /// Right, bottom, right seam and bottom seam.
+    fn strips_mut(&mut self) -> [&mut [TileCell; STRIP_CELLS]; 4] {
+        [
+            &mut self.right_strip,
+            &mut self.bottom_strip,
+            &mut self.right_seam_strip,
+            &mut self.bottom_seam_strip,
+        ]
+    }
+
+    fn set_strips(&mut self, there: [bool; 4]) {
+        [
+            self.has_right_strip,
+            self.has_bottom_strip,
+            self.has_right_seam,
+            self.has_bottom_seam,
+        ] = there;
     }
 }
 
@@ -154,6 +203,11 @@ impl TileCell {
     }
 
     #[inline]
+    fn luma_range(self) -> [u8; 2] {
+        [self.w3 as u8, (self.w3 >> 8) as u8]
+    }
+
+    #[inline]
     pub fn beyond_sdr_count(self) -> u32 {
         self.w3 >> 24
     }
@@ -212,6 +266,10 @@ pub struct FrameAnalysis {
     /// The flattest dark band has a color that the old area shows too, so it is
     /// part of the page and not a gutter.
     pub dark_band_in_page: bool,
+    /// See [`ResizeGridResult::has_open_edge`].
+    pub has_open_edge: bool,
+    /// See [`ResizeGridResult::has_bare_part`].
+    pub has_bare_part: bool,
     pub narrow_vertical_only: bool,
     pub narrow_marginal_strip: bool,
     pub large_horizontal_growth: bool,
@@ -232,17 +290,17 @@ impl FrameAnalysis {
 
     /// Whether a part of the new area is still empty in an app that has no transparent ones.
     pub(in crate::render::compositor) fn has_hole(&self, is_transparent_app: bool) -> bool {
+        let is_open = self.exposed_opaque_ratio < 0.75 || self.worst_band_opaque_ratio < 0.75;
         self.exposed_cells > 0
             && !is_transparent_app
-            && self.unexposed_opaque_ratio >= 0.90
-            && (self.exposed_opaque_ratio < 0.75 || self.worst_band_opaque_ratio < 0.75)
+            && (self.has_open_edge || self.unexposed_opaque_ratio >= 0.90 && is_open)
     }
 
     /// Whether the app has drawn something everywhere in the new area.
     pub(in crate::render::compositor) fn is_opaque(&self, is_transparent_app: bool) -> bool {
+        let is_closed = self.exposed_opaque_ratio >= 0.99 && self.worst_band_opaque_ratio >= 0.99;
         is_transparent_app
-            || self.unexposed_opaque_ratio < 0.90
-            || (self.exposed_opaque_ratio >= 0.99 && self.worst_band_opaque_ratio >= 0.99)
+            || !self.has_open_edge && (self.unexposed_opaque_ratio < 0.90 || is_closed)
     }
 }
 

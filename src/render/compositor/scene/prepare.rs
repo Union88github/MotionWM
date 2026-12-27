@@ -1,4 +1,7 @@
+use super::others::Looks;
 use super::*;
+use crate::render::compositor::validation::shows_through;
+use crate::win32::order::WindowOrder;
 
 /// A window that leaves may have a fresh picture, which is there at once.
 fn fresh_leaver(
@@ -6,7 +9,7 @@ fn fresh_leaver(
     stage: &MonitorStage,
     target: &TrackTarget,
     hwnd: isize,
-) -> Option<PendingExit> {
+) -> Option<Leaver> {
     let rect = target.start.rect;
     let title = query_window_title_hash(hwnd);
     let size = (rect.width, rect.height);
@@ -22,16 +25,10 @@ fn fresh_leaver(
         .ok()?;
     let size = (meta.content_width as i32, meta.content_height as i32);
     let is_it = meta.hwnd == hwnd && meta.monitor_id == stage.monitor_id;
-    (is_it && pending_exit_size_matches(size, rect)).then(|| PendingExit {
-        window: target.window,
-        monitor_id: stage.monitor_id,
-        scale: stage.scale,
-        tile_rect: rect,
-        start_pose: None,
-        source_content_size: size,
+    (is_it && fills_tile(size, rect)).then(|| Leaver {
         source: StillSource::GpuSurface(picture),
+        size,
         see_through: f32::from(Win32Backend::opacity(hwnd)) / 255.0,
-        captured_at: Instant::now(),
     })
 }
 
@@ -47,16 +44,13 @@ fn freeze_leaver(
     stage: &MonitorStage,
     target: &TrackTarget,
     hwnd: isize,
-) -> Option<PendingExit> {
+) -> Option<Leaver> {
     let backend = Win32Backend::new();
     let rect = target.start.rect;
     let raw = Win32Backend::raw_window_rect(hwnd)?;
     let seen = backend.extended_frame_bounds(hwnd)?;
     let size = (seen.width, seen.height);
-    if !backend.is_uncloaked(hwnd)
-        || !stage.area.overlaps(rect)
-        || !pending_exit_size_matches(size, rect)
-    {
+    if !backend.is_uncloaked(hwnd) || !stage.area.overlaps(rect) || !fills_tile(size, rect) {
         return None;
     }
     let bands = dev
@@ -69,16 +63,10 @@ fn freeze_leaver(
             Known::default(),
         )
         .ok()?;
-    Some(PendingExit {
-        window: target.window,
-        monitor_id: stage.monitor_id,
-        scale: stage.scale,
-        tile_rect: rect,
-        start_pose: None,
-        source_content_size: size,
+    Some(Leaver {
         source: StillSource::DwmFrozen(bands),
+        size,
         see_through: f32::from(Win32Backend::opacity(hwnd)) / 255.0,
-        captured_at: Instant::now(),
     })
 }
 
@@ -112,6 +100,7 @@ pub(super) fn frame_look(
         },
         framed: !fullscreen && hwnd.is_none_or(has_frame),
         rounded: config.rounded_corners && corner != Some(Corner::Square),
+        small: false,
         dark,
         active,
         border_bgra: if active {
@@ -120,6 +109,8 @@ pub(super) fn frame_look(
             config.unfocused_border_bgra
         },
         hdr_page,
+        is_glass: known.shows_through(window)
+            || hwnd.is_some_and(|hwnd| Win32Backend::opacity(hwnd) < 255),
     }
 }
 
@@ -186,6 +177,7 @@ impl HybridCompositor {
                 dpi,
                 axes,
                 bars: true,
+                is_new: self.edge_fills.is_new(target.window),
             };
             if axes == (false, false)
                 || self.edge_fills.knows(&wanted)
@@ -222,7 +214,6 @@ impl HybridCompositor {
             return false;
         }
         self.pool.expire();
-        self.purge_expired_pending_exits(Instant::now());
         self.last_transition_kind = kind;
         self.last_transition_was_divider = divider;
         if divider {
@@ -280,6 +271,7 @@ impl HybridCompositor {
             self.read_unknown_edges(targets, hwnd_by_window);
         }
         self.step("edges");
+        self.raise_ready(home, targets, now_ns);
         let openings: HashMap<isize, Opening> = targets
             .iter()
             .filter(|t| t.start.alpha < t.end.alpha)
@@ -297,6 +289,13 @@ impl HybridCompositor {
                 self.last_warm_attempt.clear();
             }
         }
+        let mut order = WindowOrder::now();
+        let moving = targets.iter().filter(|t| t.start != t.end);
+        let moving = moving.filter_map(|t| hwnd_by_window.get(&t.window));
+        let moving: Vec<_> = moving.copied().collect();
+        let expected = &self.expected;
+        let is_known =
+            |hwnd| hwnd_by_window.values().any(|&h| h == hwnd) || expected.contains_key(&hwnd);
         for stage in &mut self.stages {
             let affected = home.map_or_else(
                 || {
@@ -307,8 +306,15 @@ impl HybridCompositor {
                 },
                 |area| area == stage.area,
             );
+            // Nobody sees the tiles behind a game or a video. They must not show up above it.
+            let covered = affected && home.is_none() && order.hides(&moving, stage.screen);
+            if covered {
+                for target in targets.iter().filter(|t| stage.area.overlaps(t.end.rect)) {
+                    timeline.leave_out(target.window);
+                }
+            }
 
-            if !affected {
+            if !affected || covered {
                 // A display finishes its own motion.
                 if !stage.visible
                     && !stage.is_workspace_slide
@@ -330,16 +336,16 @@ impl HybridCompositor {
             let stage_had_active = stage.has_active_nodes();
             let stood_by = stage.stands_by();
             stage.begin_transition(timeline, workspace_area.is_some());
+            stage.stood_by = stood_by;
             stage.renew_wallpaper(&self.dev);
 
             let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
             let mut attached_count = 0usize;
-            let now_instant = Instant::now();
 
             for &target in targets {
                 let hwnd = hwnd_by_window.get(&target.window).copied();
                 let active = focused_window == Some(target.window);
-                let look = frame_look(
+                let mut look = frame_look(
                     &mut self.edge_fills,
                     &self.config,
                     (stage.scale, stage.area),
@@ -359,30 +365,26 @@ impl HybridCompositor {
                             target.end = target.start;
                         }
                     }
-                    let retained = self.pending_exits.iter().position(|exit| {
-                        exit.matches(&target, stage.monitor_id, stage.scale, now_instant)
-                    });
-                    let exit = if let Some(index) = retained {
-                        self.pending_exits.remove(index)
-                    } else if let Some(&hwnd) = hwnd_by_window.get(&target.window)
-                        // One that is still on its way would jump to where it was going.
-                        && !is_on_its_way(stage, &target)
-                        && let Some(exit) = fresh_leaver(&mut self.pool, stage, &target, hwnd)
-                            .or_else(|| {
-                                any_needs_snapshot_sync = true;
-                                freeze_leaver(&self.dev, stage, &target, hwnd)
-                            })
-                    {
-                        exit
-                    } else {
+                    // One that is still on its way would jump to where it was going.
+                    let Some(&hwnd) = hwnd_by_window
+                        .get(&target.window)
+                        .filter(|_| !is_on_its_way(stage, &target))
+                    else {
                         continue;
                     };
-                    let content_size = exit.source_content_size;
+                    let leaver = fresh_leaver(&mut self.pool, stage, &target, hwnd).or_else(|| {
+                        any_needs_snapshot_sync = true;
+                        freeze_leaver(&self.dev, stage, &target, hwnd)
+                    });
+                    let Some(leaver) = leaver else {
+                        continue;
+                    };
+                    let content_size = leaver.size;
                     if stage
-                        .attach_retained_exit(
+                        .attach_leaver(
                             &self.dev,
                             target,
-                            exit,
+                            leaver,
                             &mut self.frame_skins,
                             look,
                             now_ns,
@@ -486,6 +488,9 @@ impl HybridCompositor {
                         f32::from(Win32Backend::planned_opacity(hwnd, percent)) / 255.0
                     },
                 );
+                node.is_opaque = self.pool.is_opaque(target.window);
+                node.page_alpha = self.pool.page_alpha(target.window);
+                node.is_on_top = timeline.is_on_top(target.window);
                 let is_interrupted = was_active || stage_had_active || recent_transfer;
 
                 // Compute display-local path for cross-monitor transfers, preserving
@@ -570,12 +575,17 @@ impl HybridCompositor {
                     divider,
                     false,
                 );
-                if (needs_hidden_paint || (unpainted && local_path.is_none()))
+                // A hand can move an edge by a single pixel. The window itself would show that
+                // at once, and its tile a little later.
+                let (starts, ends) = (start_pose.rect, end_pose.rect);
+                let is_small_step =
+                    divider && (starts.width, starts.height) != (ends.width, ends.height);
+                if (needs_hidden_paint || is_small_step || (unpainted && local_path.is_none()))
                     && initial_shape == TileTransitionShape::ConstantSize
                 {
                     initial_shape = TileTransitionShape::Grow {
                         cached_dest: false,
-                        is_divider: false,
+                        is_divider: divider,
                     };
                 }
                 // A local reflow starts on the image already on screen. A cached
@@ -820,9 +830,10 @@ impl HybridCompositor {
                 let dpi_differs = source_dpi != 0 && source_dpi != stage.scale.dpi_x;
                 // DWM pays for every frozen slice, so cover only an axis that moves.
                 // A window that leaves for another display keeps its size on the way out.
+                let least = if divider { 1 } else { 2 };
                 let resizes = |now: i32, lengths: [i32; 2]| {
                     let mut lengths = lengths.iter();
-                    !is_leave && lengths.any(|l| dpi_differs || l.abs_diff(now) > 1)
+                    !is_leave && lengths.any(|l| dpi_differs || l.abs_diff(now) >= least)
                 };
                 let resized_axes = (
                     resizes(
@@ -892,7 +903,9 @@ impl HybridCompositor {
                     authoritative_content = AuthoritativeContent::SourceSnapshot;
                 } else if shape == TileTransitionShape::PopIn && was_uncloaked {
                     let id = (target.window, hwnd, pid);
-                    bg_hint = Some(self.app_colors.of_new_window(id, look.dark));
+                    let color = self.app_colors.of_new_window(id, look.dark);
+                    bg_hint = Some(color);
+                    look.is_glass |= shows_through(color[3]);
                 } else if !matches!(
                     shape,
                     TileTransitionShape::ConstantSize | TileTransitionShape::PopIn
@@ -1074,6 +1087,7 @@ impl HybridCompositor {
                                 })
                             && let margins =
                                 Margins::new(size, lookup_dpi, node.edge_bars.of(size))
+                                    .see_through(shows_through(node.page_alpha))
                                     .around(cut.as_ref(), size)
                                     .only(resized_axes)
                             // A new picture would be empty in its first frame.
@@ -1139,7 +1153,9 @@ impl HybridCompositor {
                             && let Some(bands) = self.dev.freeze_live(
                                 node,
                                 size,
-                                Margins::new(size, lookup_dpi, None).only(resized_axes),
+                                Margins::new(size, lookup_dpi, None)
+                                    .see_through(shows_through(node.page_alpha))
+                                    .only(resized_axes),
                                 known,
                             )
                         {
@@ -1178,12 +1194,13 @@ impl HybridCompositor {
                 let covered_growth = workspace_return
                     && source_backing.is_some()
                     && matches!(shape, TileTransitionShape::Grow { .. });
-                let live_visual = if reuse_live
+                let reuse_live = reuse_live
                     && node
                         .live
                         .as_ref()
-                        .is_some_and(|live| live.origin == (pad_l, pad_t))
-                {
+                        .is_some_and(|live| live.origin == (pad_l, pad_t));
+                node.has_new_live = !reuse_live;
+                let live_visual = if reuse_live {
                     node.live.take()
                 } else if !(is_leave
                     || divider && !live_move
@@ -1270,6 +1287,12 @@ impl HybridCompositor {
                 } else {
                     "None"
                 };
+
+                if bg_hint.is_none() && shape.exposes_new_pixels() {
+                    // Another window has covered it all the time.
+                    let id = (target.window, hwnd, pid);
+                    bg_hint = Some(self.app_colors.of_new_window(id, look.dark));
+                }
 
                 node.needs_snapshot_sync = needs_sync;
                 any_needs_snapshot_sync |= needs_sync;
@@ -1374,7 +1397,15 @@ impl HybridCompositor {
                 );
             }
 
-            stage.finish_attachment(&self.dev, focused_window, now_ns);
+            if attached_count > 0 {
+                let looks = Looks {
+                    known: &mut self.edge_fills,
+                    skins: &mut self.frame_skins,
+                    config: &self.config,
+                };
+                stage.attach_others(&self.dev, looks, &mut order, is_known);
+            }
+            stage.finish_attachment(&self.dev, &order, focused_window, now_ns);
             if attached_count > 0 {
                 any_prepared = true;
             } else {

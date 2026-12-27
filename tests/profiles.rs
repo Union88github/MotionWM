@@ -953,3 +953,190 @@ fn a_removed_display_brings_no_second_fullscreen_app() {
     model.toggle_fullscreen().unwrap();
     assert_eq!(placements(&model).len(), 3);
 }
+
+mod dragged_edges {
+    use super::*;
+    use std::collections::HashMap;
+
+    const SIDES: [Direction; 4] = [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ];
+    /// What fits the buttons of a title bar.
+    const SMALLEST: i32 = 140;
+
+    fn edge(r: Rect, side: Direction) -> i32 {
+        match side {
+            Direction::Left => r.left(),
+            Direction::Right => r.right(),
+            Direction::Up => r.top(),
+            Direction::Down => r.bottom(),
+        }
+    }
+
+    fn tiles(model: &WorkspaceModel) -> HashMap<WindowId, Rect> {
+        let tiles = placements(model).into_iter().filter(|p| p.monitor == 1);
+        tiles.map(|p| (p.window, p.rect)).collect()
+    }
+
+    /// Whether the tiles fill the display with the same gap everywhere.
+    fn is_tight(tiles: &HashMap<WindowId, Rect>) -> bool {
+        let area = Rect::new(5, 5, 1210, 810);
+        let grown = tiles
+            .values()
+            .map(|r| Rect::new(r.x - 5, r.y - 5, r.width + 10, r.height + 10));
+        let grown: Vec<_> = grown.collect();
+        let apart = |i: usize| grown[i + 1..].iter().all(|r| !r.overlaps(grown[i]));
+        let covered: i32 = grown.iter().map(|r| r.width * r.height).sum();
+        (0..grown.len()).all(apart)
+            && covered == (area.width + 10) * (area.height + 10)
+            && tiles.values().all(|r| {
+                r.left() >= area.left()
+                    && r.top() >= area.top()
+                    && r.right() <= area.right()
+                    && r.bottom() <= area.bottom()
+            })
+    }
+
+    #[test]
+    fn one_line_moves_and_everything_else_stays() {
+        let mut state = 1u32;
+        let mut upto = |sides: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % sides
+        };
+        let (mut moved, mut stopped) = (0, 0);
+        for (mode, count) in LayoutMode::ALL
+            .iter()
+            .flat_map(|m| (1..=6).map(move |n| (*m, n)))
+        {
+            let mut model = setup(mode, count);
+            for step in 0..80 {
+                let id = WindowId(1 + upto(count));
+                let old = tiles(&model);
+                let Some(&before) = old.get(&id) else {
+                    // A column that is not on screen.
+                    model.focus_window(id).unwrap();
+                    continue;
+                };
+                let side = SIDES[upto(4) as usize];
+                let from = edge(before, side);
+                let to = from + upto(801) as i32 - 400;
+                model.drag_edge(id, side, to);
+                let new = tiles(&model);
+                let after = new[&id];
+                let place = format!("{mode:?} {count} step {step}: {id:?} {side:?} {from} to {to}");
+
+                assert!(is_tight(&new), "{place}: {new:?}");
+                for other in SIDES.into_iter().filter(|s| *s != side) {
+                    assert_eq!(edge(after, other), edge(before, other), "{place} {other:?}");
+                }
+                let at = edge(after, side);
+                assert!(
+                    (from.min(to)..=from.max(to)).contains(&at),
+                    "{place} is at {at}"
+                );
+                let along = |r: &Rect| match side {
+                    Direction::Left | Direction::Right => r.width,
+                    _ => r.height,
+                };
+                let is_neighbor = |id: &WindowId| {
+                    let gap = if side == Direction::Left || side == Direction::Up {
+                        -10
+                    } else {
+                        10
+                    };
+                    SIDES.iter().any(|s| {
+                        matches!(s, Direction::Left | Direction::Right)
+                            == matches!(side, Direction::Left | Direction::Right)
+                            && [from, from + gap].contains(&edge(old[id], *s))
+                    })
+                };
+                for (other, rect) in &new {
+                    assert!(
+                        along(rect) >= SMALLEST.min(along(&old[other])),
+                        "{place} {other:?}"
+                    );
+                    let may_move = is_neighbor(other) || mode == LayoutMode::Dwindle;
+                    assert!(may_move || rect == &old[other], "{place} moves {other:?}");
+                }
+                if at != from {
+                    moved += 1;
+                }
+                if at != from && at != to {
+                    stopped += 1;
+                    let least = new.values().map(along).min().unwrap();
+                    // A half of a split has at least a tenth of the space.
+                    assert!(
+                        least <= SMALLEST + 2 || mode == LayoutMode::Dwindle,
+                        "{place}: {new:?}"
+                    );
+                }
+                // All the way back, as if nothing had happened. A narrow column that has
+                // got more space does not give it back.
+                model.drag_edge(id, side, from);
+                let back = tiles(&model);
+                if old.values().all(|r| along(r) >= SMALLEST) {
+                    assert_eq!(back[&id], before, "{place} and back");
+                }
+                model.drag_edge(id, side, to);
+                assert_eq!(edge(tiles(&model)[&id], side), at, "{place} twice");
+            }
+        }
+        assert!(
+            moved > 900 && stopped > 100,
+            "{moved} moved, {stopped} stopped"
+        );
+    }
+
+    #[test]
+    fn a_line_stops_where_an_app_needs_the_space() {
+        let mut model = setup(LayoutMode::EqualColumns, 3);
+        model.set_min_size(WindowId(2), Some((300, 100))).unwrap();
+        let third = tile(&model, 3);
+        model.drag_edge(WindowId(1), Direction::Right, 700);
+        assert_eq!(tile(&model, 2).width, 300);
+        assert_eq!(tile(&model, 2).right(), third.left() - 10);
+        assert_eq!(tile(&model, 3), third);
+        // It comes back with the pointer, not before.
+        model.drag_edge(WindowId(1), Direction::Right, 600);
+        assert_eq!(tile(&model, 2).width, 300);
+        model.drag_edge(WindowId(1), Direction::Right, 300);
+        assert_eq!(tile(&model, 1).right(), 300);
+    }
+
+    #[test]
+    fn the_other_side_of_a_nested_window_stays() {
+        // 1 | (2 above (3 | 4))
+        let mut model = setup(LayoutMode::Dwindle, 4);
+        let (three, four) = (tile(&model, 3), tile(&model, 4));
+        model.drag_edge(WindowId(3), Direction::Left, three.left() - 100);
+        assert_eq!(tile(&model, 3).left(), three.left() - 100);
+        assert_eq!(tile(&model, 3).right(), three.right());
+        assert_eq!(tile(&model, 4), four);
+        assert_eq!(tile(&model, 2).left(), three.left() - 100);
+        assert_eq!(tile(&model, 1).right(), three.left() - 110);
+    }
+
+    #[test]
+    fn floating_and_fullscreen_windows_have_no_lines() {
+        let mut model = setup(LayoutMode::EqualColumns, 3);
+        model.focus_window(WindowId(2)).unwrap();
+        model.toggle_fullscreen().unwrap();
+        let before = placements(&model);
+        model.drag_edge(WindowId(1), Direction::Right, 100);
+        model.drag_edge(WindowId(2), Direction::Right, 100);
+        assert_eq!(placements(&model), before);
+        model.toggle_fullscreen().unwrap();
+        model.toggle_floating().unwrap();
+        let before = placements(&model);
+        model.drag_edge(WindowId(2), Direction::Right, 100);
+        assert_eq!(placements(&model), before);
+        model.drag_edge(WindowId(1), Direction::Right, 300);
+        assert_eq!(tile(&model, 3).left(), 310);
+    }
+}

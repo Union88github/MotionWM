@@ -928,7 +928,7 @@ mod tests {
                     tracker.judge_new(&new.page, old, dice.upto(2) == 0);
                     tracker.judge_at(&new.page, old, size.1 - dice.upto(40));
                     tracker.recognizes(&new.page);
-                    tracker.shows_page_of(&new.page, old);
+                    tracker.judge_small_step(&new.page, old);
                 }
                 before.insert(
                     0,

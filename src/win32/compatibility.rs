@@ -1,3 +1,6 @@
+use std::time::{Duration, Instant};
+
+use super::order::WindowOrder;
 use super::{HandleFingerprint, PlatformBackend, Rect, Win32Backend};
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
@@ -158,6 +161,13 @@ const LAYER: usize = 8;
 const ALPHA_SHIFT: u32 = 8;
 const LAYER_MASK: usize = LAYER | ((u8::MAX as usize) << ALPHA_SHIFT);
 
+/// How long an app may take to answer before its frame changes.
+const ANSWER: Duration = Duration::from_millis(15);
+/// The same when nobody will ask it again.
+const LAST_ANSWER: Duration = Duration::from_millis(250);
+/// How much of that all apps get together.
+const LAST_ANSWERS: Duration = Duration::from_secs(1);
+
 fn changes(h: HWND) -> usize {
     unsafe { GetPropW(h, PROPERTY).0 as usize }
 }
@@ -202,6 +212,27 @@ fn takes_opacity(h: HWND, ours: bool) -> bool {
     (!layered || ours) && unsafe { GetClassLongW(h, GCL_STYLE) } & (CS_CLASSDC.0 | CS_OWNDC.0) == 0
 }
 
+/// Where a window belongs in the order of all windows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Band {
+    /// Where its app wants it.
+    Own,
+    /// Among the normal windows, also if its app wants it on top.
+    Normal,
+    /// Where [`Win32Backend::lift`] or [`Win32Backend::sink`] has put it.
+    Floating,
+}
+
+/// Moves a window in the order of all windows, as soon as its app gets to it. Its dialogs
+/// come along, unless it goes `alone`.
+fn put_after(h: HWND, after: HWND, alone: bool) -> bool {
+    let mut flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+    if alone {
+        flags |= SWP_NOOWNERZORDER;
+    }
+    unsafe { SetWindowPos(h, Some(after), 0, 0, 0, 0, flags) }.is_ok()
+}
+
 fn alpha_of(percent: u8) -> u8 {
     ((u32::from(percent.clamp(1, 100)) * 255 + 50) / 100) as u8
 }
@@ -231,13 +262,122 @@ impl Win32Backend {
         }
     }
 
-    /// Only changes opt-in attributes. None restores the original topmost band.
+    /// Puts a floating window directly below `above`, which is always on top. From now on, so
+    /// are the window and its dialogs.
+    pub fn lift(&mut self, fp: HandleFingerprint, above: isize) -> bool {
+        if !self.is_window_valid(fp) {
+            return false;
+        }
+        let h = HWND(fp.hwnd as *mut _);
+        if !Self::is_topmost(fp.hwnd) {
+            let old = changes(h);
+            let is_own = old & BELOW != 0;
+            if !record(h, if is_own { old & !BELOW } else { old | ABOVE }) {
+                return false;
+            }
+            if !put_after(h, HWND_TOPMOST, true) {
+                record(h, old);
+                return false;
+            }
+            self.styled.insert(fp);
+            // If one of its dialogs is in sight, Windows takes only those along that are. The
+            // others would show up below their own app later.
+            for dialog in WindowOrder::now().dialogs_of(fp.hwnd) {
+                let d = HWND(dialog as *mut _);
+                if !Self::is_topmost(dialog) && record(d, changes(d) | ABOVE) {
+                    put_after(d, HWND_TOPMOST, true);
+                }
+            }
+        }
+        put_after(h, HWND(above as *mut _), false)
+    }
+
+    /// Puts a floating window among the normal ones, directly below the first of `places` that
+    /// Windows allows. One that its own app keeps on top stays there.
+    pub fn sink(&mut self, fp: HandleFingerprint, places: &[isize]) -> bool {
+        let h = HWND(fp.hwnd as *mut _);
+        let is_lifted = changes(h) & ABOVE != 0;
+        if !self.is_window_valid(fp) || (Self::is_topmost(fp.hwnd) && !is_lifted) {
+            return false;
+        }
+        let mut places = places.iter().map(|&place| HWND(place as *mut _));
+        let sinks = places.any(|place| put_after(h, place, false));
+        if sinks && is_lifted {
+            self.forget_lift(fp);
+        }
+        sinks
+    }
+
+    /// Puts a window that is always on top among the normal ones until the next
+    /// [`Self::lift`].
+    pub fn lower(&mut self, fp: HandleFingerprint) {
+        let h = HWND(fp.hwnd as *mut _);
+        let old = changes(h);
+        if !self.is_window_valid(fp) || !Self::is_topmost(fp.hwnd) {
+            return;
+        }
+        if old & ABOVE != 0 {
+            self.put_back(fp);
+        } else if record(h, old | BELOW) {
+            // Its own app has put it there.
+            self.styled.insert(fp);
+            if !put_after(h, HWND_NOTOPMOST, false) {
+                record(h, old);
+            }
+        }
+    }
+
+    /// Puts a window that was lifted back among the normal ones.
+    pub fn put_back(&mut self, fp: HandleFingerprint) {
+        let h = HWND(fp.hwnd as *mut _);
+        if self.is_window_valid(fp)
+            && changes(h) & ABOVE != 0
+            && put_after(h, HWND_NOTOPMOST, false)
+        {
+            self.forget_lift(fp);
+        }
+    }
+
+    /// The window is on its way down, and Windows takes all of its dialogs along.
+    fn forget_lift(&mut self, fp: HandleFingerprint) {
+        for dialog in WindowOrder::now().dialogs_of(fp.hwnd) {
+            let d = HWND(dialog as *mut _);
+            let old = changes(d);
+            if old & ABOVE != 0 {
+                record(d, old & !ABOVE);
+            }
+        }
+        let h = HWND(fp.hwnd as *mut _);
+        let next = changes(h) & !ABOVE;
+        if record(h, next) && next == 0 {
+            self.styled.remove(&fp);
+        }
+    }
+
+    /// All windows that [`Self::lift`] has put on top.
+    pub fn lifted(&self) -> Vec<HandleFingerprint> {
+        let is_lifted = |fp: &&HandleFingerprint| changes(HWND(fp.hwnd as *mut _)) & ABOVE != 0;
+        self.styled.iter().filter(is_lifted).copied().collect()
+    }
+
+    /// Only changes what the user has asked for.
     pub fn apply_style(
         &mut self,
         fp: HandleFingerprint,
         hide_title: bool,
         opacity: u8,
-        topmost: Option<bool>,
+        band: Band,
+    ) {
+        self.change_style(fp, hide_title, opacity, band, ANSWER);
+    }
+
+    fn change_style(
+        &mut self,
+        fp: HandleFingerprint,
+        hide_title: bool,
+        opacity: u8,
+        band: Band,
+        patience: Duration,
     ) {
         if !self.is_window_valid(fp) {
             self.styled.remove(&fp);
@@ -248,7 +388,7 @@ impl Win32Backend {
         if old != 0 {
             self.styled.insert(fp);
         }
-        if old == 0 && !hide_title && opacity >= 100 && topmost.is_none() {
+        if old == 0 && !hide_title && opacity >= 100 && band != Band::Normal {
             self.styled.remove(&fp);
             return;
         }
@@ -271,7 +411,11 @@ impl Win32Backend {
             BELOW => true,
             _ => above,
         };
-        let wanted = topmost.unwrap_or(original);
+        let wanted = match band {
+            Band::Own => original,
+            Band::Normal => false,
+            Band::Floating => above,
+        };
         let mut next = if hide { CAPTION } else { 0 };
         if dim {
             next |= LAYER | (usize::from(alpha) << ALPHA_SHIFT);
@@ -293,7 +437,7 @@ impl Win32Backend {
                     WPARAM(0),
                     LPARAM(0),
                     SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-                    15,
+                    patience.as_millis() as u32,
                     None,
                 )
             }
@@ -331,19 +475,23 @@ impl Win32Backend {
             next |= old & LAYER_MASK;
         }
 
+        if caption_changed {
+            let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+            let flags = flags | SWP_ASYNCWINDOWPOS | SWP_FRAMECHANGED;
+            let _ = unsafe { SetWindowPos(h, None, 0, 0, 0, 0, flags) };
+        }
         let reorder = above != wanted || (old & (ABOVE | BELOW)) != (next & (ABOVE | BELOW));
-        if caption_changed || reorder {
-            let mut flags =
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
-            if caption_changed {
-                flags |= SWP_FRAMECHANGED;
-            }
-            if !reorder {
-                flags |= SWP_NOZORDER;
-            }
+        if reorder && band != Band::Floating {
             let z = if wanted { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            if unsafe { SetWindowPos(h, Some(z), 0, 0, 0, 0, flags) }.is_err() {
+            if !put_after(h, z, wanted) {
                 next = (next & !(ABOVE | BELOW)) | (old & (ABOVE | BELOW));
+            } else if old & ABOVE != 0 {
+                self.forget_lift(fp);
+            } else if wanted {
+                // They have gone down together with it.
+                for dialog in WindowOrder::now().dialogs_of(fp.hwnd) {
+                    put_after(HWND(dialog as *mut _), HWND_TOPMOST, true);
+                }
             }
         }
         if record(h, next) && next == 0 {
@@ -354,12 +502,28 @@ impl Win32Backend {
     }
 
     pub fn restore_style(&mut self, fp: HandleFingerprint) {
-        self.apply_style(fp, false, 100, None);
+        self.apply_style(fp, false, 100, Band::Own);
     }
 
+    /// Gives `windows` that a crashed session has left changed their own look and place back.
+    pub fn restore_left_styles(&mut self, windows: &[isize]) -> usize {
+        let is_changed = |h: &&isize| changes(HWND(**h as *mut _)) != 0;
+        for &hwnd in windows.iter().filter(is_changed) {
+            if let Some(pid) = Self::current_pid(hwnd) {
+                self.styled.insert(HandleFingerprint { hwnd, pid });
+            }
+        }
+        self.restore_styles()
+    }
+
+    /// Gives all windows their own look and place back, because MotionWM leaves. Returns how
+    /// many are still changed.
     pub fn restore_styles(&mut self) -> usize {
+        let begun = Instant::now();
         for fp in self.styled.iter().copied().collect::<Vec<_>>() {
-            self.restore_style(fp);
+            let left = LAST_ANSWERS.saturating_sub(begun.elapsed());
+            let patience = left.clamp(ANSWER, LAST_ANSWER);
+            self.change_style(fp, false, 100, Band::Own, patience);
         }
         self.styled.len()
     }

@@ -24,6 +24,8 @@ pub mod frame;
 pub mod glass;
 #[cfg(windows)]
 mod layers;
+#[cfg(windows)]
+pub mod place;
 #[cfg(test)]
 mod tests;
 
@@ -153,7 +155,10 @@ pub fn compute_source_content_scale(source_backing_dpi: u32, target_dpi: u32) ->
 use {
     crate::layout::{Rect, WindowId},
     crate::render::compositor::handoff::HandoffPlan,
-    crate::render::compositor::scheduler::{LocalTransferPath, win_sched},
+    crate::render::compositor::scheduler::{
+        LocalTransferPath,
+        win_sched::{self, Begin, Fade},
+    },
     crate::render::compositor::state::{HandoffReason, NodeEvent, WindowStateMachine},
     crate::render::compositor::validation::{
         ClientEngineHint, GRID_DIM, SafeEdgeBands, TransitionCategory,
@@ -164,6 +169,7 @@ use {
     frame::{FrameLook, FrameSkins, WindowFrame},
     glass::{Backing, Glass, Hides, Passing, Veil},
     layers::WaitingFrame,
+    place::Place,
     std::rc::Rc,
     windows::Win32::Foundation::{E_FAIL, POINT},
     windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D},
@@ -174,9 +180,7 @@ use {
         IDCompositionScaleTransform, IDCompositionSurface, IDCompositionVisual2,
     },
     windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail,
-    windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-    },
+    windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM},
     windows::core::Result,
 };
 
@@ -238,7 +242,7 @@ struct NodeMotion {
     from: Rect,
     to: Rect,
     timing: SlideTiming,
-    begin_qpc: i64,
+    begin: Begin,
 }
 
 #[cfg(windows)]
@@ -311,6 +315,12 @@ pub struct WindowNode {
     pub placed_ns: Option<u64>,
     /// How opaque Windows draws the window before and after this motion, from 0 to 1.
     pub see_through: (f32, f32),
+    /// Nothing shows through the window itself.
+    pub is_opaque: bool,
+    /// How opaque most of the window itself is.
+    pub page_alpha: u8,
+    /// The window floats above the tiles.
+    pub is_on_top: bool,
     motion: Option<NodeMotion>,
     /// The motion that a new command interrupts. It stays on screen until the first
     /// commit of the new one.
@@ -331,12 +341,16 @@ pub struct WindowNode {
     // previous animation's End() opacity.
     pub group: IDCompositionVisual2,
     /// Holds every picture of the app, cut to the tile.
-    _body: IDCompositionVisual2,
-    pub clip: IDCompositionRectangleClip,
+    body: IDCompositionVisual2,
+    clip: IDCompositionRectangleClip,
     group_fade: Option<IDCompositionEffectGroup>,
-    pub popin_scale: IDCompositionScaleTransform,
+    place: Place,
+    /// A motion has used `clip`, `place` and those of the frame.
+    has_moved: bool,
 
-    // Layer 0: GPU interior-sampled solid backdrop + safe uniform-band continuation strips
+    // Layer 0: GPU interior-sampled solid backdrop + safe uniform-band continuation strips.
+    // DWM leaves out all that lies below it, such as the wallpaper and other tiles. It cannot
+    // know that for the live or frozen picture of a window above it.
     backdrop_visual: IDCompositionVisual2,
     backdrop_surface: IDCompositionSurface,
     right_bands_surface: IDCompositionSurface,
@@ -367,6 +381,10 @@ pub struct WindowNode {
     pub follows_window: bool,
     follow_slot: IDCompositionVisual2,
     detached_live: Option<LiveThumbVisual>,
+    /// Windows may not have taken it off the screen yet.
+    shows_detached_live: bool,
+    /// Its live picture is empty until DWM has it, and nothing covers for that.
+    pub has_new_live: bool,
 
     // Freshly validated, provisional or cached destination picture. It dissolves in
     // over `source_layer`.
@@ -400,22 +418,17 @@ impl WindowNode {
         let group = unsafe { device.CreateVisual()? };
         let body = unsafe { device.CreateVisual()? };
         let clip = unsafe { device.CreateRectangleClip()? };
-        let popin_scale = unsafe { device.CreateScaleTransform()? };
+        let place = Place::new(device, &group)?;
 
         let backdrop_surface = unsafe {
-            device.CreateSurface(
-                1,
-                1,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )?
+            device.CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE)?
         };
         let right_bands_surface = unsafe {
             device.CreateSurface(
                 1,
                 GRID_DIM as u32,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
+                DXGI_ALPHA_MODE_IGNORE,
             )?
         };
         let bottom_bands_surface = unsafe {
@@ -423,7 +436,7 @@ impl WindowNode {
                 GRID_DIM as u32,
                 1,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
+                DXGI_ALPHA_MODE_IGNORE,
             )?
         };
         fill_1x1_surface(gpu, &backdrop_surface, DEFAULT_BACKDROP_BGRA)?;
@@ -458,9 +471,6 @@ impl WindowNode {
             clip.SetLeft2(0.0)?;
             clip.SetTop2(0.0)?;
             body.SetClip(&clip)?;
-            popin_scale.SetScaleX2(1.0)?;
-            popin_scale.SetScaleY2(1.0)?;
-            group.SetTransform(&popin_scale)?;
 
             backdrop_visual.SetContent(&backdrop_surface)?;
             backdrop_visual.SetTransform(&backdrop_scale)?;
@@ -525,11 +535,15 @@ impl WindowNode {
             last_content_hash: None,
             attached_to_scene: false,
             group,
-            _body: body,
+            body,
             clip,
             group_fade: None,
+            place,
+            has_moved: false,
             see_through: (1.0, 1.0),
-            popin_scale,
+            is_on_top: false,
+            is_opaque: false,
+            page_alpha: u8::MAX,
             backdrop_visual,
             backdrop_surface,
             right_bands_surface,
@@ -552,6 +566,8 @@ impl WindowNode {
             follows_window: false,
             follow_slot,
             detached_live: None,
+            shows_detached_live: false,
+            has_new_live: false,
             validated_layer,
             validated_image: None,
             validated_surface: None,
@@ -578,12 +594,40 @@ impl WindowNode {
         // The content ends below the middle of the border, so neither its corners nor
         // its soft edge stick out.
         self.clip_inset = look.inset_px();
+        self.clip_radius = look.radius_px() - self.clip_inset;
+        self.shape_clip()
+    }
+
+    fn shape_clip(&self) -> Result<()> {
         unsafe {
             self.clip.SetLeft2(self.clip_inset)?;
             self.clip.SetTop2(self.clip_inset)?;
         }
-        self.clip_radius = look.radius_px() - self.clip_inset;
         apply_clip_radii(&self.clip, self.clip_radius)
+    }
+
+    /// Everything that a motion moves needs new objects for the next one, see [`Place`].
+    fn renew_places(&mut self, device: &IDCompositionDesktopDevice) -> Result<()> {
+        self.place = Place::new(device, &self.group)?;
+        self.frame.renew(device)?;
+        self.clip = unsafe { device.CreateRectangleClip()? };
+        self.shape_clip()?;
+        unsafe { self.body.SetClip(&self.clip) }
+    }
+
+    /// Its first picture tells that one sees through the window.
+    pub fn cut_shadow(
+        &mut self,
+        gpu: &D3d11Context,
+        device: &IDCompositionDesktopDevice,
+        skins: &mut FrameSkins,
+    ) -> Result<()> {
+        let Some(look) = self.frame.look().filter(|look| !look.is_glass) else {
+            return Ok(());
+        };
+        let is_glass = true;
+        self.frame
+            .wear(gpu, device, skins, FrameLook { is_glass, ..look })
     }
 
     pub fn set_backdrop_color(&mut self, gpu: &D3d11Context, bgra: [u8; 4]) -> Result<bool> {
@@ -632,8 +676,6 @@ impl WindowNode {
             let _ = self.validated_layer.RemoveAllVisuals();
             let _ = self.validated_layer.SetEffect(None);
             let _ = self.group.SetEffect(None);
-            let _ = self.popin_scale.SetScaleX2(1.0);
-            let _ = self.popin_scale.SetScaleY2(1.0);
         }
         self.group_fade = None;
         self.source_image = None;
@@ -680,20 +722,6 @@ impl WindowNode {
 
     pub fn has_source_backing(&self) -> bool {
         self.source_backing.is_some()
-    }
-
-    pub fn has_validated_source_backing(&self) -> bool {
-        matches!(self.source_backing, Some(StillSource::GpuSurface(_)))
-    }
-
-    pub fn take_source_backing_for_exit(&mut self) -> Option<(StillSource, (i32, i32), u32, Rect)> {
-        let source = self.source_backing.take()?;
-        Some((
-            source,
-            self.source_content_size,
-            self.source_backing_dpi,
-            self.source_frame,
-        ))
     }
 
     /// A workspace return can interrupt the split or arrive after its cut.

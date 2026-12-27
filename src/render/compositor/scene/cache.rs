@@ -43,6 +43,26 @@ impl HybridCompositor {
                 .has_fresh_snapshot(window, rect.width, rect.height, scale, age)
     }
 
+    /// Whether one of these windows has no picture of right now. Its next motion would begin
+    /// with a wait until Windows has frozen it.
+    pub(crate) fn lacks_pictures(&self, visible: &[(WindowId, isize, Rect)]) -> bool {
+        let backend = Win32Backend::new();
+        visible.iter().any(|&(window, hwnd, _)| {
+            let frame = backend
+                .extended_frame_bounds(hwnd)
+                .filter(|r| !r.is_empty() && backend.is_uncloaked(hwnd));
+            let scale = frame.and_then(|frame| {
+                let stage = self.stages.iter().find(|s| s.area.overlaps(frame));
+                stage.map(|s| s.scale)
+            });
+            frame.zip(scale).is_some_and(|(frame, scale)| {
+                let (w, h) = (frame.width, frame.height);
+                let pool = &self.pool;
+                !pool.has_fresh_snapshot(window, w, h, scale, SOURCE_MAX_AGE)
+            })
+        })
+    }
+
     /// Builds low-priority background `cache_only` capture targets for currently resting
     /// visible windows that lack a fresh GPU snapshot at their current size and DPI.
     /// Ensures moving a resting window away and back (e.g. primary -> portrait -> primary)
@@ -91,6 +111,7 @@ impl HybridCompositor {
                 dpi,
                 axes: (true, true),
                 bars: true,
+                is_new: false,
             };
             // Every window gets its own frame around its tile, so look at it once.
             let mut unknown = self.edge_fills.wants_corner(window, dpi);
@@ -134,6 +155,7 @@ impl HybridCompositor {
                 pid,
                 old_width: ext.width,
                 old_height: ext.height,
+                painted: None,
                 target_width: ext.width,
                 target_height: ext.height,
                 not_before_ns: now_ns,

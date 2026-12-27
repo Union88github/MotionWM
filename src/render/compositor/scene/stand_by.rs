@@ -1,24 +1,39 @@
-//! The overlay gets ready before a new window shows up.
+//! The overlay gets ready before anything moves. Its tiles show the resting windows as they are.
 //!
-//! Windows shows a new window at the place where its app has put it, for a frame or two,
-//! until its tile covers it. So the overlay comes first. It shows the resting windows as
-//! they are, and the new one opens behind it.
+//! - **Before a command.** The key that starts one goes down some time ahead. New tiles take a
+//!   refresh until DWM has them, and these have that behind them. So the motion begins with the
+//!   next frame.
+//! - **Before a new window shows up.** Windows shows it at the place where its app has put it,
+//!   for a frame or two, until its tile covers it. So the overlay comes first, and the window
+//!   opens behind it.
 
-use super::stage::live_thumbnail;
+use super::others::{Looks, Surroundings, show_live};
 use super::*;
+use crate::win32::order::WindowOrder;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// How long an overlay that nobody needed keeps its tiles.
 const KEEP_NS: u64 = 10_000_000_000;
 /// Windows shows a new window after about 50 ms, and has zoomed it in 245 ms later.
 const ZOOM_NS: u64 = 320_000_000;
 
-/// The state of an overlay that waits for a new window.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+/// The state of an overlay that waits for something to move.
+#[derive(Clone, Eq, PartialEq, Debug)]
 pub(super) enum StandBy {
-    /// Its tiles are ready, and it is hidden.
-    Ready { focused: Option<WindowId> },
+    /// Its tiles are ready, and it is hidden. They look like the display as long as that is
+    /// like this.
+    Ready(Scene),
     /// It lies above the windows, at the latest until then.
     Shown { until_ns: u64 },
+}
+
+/// What one sees on a display.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub(super) struct Scene {
+    /// From front to back.
+    windows: Vec<(isize, Rect)>,
+    /// The one of them that the user works in.
+    active: Option<isize>,
 }
 
 /// A window that has not shown up yet.
@@ -32,6 +47,62 @@ impl MonitorStage {
     pub(super) fn stands_by(&self) -> bool {
         matches!(self.stand_by, Some(StandBy::Shown { .. }))
     }
+
+    /// The windows that the overlay hides.
+    fn scene(&self, order: &WindowOrder) -> Scene {
+        let below = order.below(self.surface.raw_handle()).iter().copied();
+        let seen =
+            below.filter(|&h| Win32Backend::draws_on(h, self.area) && !Win32Backend::is_cloaked(h));
+        let windows: Vec<_> = seen
+            .filter_map(|h| Some((h, Win32Backend::raw_window_rect(h)?)))
+            .collect();
+        let active = unsafe { GetForegroundWindow() }.0 as isize;
+        Scene {
+            active: windows.iter().map(|w| w.0).find(|&h| h == active),
+            windows,
+        }
+    }
+
+    /// Adds a tile that shows its window as it is, with this place and this frame.
+    fn attach_resting(
+        &mut self,
+        dev: &SharedCompositorDevice,
+        looks: Looks<'_>,
+        (window, hwnd): (WindowId, isize),
+        [place, frame]: [Rect; 2],
+        is_focused: bool,
+    ) -> Option<()> {
+        let pid = Win32Backend::current_pid(hwnd)?;
+        let look = super::prepare::frame_look(
+            looks.known,
+            looks.config,
+            (self.scale, self.area),
+            (window, Some(hwnd), [frame; 2]),
+            is_focused,
+        );
+        let node = match self.nodes.entry(window) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(WindowNode::new(window, &dev.gpu, &dev.dcomp).ok()?)
+            }
+        };
+        node.hwnd = hwnd;
+        node.pid = pid;
+        let around = Surroundings {
+            overlay: self.surface.raw_handle(),
+            layer: &self.tiles_layer,
+            area: self.area,
+            dpi: self.scale.dpi_x,
+        };
+        let rest = Pose::opaque(place);
+        let looks = (looks.skins, look);
+        show_live(dev, &around, node, looks, (rest, rest), frame).ok()
+    }
+
+    /// Whether the tiles of this hidden stage look like the display does now.
+    pub(super) fn is_ready(&self, order: &WindowOrder) -> bool {
+        matches!(&self.stand_by, Some(StandBy::Ready(then)) if *then == self.scene(order))
+    }
 }
 
 impl HybridCompositor {
@@ -41,11 +112,13 @@ impl HybridCompositor {
     }
 
     /// Builds the tiles of windows that rest on a display. The overlay stays hidden until
-    /// [`Self::raise_stand_by`]. Returns false if it cannot look like the display does now.
+    /// [`Self::raise_stand_by`]. Those that are `away` on other workspaces wait beside the
+    /// display. Returns false if the overlay cannot look like the display does now.
     pub fn stand_by(
         &mut self,
         area: Rect,
         windows: &[(WindowId, isize, Rect)],
+        away: &[(WindowId, isize)],
         focused: Option<WindowId>,
         now_ns: u64,
     ) -> bool {
@@ -53,6 +126,18 @@ impl HybridCompositor {
         let Some(stage) = stages.find(|s| s.area == area && !s.visible) else {
             return false;
         };
+        let mut order = WindowOrder::now();
+        if stage.is_ready(&order) {
+            stage.empty_at_ns = Some(now_ns.saturating_add(KEEP_NS));
+            return true;
+        }
+        // A game that fills the display would run through the overlay. A floating window can
+        // lie in front of it.
+        let mut tiles: Vec<_> = windows.iter().map(|w| w.1).collect();
+        tiles.retain(|&hwnd| !Win32Backend::is_topmost(hwnd));
+        if order.hides(&tiles, stage.screen) {
+            return false;
+        }
         stage.renew_wallpaper(&self.dev);
         // Without a wallpaper, the overlay would not hide anything between the tiles.
         if stage.wallpaper.is_none() {
@@ -60,76 +145,49 @@ impl HybridCompositor {
         }
         stage.clear_tiles();
         let backend = Win32Backend::new();
-        let mut built = true;
-        for &(window, hwnd, rect) in windows {
-            let seen = backend.extended_frame_bounds(hwnd);
-            let rests = seen == Some(rect) && backend.is_uncloaked(hwnd);
-            let (true, Some(pid)) = (rests, Win32Backend::current_pid(hwnd)) else {
-                built = false;
-                break;
-            };
-            let node = match stage.nodes.entry(window) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    match WindowNode::new(window, &self.dev.gpu, &self.dev.dcomp) {
-                        Ok(node) => entry.insert(node),
-                        Err(_) => {
-                            built = false;
-                            break;
-                        }
-                    }
-                }
-            };
-            let look = super::prepare::frame_look(
-                &mut self.edge_fills,
-                &self.config,
-                (stage.scale, stage.area),
-                (window, Some(hwnd), [rect; 2]),
-                focused == Some(window),
-            );
-            let opacity = f32::from(Win32Backend::opacity(hwnd)) / 255.0;
-            node.hwnd = hwnd;
-            node.pid = pid;
-            node.shape = TileTransitionShape::ConstantSize;
-            node.local_path = None;
-            node.see_through = (opacity, opacity);
-            node.was_uncloaked = true;
-            node.source_dpi = stage.scale.dpi_x;
-            node.end_pose = Pose::opaque(rect);
-            let dest = HWND(stage.surface.raw_handle() as *mut _);
-            let live = live_thumbnail(&self.dev, dest, node);
-            built = live.is_some()
-                && node
-                    .set_frame(&self.dev.gpu, &self.dev.dcomp, &mut self.frame_skins, look)
-                    .is_ok()
-                && node
-                    .configure_layers(
-                        &self.dev.gpu,
-                        &self.dev.dcomp,
-                        AuthoritativeContent::LiveWindow,
-                        None,
-                        (rect.width, rect.height),
-                        stage.scale.dpi_x,
-                        stage.scale.dpi_x,
-                        false,
-                        live,
-                        None,
-                        None,
-                        stage.area,
-                        Pose::opaque(rect),
-                        Pose::opaque(rect),
-                        rect,
+        let mut looks = Looks {
+            known: &mut self.edge_fills,
+            skins: &mut self.frame_skins,
+            config: &self.config,
+        };
+        let mut built = windows.iter().all(|&(window, hwnd, rect)| {
+            backend.extended_frame_bounds(hwnd) == Some(rect)
+                && backend.is_uncloaked(hwnd)
+                && stage
+                    .attach_resting(
+                        &self.dev,
+                        looks.reborrow(),
+                        (window, hwnd),
+                        [rect; 2],
+                        focused == Some(window),
                     )
-                    .is_ok()
-                && unsafe { stage.tiles_layer.AddVisual(&node.group, false, None) }.is_ok();
-            if !built {
-                break;
+                    .is_some()
+        });
+        if built {
+            let expected = &self.expected;
+            // Without a dialog that lies above the tiles, the overlay would show.
+            built = stage.attach_others(&self.dev, looks.reborrow(), &mut order, |hwnd| {
+                windows.iter().any(|w| w.1 == hwnd) || expected.contains_key(&hwnd)
+            });
+            // A new live picture is empty in its first frame. Those that are missing here only
+            // cost the time that it takes.
+            for &(window, hwnd) in away {
+                let frame = backend.extended_frame_bounds(hwnd);
+                if let Some(frame) = frame.filter(|&r| stage.area.overlaps(r))
+                    && Win32Backend::is_shown(hwnd)
+                {
+                    // Not even its shadow lies on the display there.
+                    let x = stage.area.right() + shadow_reach(stage.scale.dpi_x);
+                    let at = [Rect { x, ..frame }, frame];
+                    stage.attach_resting(&self.dev, looks.reborrow(), (window, hwnd), at, false);
+                }
             }
-            node.attached_to_scene = true;
+            // All of them rest, so they lie in their own order. A floating window can lie above
+            // the focused one.
+            stage.finish_attachment(&self.dev, &order, None, now_ns);
         }
         if built {
-            stage.finish_attachment(&self.dev, focused, now_ns);
-            stage.stand_by = Some(StandBy::Ready { focused });
+            stage.stand_by = Some(StandBy::Ready(stage.scene(&order)));
         }
         stage.empty_at_ns = Some(now_ns.saturating_add(if built { KEEP_NS } else { 0 }));
         let _ = unsafe { self.dev.dcomp.Commit() };
@@ -138,19 +196,17 @@ impl HybridCompositor {
     }
 
     /// Puts the overlay above the windows, if its tiles are ready and still right. The next
-    /// command on this display goes on from there. Without one, it leaves at `until_ns`.
-    pub fn raise_stand_by(&mut self, area: Rect, focused: Option<WindowId>, until_ns: u64) -> bool {
+    /// motion on this display goes on from there. Without one, it leaves at `until_ns`.
+    pub fn raise_stand_by(&mut self, area: Rect, until_ns: u64) -> bool {
         let Some(stage) = self.stages.iter_mut().find(|s| s.area == area) else {
             return false;
         };
-        match stage.stand_by {
-            Some(StandBy::Shown { until_ns: before }) => {
-                let until_ns = before.max(until_ns);
-                stage.stand_by = Some(StandBy::Shown { until_ns });
-                return true;
-            }
-            Some(StandBy::Ready { focused: before }) if before == focused => {}
-            _ => return false,
+        if let Some(StandBy::Shown { until_ns: before }) = &mut stage.stand_by {
+            *before = until_ns.max(*before);
+            return true;
+        }
+        if !stage.is_ready(&WindowOrder::now()) {
+            return false;
         }
         // DWM needs a moment for new pictures. Without them, the overlay would be empty.
         let now_ns = self.origin.elapsed().as_nanos() as u64;
@@ -159,10 +215,38 @@ impl HybridCompositor {
         {
             return false;
         }
-        stage.show_below_caelestia();
+        stage.show();
         stage.empty_at_ns = None;
         stage.stand_by = Some(StandBy::Shown { until_ns });
         true
+    }
+
+    /// Shows the displays on which something is about to move, if their overlays are ready.
+    /// They look like the windows, so nobody sees how long the motion still takes to begin.
+    /// Whatever moves stays on its `home`, if there is one.
+    pub(super) fn raise_ready(&mut self, home: Option<Rect>, targets: &[TrackTarget], now_ns: u64) {
+        let is_affected = |area: Rect| {
+            let mut ways = targets.iter().map(|t| [t.start.rect, t.end.rect]);
+            home.map_or_else(
+                || ways.any(|way| way.iter().any(|r| r.overlaps(area))),
+                |home| home == area,
+            )
+        };
+        let ready = self
+            .stages
+            .iter()
+            .filter(|s| matches!(s.stand_by, Some(StandBy::Ready(_))) && is_affected(s.area));
+        for area in ready.map(|s| s.area).collect::<Vec<_>>() {
+            self.raise_stand_by(area, now_ns);
+        }
+    }
+
+    /// Whether the tiles of this display could show up right now.
+    #[cfg(test)]
+    pub fn is_ready(&self, area: Rect) -> bool {
+        let order = WindowOrder::now();
+        let mut stages = self.stages.iter();
+        stages.any(|s| s.area == area && !s.visible && s.is_ready(&order))
     }
 
     /// Whether the overlay lies above this display.

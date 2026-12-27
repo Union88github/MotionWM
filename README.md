@@ -27,7 +27,7 @@ Open an app and it takes its place. Close it and the others fill the space. You 
 - **Motion that keeps up.** Windows start moving within a few frames, even if an app needs half a second to redraw. A picture of the app covers the tile until then. Press the next shortcut whenever you like: windows turn around from where they are.
 - **Workspaces per display.** Every monitor has its own workspaces, four to start with and up to ten. Switching one leaves the others alone.
 - **Nine layouts.** Columns, rows, grid, four main-and-stack variants, dwindle and scrolling columns. Each workspace remembers its own.
-- **Mouse works too.** Drag a title bar onto another tile to swap them, or near an edge to choose a new place.
+- **Mouse works too.** Hold <kbd>Win</kbd> and drag from anywhere inside a window: the left button moves it, the right one resizes it. Drop it on another tile to swap them, or near an edge to choose a new place. Title bars and the edges between tiles work as well.
 - **Groups and floating windows.** Put several apps in one tile with tabs, or float one above the rest.
 - **App rules.** Send an app to a workspace, float it, or leave it alone, by process, class or title.
 - **Your windows come back.** After a restart, open apps return to their workspace, order and size. If a session ends badly, the next start brings hidden windows back.
@@ -63,6 +63,8 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Win</kbd> + <kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> | Focus left, down, up, right |
 | <kbd>Win</kbd> + arrow | Move the app, or cross to the next monitor |
 | <kbd>Win</kbd> + <kbd>[</kbd> <kbd>]</kbd> | Cycle through the layouts |
+| <kbd>Win</kbd> + left mouse button | Move the window under the pointer |
+| <kbd>Win</kbd> + right mouse button | Resize it |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd> | Resize with the arrow keys, <kbd>Esc</kbd> to finish |
 | <kbd>Alt</kbd> + <kbd>T</kbd> | Float or tile the app |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | Fill the display and back |

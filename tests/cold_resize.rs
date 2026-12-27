@@ -206,7 +206,7 @@ fn workspace_switch_interrupts_unpainted_growth_without_inheriting_its_timeout()
 
 #[test]
 #[ignore = "displays a small nonactivating test window on a Windows 11 x64 desktop"]
-fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
+fn an_app_that_paints_at_once_is_done_soon_and_a_resting_window_is_not_captured() {
     let mut display = inspect_displays(GapConfig::default())
         .unwrap()
         .displays
@@ -260,7 +260,8 @@ fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
     std::thread::sleep(Duration::from_millis(250));
     let now = || origin.elapsed().as_nanos() as u64;
 
-    // 1. Idle cache warm should capture a snapshot AND park the WGC session warm.
+    // 1. A resting window gives a picture. Its capture ends, because it needs memory for two
+    // more, and Windows draws the window with more effort meanwhile.
     let warm_targets = scene.build_warm_cache_targets(
         &[(window, source.raw_handle(), split)],
         now(),
@@ -290,11 +291,7 @@ fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
         "idle warm_cache failed to deliver CacheSnapshotReady"
     );
     std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(
-        capture.active_session_count(),
-        1,
-        "cache_only WGC session must park in WarmPool after completing"
-    );
+    assert_eq!(capture.active_session_count(), 0);
 
     // 2. User edits content (cold destination) and fast app paints full size immediately.
     scene.invalidate_user_content(window);
@@ -336,24 +333,18 @@ fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
         )
         .unwrap();
     }
-    // Paint completely BEFORE capture.track() to verify retarget + Recreate never stalls fast apps.
+    // The app is done before anybody looks at it, and paints nothing else.
     paint(hwnd, full, full.width);
     let probes = scene.after_placement(&mut timeline, &handles, &[], &[], |_, _, _, base| base);
     assert_eq!(probes.len(), 1);
     let start = Instant::now();
     capture.track(1, probes);
 
-    let mut startup_us: Option<u64> = None;
     let mut ready_elapsed_ms: Option<u128> = None;
     while start.elapsed() < Duration::from_millis(650) && scene.is_visible() {
         for event in receiver.try_iter() {
             let frame = match event {
-                CaptureEvent::FrameReady {
-                    frame_token,
-                    capture_startup_us,
-                    ..
-                } => {
-                    startup_us = capture_startup_us;
+                CaptureEvent::FrameReady { frame_token, .. } => {
                     ready_elapsed_ms.get_or_insert(start.elapsed().as_millis());
                     capture.take_validated_frame(frame_token)
                 }
@@ -376,17 +367,7 @@ fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
     let retired = !scene.is_visible();
     scene.cancel_and_hide();
     source.hide();
-    eprintln!(
-        "warm_retarget: startup_us={startup_us:?} ready_ms={ready_elapsed_ms:?} retired={retired}"
-    );
-    assert_eq!(
-        startup_us,
-        Some(0),
-        "expected warm WGC session reuse (startup_us=0), got {startup_us:?}"
-    );
-    assert!(
-        ready_elapsed_ms.is_some_and(|ms| ms < 120),
-        "fast already-painted app should validate promptly via warm retarget, got {ready_elapsed_ms:?} ms"
-    );
-    assert!(retired, "transition did not retire cleanly");
+    println!("done after {ready_elapsed_ms:?} ms");
+    assert!(ready_elapsed_ms.is_some_and(|ms| ms < 120));
+    assert!(retired, "the overlay got stuck");
 }

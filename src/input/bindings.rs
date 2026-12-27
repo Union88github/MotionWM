@@ -227,6 +227,7 @@ impl HotkeyRouter {
         self.bindings = bindings;
         self.pending_binding = None;
         self.set_resize_step_percent(cfg.input.resize_step_percent);
+        self.set_grabs_windows(cfg.input.drag_with_win);
         self.change_mode(Mode::Custom(None));
         self.held_direction = None;
     }

@@ -243,6 +243,72 @@ impl DwindleNode {
             }
         }
     }
+
+    /// See [`DwindleTree::put_line`].
+    fn put_line(&mut self, line: (WindowId, Direction, i32), area: Rect, inner_gap: i32) -> bool {
+        let Self::Split {
+            axis,
+            ratio_bps,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        let (window, side, to) = line;
+        let in_first = first.contains(window);
+        if !in_first && !second.contains(window) {
+            return false;
+        }
+        let half = |ratio_bps| {
+            let (a, b) = split_rect(area, *axis, ratio_bps, inner_gap);
+            if in_first { a } else { b }
+        };
+        let own = if in_first { first } else { second };
+        let old = half(*ratio_bps);
+        // The one that is closest to the window is the one at its edge.
+        if own.put_line(line, old, inner_gap) {
+            return true;
+        }
+        let (along, at_end) = side.along();
+        if *axis != along || in_first != at_end {
+            return false;
+        }
+        *ratio_bps = ratio_at(area, along, *ratio_bps, inner_gap, (at_end, to));
+        own.keep_lines(window, along, (old, half(*ratio_bps)), inner_gap);
+        true
+    }
+
+    /// The area has changed along `along`. The lines around `window` stay where they are, so
+    /// that its other side does.
+    fn keep_lines(
+        &mut self,
+        window: WindowId,
+        along: SplitAxis,
+        (old, new): (Rect, Rect),
+        inner_gap: i32,
+    ) {
+        let Self::Split {
+            axis,
+            ratio_bps,
+            first,
+            second,
+        } = self
+        else {
+            return;
+        };
+        let (old_first, old_second) = split_rect(old, *axis, *ratio_bps, inner_gap);
+        if *axis == along {
+            let (_, end) = old_first.span(along);
+            *ratio_bps = ratio_at(new, along, *ratio_bps, inner_gap, (true, end));
+        }
+        let (new_first, new_second) = split_rect(new, *axis, *ratio_bps, inner_gap);
+        if first.contains(window) {
+            first.keep_lines(window, along, (old_first, new_first), inner_gap);
+        } else {
+            second.keep_lines(window, along, (old_second, new_second), inner_gap);
+        }
+    }
 }
 
 /// Optional Hyprland-style nested binary split tree (Dwindle layout).
@@ -455,6 +521,19 @@ impl DwindleTree {
         Ok(())
     }
 
+    /// Puts the line at one side of a window somewhere else. The window keeps its other
+    /// sides, and the neighbors behind the line share what they get or lose. False if there
+    /// is no line, because that side is at the edge of the display.
+    pub(crate) fn put_line(
+        &mut self,
+        line: (WindowId, Direction, i32),
+        usable: Rect,
+        inner_gap: i32,
+    ) -> bool {
+        let root = self.root.as_mut();
+        root.is_some_and(|root| root.put_line(line, usable, inner_gap))
+    }
+
     /// Moves focus spatially to the nearest tile strictly in `direction`, preferring
     /// edge-adjacent candidates that overlap on the perpendicular axis.
     pub fn focus_direction(
@@ -520,6 +599,24 @@ pub(crate) fn directional_score(
         ),
     };
     strictly_in_dir.then_some((u8::from(!perp_overlap), edge_gap, cross_dist))
+}
+
+/// The ratio with which the first half of a split ends at `to`, or the second one starts
+/// there. It is off by less than half a pixel, so [`split_rect`] hits the place exactly.
+pub(crate) fn ratio_at(
+    area: Rect,
+    axis: SplitAxis,
+    ratio_bps: u16,
+    inner_gap: i32,
+    (first_ends, to): (bool, i32),
+) -> u16 {
+    let (first, second) = split_rect(area, axis, ratio_bps, inner_gap);
+    let ((start, first_end), (second_start, end)) = (first.span(axis), second.span(axis));
+    let gap = second_start - first_end;
+    let space = i64::from((end - start - gap).max(1));
+    let length = i64::from(if first_ends { to } else { to - gap }) - i64::from(start);
+    let bps = (length.clamp(0, space) * 10_000 + space / 2) / space;
+    (bps as u16).clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS)
 }
 
 /// Splits `area` into two non-overlapping rectangles separated by `inner_gap`.

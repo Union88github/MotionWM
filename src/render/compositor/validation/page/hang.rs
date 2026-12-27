@@ -392,7 +392,7 @@ impl PageMap {
     }
 
     pub(super) fn first_low(&self) -> i32 {
-        self.grid.first_low(self.size.1, self.dpi) as i32
+        self.grid.first_low(&self.window()) as i32
     }
 
     pub(super) fn low_row(&self, row: usize) -> i32 {

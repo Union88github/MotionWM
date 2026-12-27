@@ -9,11 +9,12 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionSurface,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::core::Result;
 
+use super::stock::Stock;
 use super::{
     CacheEvictReason, CacheMissReason, GpuTextureMeta, POOL_SIZE_TOLERANCE_PX, SnapshotScale,
     TexturePoolConfig, TexturePoolCore, TexturePoolStats, TextureValidity,
@@ -23,14 +24,21 @@ use crate::render::compositor::validation::SafeEdgeBands;
 use crate::render::compositor::window_node::fitted::Picture;
 use crate::render::d3d11::D3d11Context;
 
-/// Immutable-while-displayed DirectComposition GPU surface handle.
+/// A picture of a window that still needs a surface of its own.
+#[derive(Copy, Clone)]
+pub struct Upload<'a> {
+    pub texture: &'a ID3D11Texture2D,
+    pub size: (u32, u32),
+    /// It has no empty pixels, so DWM can leave out what lies below it.
+    pub is_opaque: bool,
+}
+
+/// Immutable DirectComposition GPU surface handle.
 ///
-/// Reference-counted on the UI compositor thread (`Rc`): a surface can ONLY
-/// be overwritten in-place when `Rc::strong_count == 1`, guaranteeing zero
-/// mid-frame tearing or overwriting of active/retiring visuals.
+/// Reference-counted on the UI compositor thread (`Rc`): a surface is only taken out of the
+/// pool when `Rc::strong_count == 1`, so visuals that are shown or fade out keep theirs.
 #[derive(Clone)]
 pub struct GpuSnapshotHandle {
-    format: DXGI_FORMAT,
     pub surface: Rc<Picture>,
 }
 
@@ -40,20 +48,11 @@ impl GpuSnapshotHandle {
     }
 }
 
-const MAX_FREE_SURFACES: usize = 2;
-const MAX_FREE_BYTES: usize = 32 * 1024 * 1024;
-
-struct FreeSurface {
-    key: (u32, u32, DXGI_FORMAT),
-    bytes: usize,
-    surface: Rc<Picture>,
-}
-
 /// Windows D3D11 + DirectComposition GPU texture manager.
 pub struct GpuTexturePool {
     core: TexturePoolCore<GpuSnapshotHandle>,
     cache_enabled: bool,
-    free_surfaces: Vec<FreeSurface>,
+    stock: Rc<Stock>,
 }
 
 impl Default for GpuTexturePool {
@@ -67,7 +66,7 @@ impl GpuTexturePool {
         Self {
             core: TexturePoolCore::new(config),
             cache_enabled: true,
-            free_surfaces: Vec::with_capacity(MAX_FREE_SURFACES),
+            stock: Rc::default(),
         }
     }
 
@@ -169,6 +168,20 @@ impl GpuTexturePool {
         self.core.window_appearance_hint(window)
     }
 
+    /// Whether nothing shows through the window, as far as its last picture tells.
+    pub fn is_opaque(&self, window: WindowId) -> bool {
+        self.core.is_opaque(window)
+    }
+
+    /// How opaque most of the window is, as far as its last picture tells.
+    pub fn page_alpha(&self, window: WindowId) -> u8 {
+        self.core.page_alpha(window)
+    }
+
+    pub fn note_opaque(&mut self, window: WindowId, is_opaque: bool, page_alpha: u8) {
+        self.core.note_opaque(window, is_opaque, page_alpha);
+    }
+
     pub fn update_window_appearance(
         &mut self,
         window: WindowId,
@@ -182,48 +195,32 @@ impl GpuTexturePool {
 
     pub fn clear(&mut self) {
         self.core.clear();
-        self.free_surfaces.clear();
+        self.stock.clear();
+    }
+
+    /// For a moment without a motion: gets ready for one more picture.
+    pub fn prepare(&self, gpu: &D3d11Context, dcomp: &IDCompositionDesktopDevice) -> Result<()> {
+        self.stock.prepare(gpu, dcomp)
+    }
+
+    /// For the time right after a frame: gives back the memory of an old picture, if there is
+    /// one. This can take 2 ms.
+    pub fn tidy(&self) {
+        self.stock.tidy();
+    }
+
+    /// Gives back the memory of all pictures that are gone.
+    pub fn free_memory(&self) {
+        self.stock.clear();
     }
 
     pub fn remove_window(&mut self, window: WindowId) -> usize {
-        let variants = self.core.take_variants(window);
-        let count = variants.len();
-        let mut remaining =
-            MAX_FREE_BYTES - self.free_surfaces.iter().map(|s| s.bytes).sum::<usize>();
-        for slot in variants {
-            if self.free_surfaces.len() >= MAX_FREE_SURFACES {
-                break;
-            }
-            let meta = slot.meta;
-            if !self.cache_enabled
-                || !slot.payload.is_exclusively_owned()
-                || meta.byte_size > remaining
-            {
-                continue;
-            }
-            remaining -= meta.byte_size;
-            self.free_surfaces.push(FreeSurface {
-                key: (meta.content_width, meta.content_height, slot.payload.format),
-                bytes: meta.byte_size,
-                surface: slot.payload.surface,
-            });
-        }
-        count
+        self.core.take_variants(window).len()
     }
 
     pub fn expire(&mut self) -> usize {
         self.core
             .expire(Instant::now(), GpuSnapshotHandle::is_exclusively_owned)
-    }
-
-    /// Reclaims expired snapshots and releases idle recycled DComp surfaces.
-    pub fn trim_idle(&mut self) -> usize {
-        let freed_free = self.free_surfaces.len();
-        self.free_surfaces.clear();
-        freed_free
-            + self
-                .core
-                .expire(Instant::now(), GpuSnapshotHandle::is_exclusively_owned)
     }
 
     pub fn lookup(
@@ -357,21 +354,24 @@ impl GpuTexturePool {
         Some((*meta, Rc::clone(&handle.surface)))
     }
 
-    fn acquire_surface(
-        &mut self,
+    /// Never paints over an old picture. DirectComposition would keep the memory of both.
+    fn paint(
+        &self,
+        gpu: &D3d11Context,
         dcomp: &IDCompositionDesktopDevice,
-        width: u32,
-        height: u32,
+        upload: Upload<'_>,
+        (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) -> Result<Rc<Picture>> {
-        if let Some(idx) = self.free_surfaces.iter().position(|slot| {
-            slot.key == (width, height, format) && Rc::strong_count(&slot.surface) == 1
-        }) {
-            return Ok(self.free_surfaces.swap_remove(idx).surface);
-        }
-        let surface =
-            unsafe { dcomp.CreateSurface(width, height, format, DXGI_ALPHA_MODE_PREMULTIPLIED)? };
-        Ok(Rc::new(Picture::new(surface)))
+        let alpha_mode = if upload.is_opaque {
+            DXGI_ALPHA_MODE_IGNORE
+        } else {
+            DXGI_ALPHA_MODE_PREMULTIPLIED
+        };
+        let size = (width, height);
+        let (surface, memory) = self.stock.surface(gpu, dcomp, size, format, alpha_mode)?;
+        blit_gpu_texture_to_dcomp(gpu, &surface, upload.texture, width, height)?;
+        Ok(Rc::new(Picture::in_memory(surface, memory)))
     }
 
     /// Creates a standalone transient `IDCompositionSurface` from a provisional GPU
@@ -382,14 +382,12 @@ impl GpuTexturePool {
         gpu: &D3d11Context,
         dcomp: &IDCompositionDesktopDevice,
         extended_frame_bounds: Rect,
-        src_texture: &ID3D11Texture2D,
-        valid_w: u32,
-        valid_h: u32,
+        upload: Upload<'_>,
     ) -> Result<Rc<Picture>> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { src_texture.GetDesc(&mut desc) };
-        let copy_w = valid_w.min(desc.Width);
-        let copy_h = valid_h.min(desc.Height);
+        unsafe { upload.texture.GetDesc(&mut desc) };
+        let copy_w = upload.size.0.min(desc.Width);
+        let copy_h = upload.size.1.min(desc.Height);
         if !matches!(
             desc.Format,
             DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -401,9 +399,7 @@ impl GpuTexturePool {
         {
             return Err(E_FAIL.into());
         }
-        let surface = self.acquire_surface(dcomp, copy_w, copy_h, desc.Format)?;
-        blit_gpu_texture_to_dcomp(gpu, &surface, src_texture, copy_w, copy_h)?;
-        Ok(surface)
+        self.paint(gpu, dcomp, upload, (copy_w, copy_h), desc.Format)
     }
 
     /// Uploads a validated WGC `ID3D11Texture2D` directly into an immutable-while-displayed
@@ -420,9 +416,7 @@ impl GpuTexturePool {
         scale: SnapshotScale,
         native_bounds: Rect,
         extended_frame_bounds: Rect,
-        src_texture: &ID3D11Texture2D,
-        valid_w: u32,
-        valid_h: u32,
+        upload: Upload<'_>,
         captured_qpc_100ns: i64,
         generation: u64,
         dominant_bg_bgra: Option<[u8; 4]>,
@@ -438,9 +432,9 @@ impl GpuTexturePool {
             return Err(E_FAIL.into());
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { src_texture.GetDesc(&mut desc) };
-        let copy_w = valid_w.min(desc.Width);
-        let copy_h = valid_h.min(desc.Height);
+        unsafe { upload.texture.GetDesc(&mut desc) };
+        let copy_w = upload.size.0.min(desc.Width);
+        let copy_h = upload.size.1.min(desc.Height);
         if copy_w == 0
             || copy_h == 0
             || scale.dpi_x == 0
@@ -455,15 +449,20 @@ impl GpuTexturePool {
             return Err(E_FAIL.into());
         }
 
+        let byte_size = (copy_w as usize)
+            .saturating_mul(copy_h as usize)
+            .saturating_mul(bytes_per_pixel);
+        let surface = self.paint(gpu, dcomp, upload, (copy_w, copy_h), desc.Format)?;
         let now = Instant::now();
         let current_epoch = self.core.content_epoch(window);
-        if let Some((meta, handle)) =
-            self.core
-                .find_reusable_mut(window, copy_w, copy_h, scale, generation, |handle| {
-                    handle.is_exclusively_owned() && handle.format == desc.Format
-                })
-        {
-            blit_gpu_texture_to_dcomp(gpu, &handle.surface, src_texture, copy_w, copy_h)?;
+        if let Some((meta, handle)) = self.core.find_replaceable_mut(
+            window,
+            (copy_w, copy_h),
+            scale,
+            generation,
+            |old, handle| old.byte_size == byte_size && handle.is_exclusively_owned(),
+        ) {
+            handle.surface = Rc::clone(&surface);
             meta.hwnd = hwnd;
             meta.pid = pid;
             meta.monitor_id = monitor_id;
@@ -493,7 +492,6 @@ impl GpuTexturePool {
             }
             meta.content_epoch = current_epoch;
             meta.last_used = now;
-            let surface = Rc::clone(&handle.surface);
             self.core.update_window_appearance(
                 window,
                 dominant_bg_bgra,
@@ -502,10 +500,6 @@ impl GpuTexturePool {
             );
             return Ok(surface);
         }
-
-        let surface = self.acquire_surface(dcomp, copy_w, copy_h, desc.Format)?;
-
-        blit_gpu_texture_to_dcomp(gpu, &surface, src_texture, copy_w, copy_h)?;
 
         let meta = GpuTextureMeta {
             window,
@@ -517,9 +511,7 @@ impl GpuTexturePool {
             extended_frame_bounds,
             content_width: copy_w,
             content_height: copy_h,
-            byte_size: (copy_w as usize)
-                .saturating_mul(copy_h as usize)
-                .saturating_mul(bytes_per_pixel),
+            byte_size,
             captured_at: now,
             captured_qpc_100ns,
             generation,
@@ -537,10 +529,7 @@ impl GpuTexturePool {
         let result = Rc::clone(&surface);
         self.core.insert_validated(
             meta,
-            GpuSnapshotHandle {
-                surface,
-                format: desc.Format,
-            },
+            GpuSnapshotHandle { surface },
             GpuSnapshotHandle::is_exclusively_owned,
         );
         Ok(result)

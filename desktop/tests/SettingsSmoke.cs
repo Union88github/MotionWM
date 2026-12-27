@@ -52,10 +52,12 @@ static class SettingsSmoke
             Find<NumericUpDown>(f, "workspace_switch_ms").Value = 177;
             f.Navigate(3);
             Find<CheckBox>(f, "mouse_follows_focus").Checked = true;
+            Find<CheckBox>(f, "drag_with_win").Checked = false;
             Find<NumericUpDown>(f, "resize_step_percent").Value = 4;
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("motion","workspace_switch_ms","") == "177" &&
                 doc.Get("layout","mouse_follows_focus","") == "true" &&
+                doc.Get("input","drag_with_win","") == "false" &&
                 doc.Get("input","resize_step_percent","") == "4", "appearance, motion and input controls edit the expected fields");
             Check(doc.Text.Contains("[[rules]]") && doc.Text.Contains("#"), "preserve rules and comments");
             System.Threading.SynchronizationContext.SetSynchronizationContext(null);

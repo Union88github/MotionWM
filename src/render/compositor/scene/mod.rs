@@ -15,8 +15,9 @@ mod arrival;
 mod cache;
 mod capture_events;
 #[cfg(test)]
-mod film;
+pub(crate) mod film;
 mod launch;
+mod others;
 mod pace;
 mod planning;
 mod prepare;
@@ -54,10 +55,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE, GetAwarenessFromDpiAwarenessContext,
     GetDpiForWindow, GetWindowDpiAwarenessContext,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
 use windows::core::{BOOL, HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
 use crate::displays::DisplayInfo;
@@ -82,7 +80,7 @@ use crate::render::compositor::window_node::{
     AuthoritativeContent, Earlier, LiveThumbVisual, Opening, SharedThumbHandle, SizedFrame,
     StillSource, WindowNode, compute_source_content_scale,
     fitted::{FrozenBands, Known, Margins, Picture},
-    frame::{Corner, FrameLook, FrameSkins},
+    frame::{Corner, FrameLook, FrameSkins, shadow_reach},
 };
 use crate::render::d3d11::D3d11Context;
 use crate::timeline::{
@@ -311,11 +309,12 @@ pub fn parse_hex_bgra(hex: &str, fallback: [u8; 4]) -> [u8; 4] {
 /// of a chat or a terminal. A command key brings one, usually 100 to 300 ms ahead.
 const SOURCE_MAX_AGE: Duration = Duration::from_millis(700);
 const DEPARTURE_MAX_AGE: Duration = Duration::from_secs(2);
-// A closing window's validated still is only useful for the reflow command
-// that follows its removal. Keep the pending slot small and short-lived.
-pub(crate) const PENDING_EXIT_MAX: usize = 4;
-pub(crate) const PENDING_EXIT_TTL: Duration = Duration::from_millis(500);
-const PENDING_EXIT_SIZE_TOLERANCE_PX: i32 = 2;
+const LEAVER_SIZE_TOLERANCE_PX: i32 = 2;
+
+/// Windows lets go of a picture first. Then the driver takes two rounds to free it, and
+/// three more for what it wants to keep.
+const TRIM_ROUNDS: u8 = 6;
+const TRIM_GAP: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReturnKey {
@@ -354,45 +353,21 @@ impl Departure {
     }
 }
 
-/// Validated still retained from a closing window until the close reflow
-/// can attach it to an ephemeral dead-HWND PopOut node.
-struct PendingExit {
-    window: WindowId,
-    monitor_id: u32,
-    scale: SnapshotScale,
-    tile_rect: Rect,
-    start_pose: Option<Pose>,
-    source_content_size: (i32, i32),
+/// A window that the layout has no room for any more, as it looks right now.
+struct Leaver {
     source: StillSource,
-    /// How opaque the window was, from 0 to 1.
+    size: (i32, i32),
+    /// How opaque the window is, from 0 to 1.
     see_through: f32,
-    captured_at: Instant,
 }
 
-impl PendingExit {
-    fn matches(
-        &self,
-        target: &TrackTarget,
-        monitor_id: u32,
-        scale: SnapshotScale,
-        now: Instant,
-    ) -> bool {
-        self.window == target.window
-            && self.monitor_id == monitor_id
-            && self.scale == scale
-            && self.tile_rect == target.start.rect
-            && pending_exit_size_matches(self.source_content_size, target.start.rect)
-            && now.saturating_duration_since(self.captured_at) < PENDING_EXIT_TTL
-    }
-}
-
-fn pending_exit_size_matches(size: (i32, i32), rect: Rect) -> bool {
+fn fills_tile(size: (i32, i32), rect: Rect) -> bool {
     size.0 > 0
         && size.1 > 0
         && rect.width > 0
         && rect.height > 0
-        && (size.0 - rect.width).abs() <= PENDING_EXIT_SIZE_TOLERANCE_PX
-        && (size.1 - rect.height).abs() <= PENDING_EXIT_SIZE_TOLERANCE_PX
+        && (size.0 - rect.width).abs() <= LEAVER_SIZE_TOLERANCE_PX
+        && (size.1 - rect.height).abs() <= LEAVER_SIZE_TOLERANCE_PX
 }
 
 fn is_popout_target(target: &TrackTarget) -> bool {
@@ -485,6 +460,8 @@ struct MonitorStage {
     monitor_id: u32,
     device_name: String,
     area: Rect,
+    /// The whole display, also what a bar covers.
+    screen: Rect,
     scale: SnapshotScale,
     refresh_hz: Option<u32>,
     surface: DisposableSurface,
@@ -506,8 +483,16 @@ struct MonitorStage {
     dissolve_until_ns: Option<u64>,
     /// The stage is hidden, but keeps its tiles until this time.
     empty_at_ns: Option<u64>,
-    /// The stage waits for a new window.
+    left_at: Option<Instant>,
+    /// The stage waits for something to move.
     stand_by: Option<stand_by::StandBy>,
+    /// It looked like the windows until the current motion.
+    stood_by: bool,
+    /// Windows that are no tiles, which the stage would hide.
+    others: Vec<others::Other>,
+    /// A window behind the tiles of a test.
+    #[cfg(test)]
+    backdrop: Option<isize>,
 }
 
 /// Persistent multi-monitor Hybrid GPU Compositor.
@@ -543,10 +528,10 @@ pub struct HybridCompositor {
     pending_launch: Option<PendingLaunch>,
     /// The motion of this generation runs already, while its windows are being placed.
     launched: Option<(u64, SlideTiming)>,
+    unseen: Option<launch::Unseen>,
     /// How long each app took to paint a new size lately.
     paint_ns: HashMap<WindowId, u64>,
     repaints: pace::Repaints,
-    pending_exits: Vec<PendingExit>,
     /// Windows resized while hidden or cloaked mid-repaint that must pass WGC
     /// validation on their next workspace reveal instead of using raw DirectLive.
     /// Windows whose size changed while hidden, and when they have probably painted it.
@@ -556,8 +541,9 @@ pub struct HybridCompositor {
     /// brand-new dimension (e.g. split -> full) is never locked out by an earlier size!
     last_warm_attempt: HashMap<(WindowId, i32, i32, SnapshotScale), Instant>,
     warm_after_content_change_ns: Option<u64>,
-    last_idle_trim: Instant,
-    idle_gpu_trim_due: Option<Instant>,
+    last_idle_look: Instant,
+    /// When to give graphics memory back, and in how many more rounds.
+    memory_trim: Option<(Instant, u8)>,
     retired_handoffs: Vec<(u64, WindowId, u32)>,
     /// The last field. See its `Drop`.
     dev: SharedCompositorDevice,
@@ -600,14 +586,14 @@ impl HybridCompositor {
             last_transition_kind: TransitionKind::ReflowOrSwap,
             pending_launch: None,
             launched: None,
+            unseen: None,
             paint_ns: HashMap::new(),
             repaints: pace::Repaints::default(),
-            pending_exits: Vec::with_capacity(PENDING_EXIT_MAX),
             pending_hidden_paint: HashMap::with_capacity(8),
             last_warm_attempt: HashMap::with_capacity(16),
             warm_after_content_change_ns: None,
-            last_idle_trim: Instant::now(),
-            idle_gpu_trim_due: Some(Instant::now() + Duration::from_secs(8)),
+            last_idle_look: Instant::now(),
+            memory_trim: Some((Instant::now() + Duration::from_secs(8), TRIM_ROUNDS)),
             retired_handoffs: Vec::with_capacity(8),
             dev,
         })
@@ -656,8 +642,11 @@ impl HybridCompositor {
                 self.last_warm_attempt.clear();
             }
             stage.departure = None;
+            // Its tiles have the old colors.
+            if !stage.visible && stage.stand_by.take().is_some() {
+                stage.empty_at_ns = Some(0);
+            }
         }
-        self.pending_exits.clear();
         self.pool.set_cache_enabled(config.gpu_surface_cache);
         if !config.gpu_surface_cache {
             self.warm_after_content_change_ns = None;
@@ -737,20 +726,25 @@ impl HybridCompositor {
         let now = Instant::now();
         self.edge_fills.receive(&self.dev.gpu);
         if !self.is_visible() {
-            if now.saturating_duration_since(self.last_idle_trim) >= Duration::from_secs(5) {
-                self.last_idle_trim = now;
+            if now.saturating_duration_since(self.last_idle_look) >= Duration::from_secs(5) {
+                self.last_idle_look = now;
                 self.app_colors.save();
-                if self.pool.trim_idle() > 0 {
-                    let _ = unsafe { self.dev.dcomp.Commit() };
-                    self.dev.gpu.flush();
+                if self.pool.expire() > 0 && self.memory_trim.is_none() {
+                    self.trim_memory_in(Duration::ZERO);
                 }
             }
-            if self.idle_gpu_trim_due.is_some_and(|at| now >= at) {
-                self.idle_gpu_trim_due = None;
-                self.pool.trim_idle();
+            if let Some((_, rounds)) = self.memory_trim.filter(|(at, _)| now >= *at) {
+                self.pool.expire();
+                self.pool.free_memory();
+                if rounds == TRIM_ROUNDS {
+                    self.edge_fills.free_memory();
+                }
                 let _ = unsafe { self.dev.dcomp.Commit() };
-                self.dev.gpu.trim_gpu_memory();
+                self.dev.gpu.trim_gpu_memory(rounds == TRIM_ROUNDS - 1);
+                self.memory_trim = (rounds > 1).then(|| (now + TRIM_GAP, rounds - 1));
             }
+            let _ = self.pool.prepare(&self.dev.gpu, &self.dev.dcomp);
+            let _ = self.edge_fills.prepare(&self.dev.gpu, &self.dev.dcomp);
         }
         for stage in &mut self.stages {
             if stage
@@ -761,104 +755,10 @@ impl HybridCompositor {
                 stage.departure = None;
             }
         }
-        self.pending_exits
-            .retain(|exit| now.saturating_duration_since(exit.captured_at) < PENDING_EXIT_TTL);
     }
 
-    fn purge_expired_pending_exits(&mut self, now: Instant) {
-        self.pending_exits
-            .retain(|exit| now.saturating_duration_since(exit.captured_at) < PENDING_EXIT_TTL);
-    }
-
-    /// A resting window can have an idle capture without ever having had
-    /// a scene node. Use its last visible placement, even after HWND destruction.
-    pub(crate) fn stage_exit_source(
-        &mut self,
-        tile: &crate::layout::TilePlacement,
-        handle: crate::model::HandleFingerprint,
-    ) -> bool {
-        let now = Instant::now();
-        self.purge_expired_pending_exits(now);
-        let Some(stage) = self.stages.get_mut(tile.monitor) else {
-            return false;
-        };
-        let window = tile.window;
-        let rect = tile.rect;
-        if rect.is_empty() || !stage.area.overlaps(rect) {
-            return false;
-        }
-
-        // A window that is gone cannot tell anymore.
-        let see_through = if Win32Backend::current_pid(handle.hwnd) == Some(handle.pid) {
-            f32::from(Win32Backend::opacity(handle.hwnd)) / 255.0
-        } else {
-            stage.nodes.get(&window).map_or_else(
-                || f32::from(self.config.focused_opacity) / 100.0,
-                |node| node.see_through.1,
-            )
-        };
-        let interrupted_pose = stage.nodes.get(&window).and_then(|node| {
-            (node.sm.is_active()
-                && node.hwnd == handle.hwnd
-                && node.pid == handle.pid
-                && !node.current_pose.rect.is_empty()
-                && node.current_pose.alpha > 0)
-                .then_some(node.current_pose)
-        });
-        let pooled = if self.config.gpu_surface_cache {
-            self.pool
-                .lookup_detailed(
-                    window,
-                    rect.width,
-                    rect.height,
-                    stage.scale,
-                    DESTINATION_CACHE_MAX_AGE,
-                    query_window_title_hash(handle.hwnd),
-                )
-                .ok()
-                .and_then(|(meta, surface)| {
-                    let size = (meta.content_width as i32, meta.content_height as i32);
-                    (meta.hwnd == handle.hwnd
-                        && meta.pid == handle.pid
-                        && meta.monitor_id == stage.monitor_id
-                        && pending_exit_size_matches(size, rect))
-                    .then_some((StillSource::GpuSurface(surface), size))
-                })
-        } else {
-            None
-        };
-        let candidate = pooled.or_else(|| {
-            stage.nodes.get_mut(&window).and_then(|node| {
-                if node.hwnd != handle.hwnd
-                    || node.pid != handle.pid
-                    || node.end_pose.rect != rect
-                    || !node.has_validated_source_backing()
-                {
-                    return None;
-                }
-                let (source, size, dpi, _) = node.take_source_backing_for_exit()?;
-                (dpi == stage.scale.dpi_x && pending_exit_size_matches(size, rect))
-                    .then_some((source, size))
-            })
-        });
-        let Some((source, source_content_size)) = candidate else {
-            return false;
-        };
-        if self.pending_exits.len() >= PENDING_EXIT_MAX {
-            self.pending_exits.remove(0);
-        }
-        self.pending_exits.push(PendingExit {
-            window,
-            monitor_id: stage.monitor_id,
-            scale: stage.scale,
-            tile_rect: rect,
-            start_pose: interrupted_pose,
-            source_content_size,
-            source,
-            see_through,
-            captured_at: now,
-        });
-        true
+    fn trim_memory_in(&mut self, wait: Duration) {
+        self.memory_trim = Some((Instant::now() + wait, TRIM_ROUNDS));
     }
 
     pub fn overlay_handles(&self) -> Vec<isize> {
@@ -1012,15 +912,12 @@ impl HybridCompositor {
     pub fn hide_preview(&mut self, workspace_area: Option<Rect>) {
         if workspace_area.is_none() {
             self.pending_launch = None;
-            self.pending_exits.clear();
         }
         let now_ns = self.origin.elapsed().as_nanos() as u64;
         let mut dirty = false;
         for stage in &mut self.stages {
             if workspace_area.is_none_or(|a| a == stage.area) {
                 stage.departure = None;
-                self.pending_exits
-                    .retain(|exit| exit.monitor_id != stage.monitor_id);
                 if stage.visible {
                     if !stage.is_workspace_slide {
                         self.pending_launch = None;
@@ -1057,8 +954,11 @@ impl HybridCompositor {
         true
     }
 
+    /// Whether tiles of a hidden stage go soon. Those that are ready for the next motion stay
+    /// for a while.
     pub fn is_leaving(&self) -> bool {
-        self.stages.iter().any(|s| s.empty_at_ns.is_some())
+        let mut stages = self.stages.iter();
+        stages.any(|s| s.empty_at_ns.is_some() && s.stand_by.is_none())
     }
 
     /// Frees the tiles of stages that have left the screen.

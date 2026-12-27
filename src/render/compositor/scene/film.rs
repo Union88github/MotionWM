@@ -8,8 +8,8 @@
 //! Set `MOTIONWM_FILM_DIR` to also write each scenario as a PPM contact sheet.
 
 use super::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use crate::config::{Easing, MotionSection};
 use crate::displays::{DisplayInfo, GapConfig, inspect_displays};
@@ -21,10 +21,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PM_REMOVE, PeekMessageW,
-    RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOZORDER, ShowWindow, TranslateMessage, WM_ERASEBKGND,
-    WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
+
+pub(crate) use camera::{Camera, Shot};
 
 const BLACK: u32 = 0x000000;
 const TITLE: u32 = 0x3a2f2b;
@@ -147,6 +150,7 @@ impl FakeElectron {
             );
         }
         frame.frame_seq = generation;
+        frame.is_opaque = true;
         frame
     }
 
@@ -210,12 +214,6 @@ impl Drop for FakeElectron {
     }
 }
 
-#[derive(Clone)]
-struct Shot {
-    at: Instant,
-    px: Vec<u32>,
-}
-
 fn read_pixels(source: HDC, area: Rect) -> Vec<u32> {
     unsafe {
         let mem = CreateCompatibleDC(Some(source));
@@ -236,7 +234,6 @@ fn read_pixels(source: HDC, area: Rect) -> Vec<u32> {
         )
         .unwrap();
         let len = (area.width * area.height) as usize;
-        // Copied as is. A step per pixel would halve the camera's frame rate.
         let px = std::slice::from_raw_parts(bits.cast::<u32>(), len).to_vec();
         SelectObject(mem, old);
         let _ = DeleteObject(dib.into());
@@ -257,68 +254,6 @@ fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
             ..Default::default()
         },
         ..Default::default()
-    }
-}
-
-struct Camera {
-    stop: Arc<AtomicBool>,
-    shots: Arc<Mutex<Vec<Shot>>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Camera {
-    fn grab_loop(area: Rect, mut each: impl FnMut(Shot) -> bool) {
-        let screen = unsafe { GetDC(None) };
-        while each(Shot {
-            px: read_pixels(screen, area),
-            at: Instant::now(),
-        }) {}
-        unsafe { ReleaseDC(None, screen) };
-    }
-
-    fn still(area: Rect) -> Vec<u32> {
-        let mut out = Vec::new();
-        Self::grab_loop(area, |shot| {
-            out = shot.px;
-            false
-        });
-        out
-    }
-
-    fn roll(area: Rect) -> Self {
-        Self::roll_beside(area, Arc::default())
-    }
-
-    /// Leaves room for another reader while `busy` is set.
-    fn roll_beside(area: Rect, busy: Arc<AtomicBool>) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let shots = Arc::new(Mutex::new(Vec::with_capacity(256)));
-        let (done, out) = (Arc::clone(&stop), Arc::clone(&shots));
-        let thread = std::thread::spawn(move || {
-            // Screen reads take turns. Leave the compositor its own while timing it.
-            Self::grab_loop(area, |shot| {
-                out.lock().unwrap().push(shot);
-                std::thread::sleep(Duration::from_millis(if blind() {
-                    150
-                } else if busy.load(Ordering::Acquire) {
-                    12
-                } else {
-                    0
-                }));
-                !done.load(Ordering::Acquire)
-            })
-        });
-        Self {
-            stop,
-            shots,
-            thread: Some(thread),
-        }
-    }
-
-    fn cut(mut self) -> Vec<Shot> {
-        self.stop.store(true, Ordering::Release);
-        self.thread.take().unwrap().join().unwrap();
-        std::mem::take(&mut *self.shots.lock().unwrap())
     }
 }
 
@@ -577,6 +512,7 @@ fn bare_stage(
     area: Rect,
     now_ns: u64,
 ) -> Vec<u32> {
+    scene.stages[0].backdrop = Some(panel.0.0 as isize);
     let dot = Rect::new(area.x, area.y, 4, 4);
     let app = FakeElectron::open(dot, scene.overlay_handles()[0]);
     let before = Camera::still(area);
@@ -1197,9 +1133,7 @@ fn both_workspaces_slide_and_the_app_stays_on_top() {
                 scale,
                 rect,
                 rect,
-                &frame.texture,
-                pw as u32,
-                ph as u32,
+                frame.upload(),
                 1,
                 0,
                 None,
@@ -1377,148 +1311,6 @@ fn a_new_explorer_draws_the_same_wallpaper_behind_the_tiles() {
     }
 }
 
-/// Two apps share the display. The left one paints at once and changes again while the
-/// right one still works, so the overlay has to stay and must not freeze the left one.
-#[test]
-#[ignore = "films small nonactivating windows on a Windows 11 x64 desktop for about two seconds"]
-fn a_quick_app_stays_live_while_its_slow_neighbor_paints() {
-    const NEWS: u32 = 0x00c0_40e0;
-    let mut display = film_display();
-    let (w, h) = (780, 340);
-    let area = Rect::new(display.work_rect.x + 60, display.work_rect.y + 60, w, h);
-    display.work_rect = area;
-    let dpi = display.dpi_x;
-    let origin = Instant::now();
-    let now = || origin.elapsed().as_nanos() as u64;
-    let mut scene =
-        HybridCompositor::new(&[display], origin, HybridCompositorConfig::default()).unwrap();
-    let stage = scene.overlay_handles()[0];
-    let panel = FakeElectron::open(area, stage);
-    let wallpaper = bare_stage(&mut scene, &panel, area, now());
-    panel.show_picture((w, h), &wallpaper);
-    let tile = |x, width| Rect::new(area.x + x, area.y, width, h);
-    let moves = [
-        (tile(0, 500), tile(0, 380)),
-        (tile(520, 260), tile(400, 380)),
-    ];
-    let apps = moves.map(|(from, _)| FakeElectron::open(from, stage));
-    std::thread::sleep(Duration::from_millis(200));
-    let ids = [WindowId(1), WindowId(2)];
-    let handles = HashMap::from([0, 1].map(|i| (ids[i], apps[i].0.0 as isize)));
-    let targets = [0, 1].map(|i| TrackTarget {
-        window: ids[i],
-        start: Pose::opaque(moves[i].0),
-        end: Pose::opaque(moves[i].1),
-        native_scale: true,
-    });
-    let mut timeline = MotionTimeline::with_capacity(2);
-    timeline.set_motion(MotionSection {
-        compositor_slides: true,
-        window_easing: Easing::Hyprland,
-        reflow_or_swap_ms: 180,
-        ..MotionSection::DEFAULT
-    });
-    let kind = TransitionKind::ReflowOrSwap;
-    let camera = Camera::roll(area);
-    std::thread::sleep(Duration::from_millis(80));
-    let start = Instant::now();
-    timeline.start_or_retarget(1, now(), kind, &targets);
-    assert!(scene.prepare_transition(
-        &mut timeline,
-        now(),
-        None,
-        &targets,
-        &handles,
-        None,
-        kind,
-        false
-    ));
-    for i in [0, 1] {
-        apps[i].resize(moves[i].0, moves[i].1);
-    }
-    let watched = scene.after_placement(&mut timeline, &handles, &[], &[], |_, _, _, base| base);
-    assert_eq!(watched.len(), 2, "a shrinking app is watched too");
-    let mut paints = vec![(40, 0), (650, 1)];
-    // The left tile has landed and shows its window, even if the start took long.
-    let mut news = Some(Duration::from_millis(420));
-    while start.elapsed() < Duration::from_millis(1100) {
-        paints.retain(|&(ms, i)| {
-            if start.elapsed() < Duration::from_millis(ms) {
-                return true;
-            }
-            apps[i].paint(380, h);
-            let mut frame = apps[i].picture(&scene.dev.gpu, 1, (380, h));
-            frame.window = ids[i];
-            frame.capture_scale.dpi_x = dpi;
-            let event = CaptureEvent::FrameReady {
-                generation: 1,
-                window: ids[i],
-                monitor_id: 0,
-                dominant_bg_bgra: None,
-                edge_bands: None,
-                interior_edge_density: 1.0,
-                content_hash: ms,
-                frame_ns: Some(now()),
-                capture_startup_us: Some(0),
-                saw_transient: false,
-                exposed_cells: Some(64),
-                readback_slot: None,
-                frame_seq: 1,
-                frame_token: 1,
-                newest_received_seq: 1,
-                client_paint_ms: Some(ms as f64),
-                reason: HandoffReason::ValidatedFrame,
-                is_shown: false,
-            };
-            scene.on_capture_event(event, Some(frame), now());
-            false
-        });
-        if news.take_if(|at| start.elapsed() >= *at).is_some() {
-            assert!(scene.is_visible(), "the slow neighbor holds the overlay");
-            unsafe {
-                let dc = GetDC(Some(apps[0].0));
-                FakeElectron::fill(dc, 100, 100, 300, 200, NEWS);
-                ReleaseDC(Some(apps[0].0), dc);
-            }
-        }
-        if scene.is_visible() {
-            advance(&mut scene, &mut timeline, now());
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let shots = camera.cut();
-    assert!(!scene.is_visible(), "the overlay got stuck");
-    let ms = |s: &Shot| s.at.duration_since(start).as_secs_f64() * 1e3;
-    let during: Vec<_> = shots.iter().filter(|s| s.at >= start).collect();
-    if let Some(dir) = std::env::var_os("MOTIONWM_FILM_DIR") {
-        film(
-            &std::path::Path::new(&dir).join("neighbors.ppm"),
-            (w as usize, h as usize),
-            &during.iter().map(|s| (ms(s), &s.px)).collect::<Vec<_>>(),
-            &[40.0, 80.0, 120.0, 180.0, 300.0, 670.0, 710.0, 900.0],
-        );
-    }
-    let spot = (150 * w + 200) as usize;
-    let seen = during
-        .iter()
-        .find(|s| close(s.px[spot], NEWS.swap_bytes() >> 8, 12))
-        .map(|s| ms(s));
-    println!("the change of the quick app at 420 ms shows after {seen:.0?} ms");
-    assert!(seen.is_some_and(|at| at < 550.0), "the tile was frozen");
-    // Neither app may vanish for a frame once both have landed.
-    let bare = |s: &Shot, x: i32| {
-        (60..280).step_by(20).all(|y| {
-            let at = (y * w + x) as usize;
-            close(s.px[at], wallpaper[at], 4)
-        })
-    };
-    let gone = during
-        .iter()
-        .filter(|s| ms(s) > 250.0 && (bare(s, 40) || bare(s, 440)))
-        .count();
-    assert_eq!(gone, 0, "the wallpaper flashed");
-}
-
 #[test]
 #[ignore = "films a small nonactivating window on a Windows 11 x64 desktop for about fifteen seconds"]
 fn film_slow_apps_moving_at_once_without_black_bars_or_snaps() {
@@ -1611,7 +1403,7 @@ fn put_below(hwnd: HWND, stage: isize) {
     }
 }
 
-fn film_display() -> DisplayInfo {
+pub(crate) fn film_display() -> DisplayInfo {
     let displays = inspect_displays(GapConfig::default()).unwrap().displays;
     displays
         .iter()
@@ -1619,3 +1411,9 @@ fn film_display() -> DisplayInfo {
         .unwrap_or(&displays[0])
         .clone()
 }
+
+mod camera;
+mod closing;
+mod looks;
+mod neighbors;
+mod others;

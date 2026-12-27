@@ -342,8 +342,9 @@ fn cmd_stop() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Shows the windows that a session has left hidden. This also helps while a session hangs,
-/// so only `unless_running` leaves the windows of a running one alone.
+/// Shows the windows that a session has left hidden, and gives all of them their own look and
+/// place back. This also helps while a session hangs, so only `unless_running` leaves the
+/// windows of a running one alone.
 fn cmd_recover(unless_running: bool) -> ExitCode {
     // No session can start and hide windows until this is done.
     #[cfg(windows)]
@@ -370,15 +371,29 @@ fn cmd_recover(unless_running: bool) -> ExitCode {
     {
         let mut backend = Win32Backend::new();
         let report = journal.restore_all(&mut backend);
+        let mut changed = backend.restore_left_styles(motionwm::win32::WindowOrder::now().all());
+        // Their apps can be busy for a moment.
+        for _ in 0..3 {
+            if changed == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            changed = backend.restore_styles();
+        }
         println!(
-            "Recovery complete ({}): attempted={}, restored={}, skipped_stale={}, failed={}",
+            "Recovery complete ({}): attempted={}, restored={}, skipped_stale={}, failed={}, unrestored_styles={changed}",
             path.display(),
             report.attempted,
             report.restored,
             report.skipped_stale,
             report.failed
         );
-        if report.failed == 0 {
+        if changed > 0 {
+            eprintln!(
+                "error: {changed} windows still look changed. Their apps do not respond, or run as administrator."
+            );
+        }
+        if report.failed == 0 && changed == 0 {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE

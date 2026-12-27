@@ -13,10 +13,6 @@ pub(crate) struct FrameSequencer {
 }
 
 impl FrameSequencer {
-    pub(crate) fn reset(&mut self) {
-        *self = Self::default();
-    }
-
     pub(crate) fn newest_received_seq(&self) -> u64 {
         self.newest_received_seq
     }
@@ -553,12 +549,16 @@ mod state {
             if (!target.resizes() || target.dpi_changed()) && !self.page.recognizes(page) {
                 return None;
             }
-            // Less than one cell cannot change a layout, so the old page is the new one.
+            // Even a page that was laid out again proves nothing then.
+            if target.resizes() && sample.analysis.has_bare_part {
+                self.page.note_bare_part(page);
+                return Some(PageState::Unchanged);
+            }
             if target.resizes()
                 && target.changes_less_than(page.cell_px())
-                && self.page.shows_page_of(page, old)
+                && let Some(state) = self.page.judge_small_step(page, old)
             {
-                return Some(PageState::Known);
+                return Some(state);
             }
             Some(self.page.judge_at(page, old, target.target_height))
         }
@@ -1068,7 +1068,7 @@ impl WgcSession {
         //    are NEVER dropped when an older readback returns early!
         let mut revoked_in_drain: Option<(u64, RejectReason)> = None;
         let mut rejected_in_drain: Option<RejectReason> = None;
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
+        while let Ok(frame) = self.capture.pool.TryGetNextFrame() {
             let f_qpc = frame.SystemRelativeTime().ok().map(|t| t.duration);
             let is_post_submit = target.cache_only
                 || self
@@ -1085,18 +1085,13 @@ impl WgcSession {
 
             let (invalidating, reject_reason) = match frame.ContentSize() {
                 Ok(sz) => {
-                    if sz.Width > self.pool_size.Width || sz.Height > self.pool_size.Height {
+                    let (room, format) = (self.capture.size, self.capture.format);
+                    if sz.Width > room.Width || sz.Height > room.Height {
                         let next = SizeInt32 {
-                            Width: sz.Width.max(self.pool_size.Width),
-                            Height: sz.Height.max(self.pool_size.Height),
+                            Width: sz.Width.max(room.Width),
+                            Height: sz.Height.max(room.Height),
                         };
-                        if self
-                            .pool
-                            .Recreate(&ctx.winrt_device, self.pool_format, 2, next)
-                            .is_ok()
-                        {
-                            self.pool_size = next;
-                        }
+                        let _ = self.capture.replace_pool(next, format);
                     }
                     if sz.Width <= 0 || sz.Height <= 0 {
                         (true, RejectReason::EmptyContentSize)
@@ -1291,10 +1286,11 @@ impl WgcSession {
         provisional_only: bool,
         phase: EntryPhase,
     ) -> PollResult {
+        let (old_width, old_height) = target.grows_from();
         let analysis = analyze_resize_grid(
             grid_buf,
-            target.old_width,
-            target.old_height,
+            old_width,
+            old_height,
             target.target_width,
             target.target_height,
         );

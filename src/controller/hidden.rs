@@ -1,7 +1,8 @@
 //! Gives windows on a hidden workspace their new size before the user comes back.
 //!
 //! When an app moves to another workspace, the windows it leaves behind take over its
-//! space. Resizing them on return would show their old layout first. Chromium keeps
+//! space. All of them get another size when a bar closes, or with other gaps. Resizing them
+//! on return would show their old layout first. Chromium keeps
 //! painting a cloaked window, but only while no other window covers it, so each of these
 //! windows goes to the top of the window order while it is hidden, paints its new size
 //! there, and then goes back to where it was. Clicks pass through a cloaked
@@ -13,7 +14,7 @@
 use std::collections::HashMap;
 
 use super::Controller;
-use crate::layout::{Rect, TilePlacement, Visibility, WindowId};
+use crate::layout::{Rect, TilePlacement, WindowId};
 use crate::model::{HandleFingerprint, ModelTransition, WindowMode};
 use crate::win32::{PlatformBackend, RaisedWindow};
 
@@ -141,22 +142,12 @@ impl<B: PlatformBackend> Controller<B> {
     }
 
     /// Queues the hidden tiles that have another size than their workspace gives them.
-    /// Only a command that hides a window makes Chromium look at the window order again.
-    pub(super) fn queue_hidden_tiles(
-        &mut self,
-        transition: &ModelTransition,
-        now_ms: u64,
-        motion_ms: u64,
-    ) {
-        let hides = transition
-            .visibility_changes
-            .iter()
-            .any(|c| c.after == Visibility::Hidden);
-        let focused = transition.focused_window_after;
+    pub(super) fn queue_hidden_tiles(&mut self, now_ms: u64, motion_ms: u64) {
+        let focused = self.model.focused_window();
         let fullscreen = focused
             .and_then(|id| self.model.window(id))
             .is_some_and(|w| matches!(w.mode, WindowMode::NativeFullscreen { .. }));
-        if !hides || fullscreen || self.model.is_paused() {
+        if fullscreen || self.model.is_paused() {
             return;
         }
         let mut stale = Vec::new();

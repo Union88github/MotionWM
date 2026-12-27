@@ -15,6 +15,15 @@ use crate::win32::PlatformBackend;
 /// How long the steps of such a key take at least. Windows can take over the next step two
 /// or three pictures late, and the last one must not slow down before that.
 const REPEATED_STEP_MS: u64 = 110;
+/// The same for the mouse. It moves on more often, and the tiles should stay close to it.
+const MOUSE_STEP_MS: u64 = 24;
+
+/// Who gives the same command again and again.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) enum Hand {
+    Key,
+    Mouse,
+}
 
 #[derive(Default)]
 pub(super) struct Pace {
@@ -22,8 +31,8 @@ pub(super) struct Pace {
     busy: Vec<WindowId>,
     /// Windows that belong to another place by now.
     waiting: Vec<WindowId>,
-    /// Whether the key stays down. This counts for one command too.
-    repeats: bool,
+    /// Whether the key or the button stays down. This counts for one command too.
+    held: Option<Hand>,
 }
 
 impl Pace {
@@ -36,8 +45,8 @@ impl Pace {
         self.busy = busy;
     }
 
-    pub fn take_repeats(&mut self) -> bool {
-        std::mem::take(&mut self.repeats)
+    pub fn take_held(&mut self) -> Option<Hand> {
+        self.held.take()
     }
 
     pub fn is_waiting(&self, window: WindowId) -> bool {
@@ -64,11 +73,11 @@ impl Pace {
 }
 
 /// How long a step takes, if one alone takes `ms`. Without motion it stays that way.
-pub(super) fn step_ms(ms: u64, repeats: bool) -> u64 {
-    if repeats && ms > 0 {
-        ms.max(REPEATED_STEP_MS)
-    } else {
-        ms
+pub(super) fn step_ms(ms: u64, held: Option<Hand>) -> u64 {
+    match held {
+        Some(Hand::Key) if ms > 0 => ms.max(REPEATED_STEP_MS),
+        Some(Hand::Mouse) if ms > 0 => MOUSE_STEP_MS,
+        _ => ms,
     }
 }
 
@@ -81,7 +90,12 @@ impl<B: PlatformBackend> Controller<B> {
 
     /// The key of the next command stays down, so the same one follows again and again.
     pub fn expect_more(&mut self) {
-        self.pace.repeats = true;
+        self.pace.held = Some(Hand::Key);
+    }
+
+    /// The next command comes from the mouse, which moves on.
+    pub fn follow_mouse(&mut self) {
+        self.pace.held = Some(Hand::Mouse);
     }
 
     /// The windows that do not have the size of their tiles yet.

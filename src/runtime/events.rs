@@ -106,16 +106,20 @@ impl LiveSession {
         let wid = meta.window_id;
         meta.bar_meta.title = new_title;
         self.renderer.invalidate_user_content(wid);
-        if let Some(ws) = self.bars.server.as_ref() {
-            ws.update_snapshot(build_bar_snapshot(self.controller.model(), &self.windows));
-            let event = if self.controller.model().focused_window() == Some(wid) {
-                "focus_changed"
-            } else {
-                "workspace_updated"
-            };
-            ws.publish_event(event, json!({}));
-        }
+        self.tell_bars(if self.controller.model().focused_window() == Some(wid) {
+            "focus_changed"
+        } else {
+            "workspace_updated"
+        });
         true
+    }
+
+    /// Sends the bars what the desktop looks like now.
+    pub(super) fn tell_bars(&self, event: &str) {
+        if let Some(server) = &self.bars.server {
+            server.update_snapshot(build_bar_snapshot(self.controller.model(), &self.windows));
+            server.publish_event(event, json!({}));
+        }
     }
 
     pub(super) fn unmanage_window(&mut self, hwnd: isize, restore_decorations: bool, now_ns: u64) {
@@ -126,10 +130,6 @@ impl LiveSession {
         let fp = meta.fingerprint;
 
         self.focus.decorations.remove(id);
-        if !restore_decorations {
-            self.renderer
-                .stage_exit_source(self.controller.model(), id, fp);
-        }
         self.renderer
             .remove_source(id, |area| self.controller.cancel_preview(Some(area)));
         self.controller.backend_mut().restore_style(fp);
@@ -213,56 +213,16 @@ impl LiveSession {
                 }
             }
             SystemEvent::MoveSizeStart { hwnd } => {
+                self.end_drags(now_ns);
                 self.clear_hover_highlight(now_ms);
-                if let Some(meta) = self.windows.by_hwnd.get_mut(&hwnd)
-                    && !self.controller.model().is_paused()
-                    && self.controller.backend().is_revealed(meta.fingerprint)
-                    && self
-                        .controller
-                        .execute_command(
-                            ManagerCommand::BeginUserDrag {
-                                window: meta.window_id,
-                            },
-                            now_ns,
-                        )
-                        .is_ok()
-                {
-                    meta.drag_pointer = if mouse_pressed() {
-                        cursor_position()
-                    } else {
-                        None
-                    };
-                    self.renderer.remove_source(meta.window_id, |area| {
-                        self.controller.cancel_preview(Some(area))
-                    });
-                    self.renderer.clear_capture();
-                    if !self.renderer.is_visible() {
-                        self.pacer.set_active(false);
-                    }
+                if !self.grab_edge(hwnd) {
+                    self.begin_native_drag(hwnd, now_ns);
                 }
             }
             SystemEvent::MoveSizeEnd { hwnd } => {
-                if let Some(meta) = self.windows.by_hwnd.get_mut(&hwnd)
-                    && self.controller.model().dragging_window() == Some(meta.window_id)
-                {
-                    let pointer = meta.drag_pointer.take();
-                    if !self.controller.backend().is_revealed(meta.fingerprint) {
-                        self.controller.model_mut().end_user_drag();
-                        return;
-                    }
-                    if let Some(bounds) = self.controller.backend().extended_frame_bounds(hwnd) {
-                        self.controller
-                            .model_mut()
-                            .record_float_drop(meta.window_id, bounds);
-                    }
-                    // Keyboard moves and cancellations have no reliable drop location.
-                    let command = match (pointer, cursor_position()) {
-                        (Some(start), Some((x, y))) if start != (x, y) && !mouse_pressed() => {
-                            ManagerCommand::DropTile { x, y }
-                        }
-                        _ => ManagerCommand::EndUserDrag,
-                    };
-                    self.execute_and_animate(command, now_ns);
+                self.check_floats(now_ns / 1_000_000);
+                if !self.take_edge(hwnd) {
+                    self.end_native_drag(hwnd, now_ns);
                 }
             }
             SystemEvent::LocationChanged { hwnd } => {
@@ -320,6 +280,7 @@ impl LiveSession {
             }
             SystemEvent::DisplayChanged => {}
             SystemEvent::PowerSuspend | SystemEvent::PowerResume => {
+                self.end_drags(now_ns);
                 self.renderer.cancel_and_hide();
                 self.controller.cancel_previews();
                 self.pacer.set_active(false);
@@ -327,6 +288,66 @@ impl LiveSession {
             }
             SystemEvent::WindowHidden { .. } | SystemEvent::WindowDestroyed { .. } => {}
         }
+    }
+}
+
+impl LiveSession {
+    /// Windows moves or resizes a window for the user. Its tile waits for the end of that.
+    pub(super) fn begin_native_drag(&mut self, hwnd: isize, now_ns: u64) {
+        if let Some(meta) = self.windows.by_hwnd.get_mut(&hwnd)
+            && !self.controller.model().is_paused()
+            && self.controller.backend().is_revealed(meta.fingerprint)
+            && self
+                .controller
+                .execute_command(
+                    ManagerCommand::BeginUserDrag {
+                        window: meta.window_id,
+                    },
+                    now_ns,
+                )
+                .is_ok()
+        {
+            meta.drag_pointer = if mouse_pressed() {
+                cursor_position()
+            } else {
+                None
+            };
+            self.renderer.remove_source(meta.window_id, |area| {
+                self.controller.cancel_preview(Some(area))
+            });
+            self.renderer.clear_capture();
+            if !self.renderer.is_visible() {
+                self.pacer.set_active(false);
+            }
+        }
+    }
+
+    /// The user has let go of a window that Windows moved or resized. Its tile finds a place.
+    pub(super) fn end_native_drag(&mut self, hwnd: isize, now_ns: u64) {
+        let Some(meta) = self.windows.by_hwnd.get_mut(&hwnd) else {
+            return;
+        };
+        if self.controller.model().dragging_window() != Some(meta.window_id) {
+            return;
+        }
+        let pointer = meta.drag_pointer.take();
+        if !self.controller.backend().is_revealed(meta.fingerprint) {
+            self.controller.model_mut().end_user_drag();
+            return;
+        }
+        if let Some(bounds) = self.controller.backend().extended_frame_bounds(hwnd) {
+            self.controller
+                .model_mut()
+                .record_float_drop(meta.window_id, bounds);
+        }
+        // Keyboard moves and cancellations have no reliable drop location.
+        let command = match (pointer, cursor_position()) {
+            (Some(start), Some((x, y))) if start != (x, y) && !mouse_pressed() => {
+                ManagerCommand::DropTile { x, y }
+            }
+            _ => ManagerCommand::EndUserDrag,
+        };
+        self.execute_and_animate(command, now_ns);
     }
 }
 
@@ -522,6 +543,7 @@ pub(super) fn command_start_ns(command: ManagerCommand, loop_ns: u64, origin: In
         command,
         ManagerCommand::SwitchWorkspace { .. }
             | ManagerCommand::Resize { .. }
+            | ManagerCommand::DragEdges { .. }
             | ManagerCommand::MoveDirection { .. }
             | ManagerCommand::MoveToSlot { .. }
             | ManagerCommand::SwapDirection { .. }
@@ -606,7 +628,9 @@ impl LiveSession {
                         }
                     }
                     InputAction::FinishMode(change) => KeyboardHookGuard::finish_mode(change),
-                    InputAction::Command(cmd) | InputAction::Repeat(cmd) => {
+                    InputAction::Grab(grab) => self.grab(grab, now_ns),
+                    InputAction::Command(asked) | InputAction::Repeat(asked) => {
+                        let cmd = self.take_along(asked, now_ns);
                         if matches!(action, InputAction::Repeat(_)) {
                             self.controller.expect_more();
                         }
@@ -630,7 +654,7 @@ impl LiveSession {
                             break;
                         }
                         if single
-                            && let ManagerCommand::SwitchWorkspace { monitor, workspace } = cmd
+                            && let ManagerCommand::SwitchWorkspace { monitor, workspace } = asked
                             && !self.controller.model().is_paused()
                             && self.controller.model().active_workspace(
                                 monitor
@@ -684,7 +708,8 @@ impl LiveSession {
                         self.shutdown_flag.store(true, Ordering::Release);
                     }
                     InputAction::Release => self.renderer.release_key(),
-                    InputAction::PassThrough | InputAction::Consume => {}
+                    // Every turn of the loop looks at what the mouse holds.
+                    InputAction::PassThrough | InputAction::Consume | InputAction::LetGo => {}
                 }
             }
         }
@@ -821,6 +846,7 @@ impl LiveSession {
                 CompatCommand::Direct(c) => Some(*c),
                 _ => None,
             });
+            let command = self.take_along(command, now_ns);
             self.execute_and_animate(command, command_start_ns(command, now_ns, self.origin));
         }
 
@@ -835,6 +861,10 @@ impl LiveSession {
         workspace_motion: bool,
         previous_layout: crate::model::LayoutMode,
     ) {
+        if matches!(command, ManagerCommand::DragEdges { .. }) {
+            // The drag tells them once it is over.
+            return;
+        }
         ensure_bars(
             &mut self.bars.child,
             self.controller.model(),

@@ -205,6 +205,10 @@ impl PlatformBackend for MockBackend {
         self.woken = (self.woken.0 + usize::from(on), on);
     }
 
+    fn step_down(&mut self, fp: HandleFingerprint) {
+        self.event_log.push(format!("step_down:{}", fp.hwnd));
+    }
+
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
         if !self.is_window_valid(fp) {
             return Err(PlatformError::HandleInvalidOrReused(fp));
@@ -755,14 +759,12 @@ fn closing_a_tile_prepares_the_survivor_before_it_expands_and_forgets_hidden_sou
     let mut prepared = false;
     ctrl.execute_with_preview(close(2), 1_000_000_000, |_, targets| {
         assert_eq!(changes.get(), before);
-        assert_eq!(targets.len(), 2);
-        assert_eq!(targets[0].window, WindowId(2));
-        assert_eq!(targets[0].start.alpha, 255);
-        assert_eq!(targets[0].end.alpha, 0);
-        assert_eq!(targets[1].window, WindowId(1));
-        assert_eq!(targets[1].start.rect.width, 1354);
-        assert_eq!(targets[1].end.rect.width, 2729);
-        assert!(targets[1].native_scale);
+        // Windows fades the other one out.
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].window, WindowId(1));
+        assert_eq!(targets[0].start.rect.width, 1354);
+        assert_eq!(targets[0].end.rect.width, 2729);
+        assert!(targets[0].native_scale);
         prepared = true;
     })
     .unwrap();
@@ -1016,8 +1018,19 @@ fn canceled_or_resized_drag_cannot_swap_with_an_unrelated_pointer_target() {
         };
         ctrl.execute_command(cmd, 1_300_000_000).unwrap();
         assert_eq!(ctrl.model().dragging_window(), None);
+        if case == "resize" {
+            // The line between them is where the user has put it.
+            let (mut wider, mut narrower) = (original, peer);
+            wider.x -= 200;
+            wider.width += 200;
+            narrower.width -= 200;
+            assert_eq!(ctrl.backend().windows[&2].bounds, wider);
+            assert_eq!(ctrl.backend().windows[&1].bounds, narrower);
+            assert_release_duration(&mut ctrl, motionwm::timeline::TransitionKind::ReflowOrSwap);
+            continue;
+        }
         assert_eq!(ctrl.backend().windows[&1].bounds, peer, "{case}");
-        if matches!(case, "resize" | "keyboard" | "same slot") {
+        if matches!(case, "keyboard" | "same slot") {
             assert_eq!(ctrl.backend().windows[&2].bounds, original, "{case}");
             assert_release_duration(
                 &mut ctrl,
@@ -1027,6 +1040,55 @@ fn canceled_or_resized_drag_cannot_swap_with_an_unrelated_pointer_target() {
             assert_eq!(ctrl.backend().changes.get(), before, "{case}");
         }
     }
+}
+
+#[test]
+fn a_corner_moves_both_lines_and_the_edge_of_the_display_none() {
+    use motionwm::model::LayoutMode;
+    let mut ctrl = controller();
+    let workspace = ctrl.model().active_workspace(1).unwrap();
+    ctrl.model_mut()
+        .set_workspace_layout_mode(1, workspace, LayoutMode::VerticalStack)
+        .unwrap();
+    for id in 1..=3 {
+        open(&mut ctrl, id, 1, u64::from(id) * 500_000_000);
+    }
+    let bounds = |ctrl: &Controller<MockBackend>, id: isize| ctrl.backend().windows[&id].bounds;
+    let [main, upper, lower] = [1, 2, 3].map(|id| bounds(&ctrl, id));
+    let mut drag = |now_ms: u64, change: fn(&mut Rect)| {
+        let window = WindowId(2);
+        ctrl.execute_command(ManagerCommand::BeginUserDrag { window }, now_ms * 1_000_000)
+            .unwrap();
+        change(&mut ctrl.backend_mut().windows.get_mut(&2).unwrap().bounds);
+        let release = ManagerCommand::DropTile { x: 900, y: 900 };
+        ctrl.execute_command(release, (now_ms + 300) * 1_000_000)
+            .unwrap();
+        [1, 2, 3].map(|id| bounds(&ctrl, id))
+    };
+    // The lower left corner goes up and to the left.
+    let after = drag(3000, |r| {
+        r.x -= 120;
+        r.width += 120;
+        r.height -= 150;
+    });
+    assert_eq!(after[0].right(), main.right() - 120);
+    let corner = (after[1].left(), after[1].bottom());
+    assert_eq!(corner, (upper.left() - 120, upper.bottom() - 150));
+    assert_eq!(
+        (after[2].left(), after[2].top()),
+        (lower.left() - 120, lower.top() - 150)
+    );
+    assert_eq!(
+        (after[2].right(), after[2].bottom()),
+        (lower.right(), lower.bottom())
+    );
+    // Nothing is beyond the upper right corner. The tile takes its window back.
+    let again = drag(5000, |r| {
+        r.y += 80;
+        r.width -= 90;
+        r.height -= 80;
+    });
+    assert_eq!(again, after);
 }
 
 #[test]
@@ -1225,6 +1287,41 @@ fn after_a_pause_every_window_is_back_in_its_place() {
         let native = &ctrl.backend().windows[&(tile.window.0 as isize)];
         assert_eq!(native.bounds, tile.rect);
         assert!(!native.shell_cloaked);
+    }
+}
+
+/// They start where the user has left them.
+#[test]
+fn after_a_pause_windows_glide_to_their_places() {
+    let mut ctrl = two_workspaces();
+    let mut tiles = Vec::new();
+    ctrl.model().collect_visible_placements(&mut tiles);
+    let place = |id| {
+        tiles
+            .iter()
+            .find(|t| t.window == WindowId(id))
+            .unwrap()
+            .rect
+    };
+    let (first, second) = (place(1), place(2));
+    let moved = Rect::new(second.x - 90, second.y + 40, 300, 200);
+    let other_display = ctrl.model().monitor_spec(0).unwrap().work_rect;
+    let mut now_ms = 10_000;
+    for (at, tracks) in [
+        (second, vec![]),
+        (moved, vec![(1, first, first), (2, moved, second)]),
+        // It would have to cross both displays.
+        (other_display, vec![(1, first, first), (2, second, second)]),
+    ] {
+        let pause = ManagerCommand::TogglePause;
+        assert!(tracks_of(&mut ctrl, pause, now_ms).is_empty());
+        ctrl.backend_mut().windows.get_mut(&2).unwrap().bounds = at;
+        assert_eq!(tracks_of(&mut ctrl, pause, now_ms + 500), tracks, "{at:?}");
+        assert_eq!(ctrl.has_active_previews(), !tracks.is_empty());
+        assert_eq!(ctrl.backend().windows[&2].bounds, second);
+        assert!(ctrl.backend().windows[&3].shell_cloaked);
+        now_ms += 5_000;
+        ctrl.cancel_previews();
     }
 }
 
@@ -1438,11 +1535,9 @@ fn a_tray_hide_reflows_the_survivor_and_the_same_handle_can_reopen() {
         2_000_000_000,
         |_, tracks| {
             prepared = true;
-            assert_eq!(tracks.len(), 2);
-            assert_eq!(tracks[0].window, WindowId(2));
-            assert_eq!(tracks[0].end.alpha, 0);
-            assert_eq!(tracks[1].window, WindowId(1));
-            assert_eq!(tracks[1].end.rect.width, 2729);
+            assert_eq!(tracks.len(), 1);
+            assert_eq!(tracks[0].window, WindowId(1));
+            assert_eq!(tracks[0].end.rect.width, 2729);
         },
     )
     .unwrap();
@@ -2464,6 +2559,29 @@ fn a_window_left_behind_paints_its_new_size_on_top_while_it_is_hidden() {
     assert_eq!(survivor.set_bounds_calls, calls);
 }
 
+/// All windows have another size after a bar has closed, for example. That looks like the end
+/// of a pause.
+#[test]
+fn hidden_windows_get_their_size_once_the_others_have_theirs() {
+    let mut ctrl = two_workspaces();
+    let place = ctrl.backend().windows[&3].bounds;
+    ctrl.execute_command(ManagerCommand::TogglePause, 10_000_000_000)
+        .unwrap();
+    let old = Rect::new(place.x, place.y + 60, place.width, place.height - 60);
+    ctrl.backend_mut().windows.get_mut(&3).unwrap().bounds = old;
+    ctrl.backend_mut().windows.get_mut(&2).unwrap().bounds.y += 60;
+    ctrl.execute_command(ManagerCommand::TogglePause, 11_000_000_000)
+        .unwrap();
+    // The motion on screen comes first.
+    let end_ms = 11_000 + motionwm::config::MotionSection::DEFAULT.reflow_or_swap_ms;
+    assert!(ctrl.poll_hidden_tiles(end_ms).resized.is_empty());
+    assert_eq!(ctrl.backend().windows[&3].bounds, old);
+    let resized = ctrl.poll_hidden_tiles(end_ms + 60).resized;
+    assert_eq!(resized, [WindowId(3)]);
+    assert_eq!(ctrl.backend().windows[&3].bounds, place);
+    assert!(ctrl.backend().windows[&3].shell_cloaked);
+}
+
 #[test]
 fn a_hidden_resize_that_windows_declined_is_tried_again() {
     let mut ctrl = move_out_of_split();
@@ -2923,6 +3041,30 @@ fn a_window_shows_up_at_once_if_it_has_to_resize_or_cannot_have_the_keyboard_hid
     assert_eq!(hidden(&ctrl), [1, 2]);
     assert_eq!(ctrl.backend().foreground, Some(3));
     assert_eq!(ctrl.recovery().hidden_count(), 2);
+}
+
+/// Windows raises the one that gets the keyboard, and one that is always on top would go
+/// above the overlay.
+#[test]
+fn a_window_steps_down_before_it_gets_the_keyboard_during_a_motion() {
+    let mut ctrl = resting_workspaces();
+    ctrl.backend_mut().event_log.clear();
+    ctrl.execute_command(switch(4), 10_000_000_000).unwrap();
+    let log = &ctrl.backend().event_log;
+    let at = |event: &str| log.iter().position(|e| e == event);
+    assert!(
+        at("step_down:3").unwrap() < at("focus:3").unwrap(),
+        "{log:?}"
+    );
+
+    // Nothing moves here, so it can stay where it is.
+    let mut ctrl = pair();
+    ctrl.cancel_previews();
+    ctrl.backend_mut().event_log.clear();
+    let window = WindowId(1);
+    ctrl.execute_command(ManagerCommand::FocusWindow { window }, 10_000_000_000)
+        .unwrap();
+    assert_eq!(ctrl.backend().event_log, ["focus:1"]);
 }
 
 #[test]
@@ -3920,8 +4062,14 @@ mod busy_day {
                     }
                     self.give(ManagerCommand::BeginUserDrag { window });
                     let by = self.dice.of(&[0, 200, -900]);
+                    let resizes = self.dice.upto(2) == 0;
                     if self.ctrl.model().dragging_window() == Some(window) {
-                        self.app(window).bounds.x += by;
+                        let bounds = &mut self.app(window).bounds;
+                        if resizes {
+                            bounds.width = (bounds.width + by).max(200);
+                        } else {
+                            bounds.x += by;
+                        }
                     }
                 }
             }

@@ -261,6 +261,7 @@ namespace MotionWM.Desktop
                     break;
                 case 2:
                     Toggle("motion", "enabled", "Animate windows", true);
+                    Toggle("motion", "follow_windows", "Stand still while Windows has animations off", true);
                     Choice("motion", "renderer", "Renderer", new[] { "hybrid", "legacy", "native" },
                         document.Get("motion", "compositor_slides", "false") == "true" ? "hybrid" : "legacy");
                     Choice("motion", "workspace_easing", "Workspace easing", Curves, "hyprland");
@@ -274,12 +275,14 @@ namespace MotionWM.Desktop
                     int reflow;
                     if (!Int32.TryParse(document.Get("motion", "reflow_or_swap_ms", "180"), out reflow)) reflow = 180;
                     Number("motion", "swap_ms", "Same-size swap (ms)", 0, 2000, reflow);
+                    Number("motion", "border_ms", "Border color (ms)", 0, 2000, 250);
                     Toggle("motion", "gpu_surface_cache", "Cache GPU surfaces", true);
                     Toggle("motion", "adaptive_repaint_protection", "Adaptive repaint protection", true);
                     break;
                 case 3:
                     Toggle("layout", "focus_follows_cursor", "Focus follows the pointer", false);
                     Toggle("layout", "mouse_follows_focus", "Move pointer to focused window", false);
+                    Toggle("input", "drag_with_win", "Hold Win and drag to move or resize windows", true);
                     Number("input", "resize_step_percent", "Keyboard resize step (%)", 1, 25, 2);
                     Toggle("input", "route_launcher_to_cursor_monitor", "Open launcher on pointer display", true);
                     var launcher = new TextBox { Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };

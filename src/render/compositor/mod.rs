@@ -46,8 +46,9 @@ mod active {
             || std::env::var_os("MOTIONWM_DIAGNOSTICS").is_some_and(|v| v != "0" && !v.is_empty())
     }
 
+    /// A test must not touch the user's files.
     fn data_file(name: &str) -> Option<PathBuf> {
-        let data = std::env::var_os("LOCALAPPDATA")?;
+        let data = std::env::var_os("LOCALAPPDATA").filter(|_| !cfg!(test))?;
         Some(PathBuf::from(data).join("MotionWM").join(name))
     }
 
@@ -58,6 +59,26 @@ mod active {
         {
             compositor.log_diagnostics(&file);
         }
+    }
+
+    /// Graphics memory is usually the same as the memory of the PC, so a small one gets fewer
+    /// pictures of its windows.
+    fn picture_budget_mb(config: &MotionConfig) -> u32 {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        config.motion.gpu_memory_budget_mb.unwrap_or_else(|| {
+            let mut status = MEMORYSTATUSEX {
+                dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            let known = unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok();
+            let percent = status.ullTotalPhys / (100 * 1024 * 1024);
+            if known {
+                percent.clamp(64, 160) as u32
+            } else {
+                64
+            }
+        })
     }
 
     fn hybrid_compositor_config(config: &MotionConfig) -> HybridCompositorConfig {
@@ -78,10 +99,7 @@ mod active {
             adaptive_repaint_protection: config.motion.adaptive_repaint_protection,
             pool: TexturePoolConfig {
                 max_surfaces: config.motion.max_cached_surfaces,
-                max_bytes: usize::from(
-                    u16::try_from(config.motion.gpu_memory_budget_mb).unwrap_or(160),
-                ) * 1024
-                    * 1024,
+                max_bytes: picture_budget_mb(config) as usize * 1024 * 1024,
                 max_variants_per_window: config.motion.max_variants_per_window,
                 ..TexturePoolConfig::default()
             },
@@ -193,10 +211,7 @@ mod active {
             let comp_cfg = hybrid_compositor_config(config);
             let mut compositor = HybridCompositor::new(displays, origin, comp_cfg)?;
             log_diagnostics(&mut compositor, config);
-            // A test must not touch the user's file.
-            if !cfg!(test)
-                && let Some(file) = data_file("app-colors.json")
-            {
+            if let Some(file) = data_file("app-colors.json") {
                 compositor.keep_app_colors(&file);
             }
             let (event_tx, event_rx) = mpsc::channel::<CaptureEvent>();
@@ -375,14 +390,31 @@ mod active {
             let Self::Hybrid { compositor, .. } = self else {
                 return false;
             };
-            compositor.stand_by(area, windows, focused, now_ns)
-                && compositor.raise_stand_by(area, focused, until_ns)
+            compositor.stand_by(area, windows, &[], focused, now_ns)
+                && compositor.raise_stand_by(area, until_ns)
+        }
+
+        /// Builds the tiles of the windows on a display as they are, for a motion that may
+        /// come soon, and of those that are `away` on other workspaces. Nobody sees them
+        /// until then.
+        pub fn get_ready(
+            &mut self,
+            area: Rect,
+            windows: &[(WindowId, isize, Rect)],
+            away: &[(WindowId, isize)],
+            focused: Option<WindowId>,
+            now_ns: u64,
+        ) -> bool {
+            let Self::Hybrid { compositor, .. } = self else {
+                return false;
+            };
+            compositor.stand_by(area, windows, away, focused, now_ns)
         }
 
         /// Keeps that overlay for longer.
-        pub fn extend_stand_by(&mut self, area: Rect, focused: Option<WindowId>, until_ns: u64) {
+        pub fn extend_stand_by(&mut self, area: Rect, until_ns: u64) {
             if let Self::Hybrid { compositor, .. } = self {
-                compositor.raise_stand_by(area, focused, until_ns);
+                compositor.raise_stand_by(area, until_ns);
             }
         }
 
@@ -427,6 +459,11 @@ mod active {
                     capture.warm_cache(targets);
                 }
             }
+        }
+
+        /// Whether a motion of these windows would have to wait for Windows.
+        pub fn lacks_pictures(&self, visible: &[(WindowId, isize, Rect)]) -> bool {
+            matches!(self, Self::Hybrid { compositor, .. } if compositor.lacks_pictures(visible))
         }
 
         pub fn sync_composed(
@@ -722,23 +759,6 @@ mod active {
                 } => {
                     compositor.remove_source(window, cancel);
                     capture.forget_window(window);
-                }
-            }
-        }
-
-        /// Retains a closing window's validated still before `remove_source`
-        /// releases its node and texture-pool entry.
-        pub fn stage_exit_source(
-            &mut self,
-            model: &crate::model::WorkspaceModel,
-            window: WindowId,
-            handle: crate::model::HandleFingerprint,
-        ) {
-            if let Self::Hybrid { compositor, .. } = self {
-                let mut visible = Vec::new();
-                model.collect_visible_placements(&mut visible);
-                if let Some(tile) = visible.iter().find(|tile| tile.window == window) {
-                    compositor.stage_exit_source(tile, handle);
                 }
             }
         }

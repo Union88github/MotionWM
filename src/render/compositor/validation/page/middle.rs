@@ -9,7 +9,8 @@
 //! sides, like an article. Or every row is in the middle on its own, like a cover with a
 //! title below it. That one counts even if a wide row almost fills the window.
 
-use super::{Cell, PARTS, PageMap, border_px};
+use super::{Cell, PARTS, PageMap};
+use crate::render::compositor::window_node::fitted::border_px;
 
 /// Content in the middle of a window. All lengths are physical pixels of its picture.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
