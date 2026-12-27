@@ -29,6 +29,8 @@ struct HookState {
     tx: Sender<KeyboardInput>,
     win: LeftWin,
     ui_thread: u32,
+    /// It has the hooks, and looks after each message whether it still needs that for the mouse.
+    hook_thread: u32,
     workspace_keys_queued: u64,
     /// Win and a mouse button take hold of these.
     windows: Vec<isize>,
@@ -45,12 +47,37 @@ pub fn holds_window() -> bool {
 
 /// Nobody will see the release of the button.
 pub fn forget_buttons() {
+    let_go(HotkeyRouter::forget_buttons);
+}
+
+/// The drag is over, although the button is still down. Without this, MotionWM would take all
+/// other clicks until it comes up.
+pub fn end_hold() {
+    let_go(HotkeyRouter::end_hold);
+}
+
+fn let_go(change: fn(&mut HotkeyRouter)) {
+    // The invisible window above the desktop only goes with this, whatever has happened.
+    let mut guard = KEYBOARD_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     HOLDS_WINDOW.store(false, Ordering::Release);
-    if let Ok(mut guard) = KEYBOARD_STATE.lock()
-        && let Some(state) = guard.as_mut()
-    {
-        state.router.forget_buttons();
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    let owned = state.router.owns_a_button();
+    change(&mut state.router);
+    #[cfg(windows)]
+    if owned && !state.router.owns_a_button() {
+        wake(state.hook_thread);
     }
+}
+
+#[cfg(windows)]
+fn wake(thread: u32) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
+    let _ = unsafe { PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0)) };
 }
 
 static PASSED_APP_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -242,9 +269,7 @@ impl HookState {
     fn wants_mouse(&self, now: u32, is_down: impl Fn(u16) -> bool) -> bool {
         // Windows notes the key only after the hook, and nobody may have seen its release.
         let is_new = |(time, down)| down && now.wrapping_sub(time) <= WIN_SNAPSHOT_GRACE_MS;
-        [vk::LBUTTON, vk::RBUTTON]
-            .iter()
-            .any(|&button| self.router.owns_button(button))
+        self.router.owns_a_button()
             || (self.router.win_down()
                 && self.router.grabs_windows()
                 && (self.win.last_hook.is_some_and(is_new) || is_down(vk::LWIN)))
@@ -350,10 +375,8 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
 fn pass_on(
     mut guard: MutexGuard<'_, Option<HookState>>,
     (decision, input): (KeyDecision, Option<KeyboardInput>),
-    mut wake: bool,
+    mut wakes: bool,
 ) -> bool {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
     let Some(state) = guard.as_mut() else {
         return false;
     };
@@ -366,7 +389,7 @@ fn pass_on(
         if state.tx.send(input).is_ok() && switch {
             state.workspace_keys_queued += 1;
         }
-        wake = true;
+        wakes = true;
     }
     // SendInput can reenter this callback. Record successful insertion
     // immediately, since the injected callback may arrive in a later gesture.
@@ -383,8 +406,8 @@ fn pass_on(
     {
         state.router.mask_delivered();
     }
-    if wake {
-        let _ = unsafe { PostThreadMessageW(ui_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+    if wakes {
+        wake(ui_thread);
     }
     decision.consume(sent)
 }
@@ -474,6 +497,7 @@ impl KeyboardHookGuard {
                     router,
                     tx,
                     ui_thread,
+                    hook_thread: unsafe { GetCurrentThreadId() },
                     win: LeftWin::default(),
                     workspace_keys_queued: 0,
                     windows: Vec::new(),
@@ -659,6 +683,7 @@ mod tests {
             tx: std::sync::mpsc::channel().0,
             win: LeftWin::default(),
             ui_thread: 0,
+            hook_thread: 0,
             workspace_keys_queued: 0,
             windows: Vec::new(),
         }
@@ -722,6 +747,31 @@ mod tests {
                 click(&mut state, button, 5_100).action,
                 InputAction::PassThrough
             );
+        }
+    }
+
+    /// It has a window that closes, or the user has pressed a shortcut.
+    #[test]
+    fn a_drag_that_is_over_before_the_button_comes_up_takes_no_other_click() {
+        for button in [vk::LBUTTON, vk::RBUTTON] {
+            let other = vk::LBUTTON + vk::RBUTTON - button;
+            let mut state = hook();
+            state.route_physical(down(vk::LWIN), 100, |_| false);
+            click(&mut state, button, 140);
+            state.router.end_hold();
+            assert!(!state.router.holds_window());
+            state.route_physical(up(vk::LWIN), 200, |_| false);
+
+            assert_eq!(
+                click(&mut state, other, 300).action,
+                InputAction::PassThrough
+            );
+            assert!(!state.router.owns_button(other), "nor its release");
+            // Its own release is still no click into an app.
+            assert!(state.wants_mouse(5_000, |_| false));
+            let (release, _) = state.route_physical(up(button), 5_000, |_| false);
+            assert_eq!(release.action, InputAction::Consume);
+            assert!(!state.wants_mouse(5_001, |_| false));
         }
     }
 

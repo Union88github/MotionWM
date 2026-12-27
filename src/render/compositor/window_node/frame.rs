@@ -99,6 +99,8 @@ fn frame_dpi(corner_px: i32) -> Option<u32> {
 const SMALL: f32 = 64.7;
 /// This much of a corner inside the window keeps its size.
 const KEPT: f32 = 9.5;
+/// The shadow ends before this distance from the window, in logical pixels.
+const REACH: f32 = 64.0;
 /// How many pixels are stretched. The shadow has fewer shades there.
 const SHADES: i32 = 64;
 
@@ -224,6 +226,11 @@ impl Ends {
 struct ShadowShape {
     blurs: [Blur; 2],
     scale: f32,
+}
+
+/// Whatever is this far to the right of a display casts no shadow on it.
+pub(crate) fn shadow_reach(dpi: u32) -> i32 {
+    (REACH * dpi as f32 / 96.0).ceil() as i32
 }
 
 impl ShadowShape {
@@ -943,6 +950,7 @@ mod tests {
                 at(450, 699 + down.outside.1),
             ];
             assert!(rim.iter().all(|&a| a < 0.5), "{rim:?}");
+            assert!(across.outside.0 <= shadow_reach(dpi), "at {dpi} dpi");
             // The stretched shades go on where the corners end.
             let inside = across.inside;
             for (a, b) in [

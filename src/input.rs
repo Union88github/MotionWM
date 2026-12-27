@@ -225,11 +225,28 @@ impl HotkeyRouter {
         [vk::LBUTTON, vk::RBUTTON].iter().any(is_grab)
     }
 
+    /// The drag is over, but the button is still down. Its release belongs to nobody then, and
+    /// the other button to the apps again.
+    pub fn end_hold(&mut self) {
+        for button in [vk::LBUTTON, vk::RBUTTON] {
+            let state = &mut self.keys[usize::from(button)];
+            if *state == KeyState::Grab {
+                *state = KeyState::Consumed;
+            }
+        }
+    }
+
     /// Nobody will see the release of the buttons.
     pub fn forget_buttons(&mut self) {
         for button in [vk::LBUTTON, vk::RBUTTON] {
             self.keys[usize::from(button)] = KeyState::Up;
         }
+    }
+
+    pub fn owns_a_button(&self) -> bool {
+        [vk::LBUTTON, vk::RBUTTON]
+            .iter()
+            .any(|&button| self.owns_button(button))
     }
 
     /// Whether the release of this mouse button belongs to MotionWM.

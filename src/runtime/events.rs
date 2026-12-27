@@ -213,8 +213,7 @@ impl LiveSession {
                 }
             }
             SystemEvent::MoveSizeStart { hwnd } => {
-                self.put_down(now_ns);
-                self.drop_edge();
+                self.end_drags(now_ns);
                 self.clear_hover_highlight(now_ms);
                 if !self.grab_edge(hwnd) {
                     self.begin_native_drag(hwnd, now_ns);
@@ -281,8 +280,7 @@ impl LiveSession {
             }
             SystemEvent::DisplayChanged => {}
             SystemEvent::PowerSuspend | SystemEvent::PowerResume => {
-                self.put_down(now_ns);
-                self.drop_edge();
+                self.end_drags(now_ns);
                 self.renderer.cancel_and_hide();
                 self.controller.cancel_previews();
                 self.pacer.set_active(false);
@@ -848,6 +846,7 @@ impl LiveSession {
                 CompatCommand::Direct(c) => Some(*c),
                 _ => None,
             });
+            let command = self.take_along(command, now_ns);
             self.execute_and_animate(command, command_start_ns(command, now_ns, self.origin));
         }
 

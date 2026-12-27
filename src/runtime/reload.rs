@@ -537,7 +537,7 @@ impl LiveSession {
         }
 
         if ipc_outcome.reloaded {
-            self.drop_edge();
+            self.end_drags(now_ns);
             self.desktop.supersede_reload();
             if !self.config.appearance.hover_highlight {
                 self.focus.hover.clear();

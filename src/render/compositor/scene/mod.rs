@@ -80,7 +80,7 @@ use crate::render::compositor::window_node::{
     AuthoritativeContent, Earlier, LiveThumbVisual, Opening, SharedThumbHandle, SizedFrame,
     StillSource, WindowNode, compute_source_content_scale,
     fitted::{FrozenBands, Known, Margins, Picture},
-    frame::{Corner, FrameLook, FrameSkins},
+    frame::{Corner, FrameLook, FrameSkins, shadow_reach},
 };
 use crate::render::d3d11::D3d11Context;
 use crate::timeline::{

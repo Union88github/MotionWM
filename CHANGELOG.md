@@ -2,7 +2,7 @@
 
 ## 0.1.2
 
-Animations need much less of the graphics card and of memory now, and more of the desktop moves instead of jumping.
+Animations need less of the graphics card and of memory now, and more of the desktop moves instead of jumping. New: move and resize windows with **Win** and the mouse, like in Hyprland.
 
 New:
 

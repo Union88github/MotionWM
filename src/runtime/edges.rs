@@ -10,7 +10,7 @@ use super::*;
 use crate::commands::DraggedEdges;
 use crate::config::RendererMode;
 use crate::win32::grip::{Grip, Sides, end_native_drag, sides_at};
-use crate::win32::hooks::holds_window;
+use crate::win32::hooks::{end_hold, holds_window};
 
 /// The tiles get another goal at most this often. They glide from one to the next.
 const STEP_NS: u64 = 16_000_000;
@@ -206,6 +206,7 @@ impl LiveSession {
             w.mode == WindowMode::Tiling && model.active_workspace(w.monitor) == Some(w.workspace)
         });
         let Some(mouse) = mouse.filter(|_| can_follow && is_there) else {
+            end_hold();
             self.drop_edge();
             return;
         };
@@ -292,6 +293,31 @@ mod tests {
             let tile = tiles.iter().find(|t| t.window == window);
             tile.unwrap().rect.right()
         }
+    }
+
+    /// The tile has another neighbor then, or none on this side.
+    #[test]
+    fn a_shortcut_ends_the_drag() {
+        let (mut session, apps, (line, y)) = desk();
+        let mouse = |by: i32| {
+            let at = (line + by, y);
+            Some(Mouse { at, is_down: true })
+        };
+        let window = session.holds(&apps[0], (line, y));
+        let now = session.now();
+        session.execute_and_animate(ManagerCommand::FocusWindow { window }, now);
+        session.follow_edge(mouse(-60));
+        let swap = ManagerCommand::SwapDirection {
+            direction: Direction::Right,
+        };
+        let now = session.now();
+        assert_eq!(session.take_along(swap, now), swap);
+        assert!(session.edge_drag.is_none());
+        session.execute_and_animate(swap, now);
+        let goal = session.goal(window);
+        assert!(goal > line, "it is the right one now");
+        session.follow_edge(mouse(-90));
+        assert_eq!(session.goal(window), goal);
     }
 
     #[test]

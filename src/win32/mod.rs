@@ -21,6 +21,8 @@ mod mouse;
 #[cfg(windows)]
 mod previews;
 #[cfg(windows)]
+mod rights;
+#[cfg(windows)]
 mod shell;
 
 use std::fmt;

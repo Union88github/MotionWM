@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::load::Load;
+use crate::input::cursor_position;
 use crate::layout::{Direction, Rect};
 
 /// One side for each axis.
@@ -101,11 +102,16 @@ impl Grip {
                 return None;
             }
             let cursor = unsafe { LoadCursorW(None, arrows(sides)) }.ok()?;
-            let _pane = Pane::over(area, cursor)?;
-            let _shared = SharedInput::with(app);
+            let pane = Pane::over(area, cursor)?;
+            let shared = SharedInput::with(app);
             unsafe { SetCursor(Some(cursor)) };
             let mut message = MSG::default();
             while is_held() && !ends.load(Ordering::Acquire) {
+                // The button comes up on another desktop, for example that of a password prompt.
+                if cursor_position().is_none() {
+                    super::hooks::forget_buttons();
+                    break;
+                }
                 let wait_ms = load.as_mut().map_or(10, Load::follow);
                 unsafe {
                     MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -114,6 +120,8 @@ impl Grip {
                     }
                 }
             }
+            // The next click belongs to an app, or takes hold of another window.
+            drop((shared, pane));
             if let Some(load) = &mut load {
                 load.arrive();
             }

@@ -13,8 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
 };
 
-use super::Win32Backend;
 use super::grip::Sides;
+use super::{PlatformBackend, Win32Backend};
 use crate::input::cursor_position;
 use crate::layout::{Direction, Rect};
 
@@ -84,6 +84,10 @@ impl Load {
     }
 
     fn follow_to(&mut self, at: (i32, i32)) -> u32 {
+        // A minimized window lies far outside of the desktop. It has to stay there.
+        if Win32Backend::new().is_window_minimized(self.hwnd) {
+            return REST_MS;
+        }
         let Some(now) = Win32Backend::raw_window_rect(self.hwnd) else {
             return REST_MS;
         };
@@ -297,8 +301,9 @@ mod tests {
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            CreateWindowExW, DestroyWindow, DispatchMessageW, GWL_STYLE, MSG, PM_REMOVE,
+            PeekMessageW, SetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZE,
+            WS_POPUP,
         };
         use windows::core::w;
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -334,6 +339,10 @@ mod tests {
         }
         assert!(is_click(from, (from.0 + 1, from.1 - 1)));
         assert!(!is_click(from, (from.0 + 40, from.1)));
+        let last = Win32Backend::raw_window_rect(id);
+        unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_MINIMIZE).0 as isize) };
+        assert_eq!(load.follow_to((0, 0)), REST_MS, "it is minimized");
+        assert_eq!(Win32Backend::raw_window_rect(id), last);
         let _ = unsafe { DestroyWindow(hwnd) };
         assert_eq!(load.follow_to(from), REST_MS, "it is gone");
     }

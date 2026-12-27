@@ -8,7 +8,7 @@ use super::*;
 use crate::input::Grab;
 use crate::layout::Direction;
 use crate::win32::grip::{Grip, Sides};
-use crate::win32::hooks::{forget_buttons, holds_window};
+use crate::win32::hooks::{end_hold, forget_buttons, holds_window};
 use crate::win32::load::{Load, is_click};
 
 pub(super) struct Carried {
@@ -67,6 +67,13 @@ impl LiveSession {
     pub(super) fn grab(&mut self, grab: Grab, now_ns: u64) {
         self.put_down(now_ns);
         self.drop_edge();
+        self.take_hold(grab, now_ns);
+        if self.carried.is_none() && self.edge_drag.is_none() {
+            end_hold();
+        }
+    }
+
+    fn take_hold(&mut self, grab: Grab, now_ns: u64) {
         self.clear_hover_highlight(now_ns / 1_000_000);
         let hwnd = grab.window;
         let backend = self.controller.backend();
@@ -75,6 +82,11 @@ impl LiveSession {
         };
         let fingerprint = HandleFingerprint { hwnd, pid };
         if self.controller.model().is_paused() || !backend.is_revealed(fingerprint) {
+            return;
+        }
+        // Nobody can move the window of an administrator. Once it has the focus, Windows would
+        // also hide the release of Win, and Start would open.
+        if Win32Backend::is_out_of_reach(pid) {
             return;
         }
         let window = self.windows.by_hwnd.get(&hwnd).map(|meta| meta.window_id);
@@ -165,20 +177,43 @@ impl LiveSession {
         }
     }
 
-    /// Whether the user still holds a window that follows the mouse.
+    /// Looks whether the user still holds something with Win and the mouse.
     pub(super) fn watch_carried(&mut self, now_ns: u64) {
+        // The release can go to another desktop, for example that of a password prompt.
+        if cursor_position().is_none() {
+            forget_buttons();
+        }
         let Some(carried) = &self.carried else {
             return;
         };
-        let has_window = Win32Backend::current_pid(carried.hwnd).is_some();
-        // The release can go to another desktop, for example that of a password prompt.
-        let has_mouse = cursor_position().is_some();
-        if !has_mouse {
-            forget_buttons();
-        }
-        if !(holds_window() && has_window) {
+        if !self.can_follow_mouse(carried.hwnd) {
+            self.end_drags(now_ns);
+        } else if !holds_window() {
             self.put_down(now_ns);
         }
+    }
+
+    /// An app can close, hide, minimize or maximize its window at any time, and Win + D
+    /// minimizes all of them.
+    fn can_follow_mouse(&self, hwnd: isize) -> bool {
+        let backend = self.controller.backend();
+        !self.controller.model().is_paused()
+            && Win32Backend::current_pid(hwnd)
+                .is_some_and(|pid| backend.is_revealed(HandleFingerprint { hwnd, pid }))
+            && !backend.is_window_maximized(hwnd)
+    }
+
+    /// Ends every drag, although the button can still be down. The window does not change
+    /// places with the tile below the pointer then.
+    pub(super) fn end_drags(&mut self, now_ns: u64) -> Option<WindowId> {
+        // First, because the user can take hold of something else at any time after that.
+        end_hold();
+        self.drop_edge();
+        let hwnd = self.carried.as_ref()?.hwnd;
+        if let Some(meta) = self.windows.by_hwnd.get_mut(&hwnd) {
+            meta.drag_pointer = None;
+        }
+        self.put_down(now_ns)
     }
 
     /// Leaves the window where it is, if there is one. A tile goes to its place.
@@ -195,15 +230,14 @@ impl LiveSession {
         self.windows.by_hwnd.get(&hwnd).map(|meta| meta.window_id)
     }
 
-    /// The user has pressed a key while a window follows the mouse. It comes along to another
-    /// workspace. Everything else happens after the drag.
+    /// A command comes while a window or an edge follows the mouse. The window comes along to
+    /// another workspace. Everything else happens after the drag, because the tiles can change
+    /// their places, and an edge would jump to where it was before.
     pub(super) fn take_along(&mut self, command: ManagerCommand, now_ns: u64) -> ManagerCommand {
-        let hwnd = self.carried.as_ref().map(|carried| carried.hwnd);
-        if let Some(meta) = hwnd.and_then(|hwnd| self.windows.by_hwnd.get_mut(&hwnd)) {
-            // It does not swap with the tile below the pointer on the way.
-            meta.drag_pointer = None;
+        if self.carried.is_none() && self.edge_drag.is_none() {
+            return command;
         }
-        match (self.put_down(now_ns), command) {
+        match (self.end_drags(now_ns), command) {
             (Some(window), ManagerCommand::SwitchWorkspace { monitor, workspace }) => {
                 ManagerCommand::MoveAndFollow {
                     window: Some(window),
@@ -268,6 +302,32 @@ mod tests {
         let dialog = App::normal(left.rect());
         dialog.bare_at(left.rect());
         assert_eq!(sides(&session, &dialog, 9, 5), None);
+    }
+
+    #[test]
+    fn nobody_holds_a_window_that_is_not_on_the_desktop() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongPtrW, SW_HIDE, SetWindowLongPtrW, ShowWindow, WS_MAXIMIZE,
+            WS_MINIMIZE,
+        };
+        let (session, [left, right]) = desk(6);
+        let is_there = |app: &App| session.can_follow_mouse(app.id());
+        assert!(is_there(&left) && is_there(&right));
+        let hwnd = HWND(left.id() as *mut _);
+        // Without the animation of Windows.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        for other in [WS_MINIMIZE, WS_MAXIMIZE] {
+            unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style | other.0 as isize) };
+            assert!(!is_there(&left));
+        }
+        unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style) };
+        assert!(is_there(&left));
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        assert!(!is_there(&left));
+        let id = right.id();
+        drop(right);
+        assert!(!session.can_follow_mouse(id));
     }
 
     #[test]

@@ -176,7 +176,8 @@ impl HybridCompositor {
                 if let Some(frame) = frame.filter(|&r| stage.area.overlaps(r))
                     && Win32Backend::is_shown(hwnd)
                 {
-                    let x = frame.x + stage.area.width;
+                    // Not even its shadow lies on the display there.
+                    let x = stage.area.right() + shadow_reach(stage.scale.dpi_x);
                     let at = [Rect { x, ..frame }, frame];
                     stage.attach_resting(&self.dev, looks.reborrow(), (window, hwnd), at, false);
                 }

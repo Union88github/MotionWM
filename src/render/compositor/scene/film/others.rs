@@ -326,6 +326,11 @@ fn a_dialog_looks_the_same_below_the_overlay() {
         // It lies above the tile that the user works in.
         let float = Rect::new(area.x + 64, area.y + 54, 290, 230);
         let (float, _layer) = desk.float(WindowId(3), float);
+        // One on another workspace waits beside the display. Its shadow must not reach back.
+        let away = Rect::new(area.x, area.y + 40, 300, 420);
+        let plain = WINDOW_EX_STYLE::default();
+        let away = open_as(away, None, WS_CAPTION | WS_SYSMENU, plain);
+        cloak(&away, 1);
         let real = settled(area);
         let float_place = Win32Backend::new().extended_frame_bounds(id(&float));
         let float_place = float_place.unwrap();
@@ -337,7 +342,9 @@ fn a_dialog_looks_the_same_below_the_overlay() {
         ];
         let now = desk.now();
         let focused = Some(WindowId(1));
-        assert!(desk.scene.stand_by(area, &tiles, &[], focused, now));
+        let away = [(WindowId(4), id(&away))];
+        assert!(desk.scene.stand_by(area, &tiles, &away, focused, now));
+        assert!(desk.scene.stages[0].nodes.contains_key(&WindowId(4)));
         let others = &desk.scene.stages[0].others;
         let own = |o: &Other| Win32Backend::current_pid(o.node.hwnd) == Some(std::process::id());
         if !others.iter().all(own) {
@@ -376,6 +383,10 @@ fn a_dialog_looks_the_same_below_the_overlay() {
             assert!(whole.1 < 99, "{page:?} {whole:?}");
         }
         assert_eq!(far(Desk::video_place(area), 0).0, 0);
+        let edge = Rect::new(area.right() - 44, area.y + 40, 40, area.height - 80);
+        let edge = far(edge, 0);
+        println!("the edge next to the other workspace {edge:?}");
+        assert!(edge.0 <= 1, "{edge:?}");
         desk.scene.cancel_and_hide();
     }
 }
