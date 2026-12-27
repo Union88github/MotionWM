@@ -1,7 +1,7 @@
 use super::sequence::{Step, launch_step, tokenize};
 use super::*;
 use crate::compat_ws::{CompatCommand as C, parse_compat_command};
-use crate::config::MotionConfig;
+use crate::config::{LayoutStyle, MotionConfig};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
@@ -28,10 +28,13 @@ struct Binding {
     end_mode: Option<Mode>,
 }
 
+/// By mode, modifiers and key.
+type Entries = BTreeMap<(Option<usize>, u8, u16), Binding>;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Bindings {
     names: Vec<String>,
-    entries: BTreeMap<(Option<usize>, u8, u16), Binding>,
+    entries: Entries,
 }
 
 fn chord(text: &str, modal: bool) -> Option<(u8, u16)> {
@@ -61,6 +64,12 @@ fn chord(text: &str, modal: bool) -> Option<(u8, u16)> {
         "space" => 32,
         "tab" => vk::TAB,
         "backspace" => 8,
+        "pageup" => vk::PAGE_UP,
+        "pagedown" => vk::PAGE_DOWN,
+        "wheelup" => vk::WHEEL_UP,
+        "wheeldown" => vk::WHEEL_DOWN,
+        "wheelleft" => vk::WHEEL_LEFT,
+        "wheelright" => vk::WHEEL_RIGHT,
         "[" => vk::OEM_4,
         "]" => vk::OEM_6,
         "minus" => vk::OEM_MINUS,
@@ -79,6 +88,8 @@ fn chord(text: &str, modal: bool) -> Option<(u8, u16)> {
     if (!modal && mods & 13 == 0)
         || (code == vk::TAB && mods & 4 != 0)
         || (mods == 6 && code == vk::KEY_Q)
+        // Nobody listens to the wheel without Win.
+        || (vk::is_wheel(code) && mods & 1 == 0)
     {
         return None;
     }
@@ -86,6 +97,15 @@ fn chord(text: &str, modal: bool) -> Option<(u8, u16)> {
 }
 
 impl Bindings {
+    pub(super) fn keys(&self) -> impl Iterator<Item = u16> {
+        self.entries.keys().map(|&(_, _, key)| key)
+    }
+
+    fn find(&self, mode: Option<usize>, mods: u8, key: u16) -> Option<&Binding> {
+        let of_mode = self.entries.get(&(mode, mods, key));
+        of_mode.or_else(|| self.entries.get(&(None, mods, key)))
+    }
+
     pub(crate) fn compile(cfg: &MotionConfig) -> Result<Self, String> {
         let mut result = Self {
             names: cfg.modes.keys().cloned().collect(),
@@ -98,21 +118,43 @@ impl Bindings {
         }) {
             return Err("invalid or reserved mode name".into());
         }
-        for (mode, table) in std::iter::once((None, &cfg.bindings))
-            .chain(cfg.modes.values().enumerate().map(|(i, v)| (Some(i), v)))
-        {
-            for (key, command) in table {
-                let (mods, code) = chord(key, mode.is_some())
-                    .ok_or_else(|| format!("invalid or reserved binding {key:?}"))?;
-                let action = result
-                    .parse(command, cfg)
-                    .ok_or_else(|| format!("invalid command for binding {key:?}"))?;
-                if result.entries.insert((mode, mods, code), action).is_some() {
-                    return Err(format!("duplicate binding {key:?}"));
-                }
+        let mut entries = result.read(None, &cfg.bindings, cfg)?;
+        for (i, table) in cfg.modes.values().enumerate() {
+            entries.extend(result.read(Some(i), table, cfg)?);
+        }
+        // What the user sets for one style counts more. A mistake shows with the other one, too.
+        let styles = [
+            (LayoutStyle::Hyprland, &cfg.hyprland),
+            (LayoutStyle::Niri, &cfg.niri),
+        ];
+        for (style, section) in styles {
+            let own = result.read(None, &section.bindings, cfg)?;
+            if style == cfg.layout.style {
+                entries.extend(own);
             }
         }
+        result.entries = entries;
         Ok(result)
+    }
+
+    fn read(
+        &self,
+        mode: Option<usize>,
+        table: &BTreeMap<String, String>,
+        cfg: &MotionConfig,
+    ) -> Result<Entries, String> {
+        let mut entries = Entries::new();
+        for (key, command) in table {
+            let (mods, code) = chord(key, mode.is_some())
+                .ok_or_else(|| format!("invalid or reserved binding {key:?}"))?;
+            let action = self
+                .parse(command, cfg)
+                .ok_or_else(|| format!("invalid command for binding {key:?}"))?;
+            if entries.insert((mode, mods, code), action).is_some() {
+                return Err(format!("duplicate binding {key:?}"));
+            }
+        }
+        Ok(entries)
     }
 
     fn parse(&self, text: &str, cfg: &MotionConfig) -> Option<Binding> {
@@ -197,6 +239,7 @@ impl Bindings {
                 C::TogglePause => M::TogglePause,
                 C::ReloadConfig => return Some(InputAction::ReloadConfig),
                 C::Redraw => return Some(InputAction::Redraw),
+                C::ToggleOverview => return Some(InputAction::ToggleOverview),
                 _ => return None,
             },
         };
@@ -228,6 +271,7 @@ impl HotkeyRouter {
         self.pending_binding = None;
         self.set_resize_step_percent(cfg.input.resize_step_percent);
         self.set_grabs_windows(cfg.input.drag_with_win);
+        self.arrows_focus = cfg.layout.style == LayoutStyle::Niri;
         self.change_mode(Mode::Custom(None));
         self.held_direction = None;
     }
@@ -254,27 +298,29 @@ impl HotkeyRouter {
             self.custom_mode.map(|i| self.bindings.names[i].as_str())
         }
     }
-    pub(super) fn configured(
-        &mut self,
-        key: u16,
-        shift: bool,
-        alt: bool,
-        ctrl: bool,
-    ) -> Option<InputAction> {
-        let mods = u8::from(self.win_down())
-            | (u8::from(shift) << 1)
-            | (u8::from(alt) << 2)
-            | (u8::from(ctrl) << 3);
+
+    /// The modifiers of a chord as one number.
+    fn mods(&self, held: Modifiers) -> u8 {
+        u8::from(self.win_down())
+            | (u8::from(held.shift) << 1)
+            | (u8::from(held.alt) << 2)
+            | (u8::from(held.ctrl) << 3)
+    }
+
+    /// Whether a shortcut of the user takes this key, or gives it to the apps.
+    pub(super) fn is_bound(&self, key: u16, held: Modifiers) -> Option<bool> {
+        let binding = self.bindings.find(self.custom_mode, self.mods(held), key)?;
+        let passes = matches!(binding.action, Action::Send(InputAction::PassThrough));
+        Some(!passes)
+    }
+
+    pub(super) fn configured(&mut self, key: u16, held: Modifiers) -> Option<InputAction> {
+        let mods = self.mods(held);
         if self.custom_mode.is_some() && mods == 0 && key == vk::ESCAPE {
             self.change_mode(Mode::Custom(None));
             return Some(InputAction::Consume);
         }
-        let binding = self
-            .bindings
-            .entries
-            .get(&(self.custom_mode, mods, key))
-            .or_else(|| self.bindings.entries.get(&(None, mods, key)));
-        let Some(binding) = binding else {
+        let Some(binding) = self.bindings.find(self.custom_mode, mods, key) else {
             return (self.custom_mode.is_some() && mods == 0).then_some(InputAction::Consume);
         };
         // An OS repeat re-checks a held direction after modifiers change.
@@ -347,6 +393,102 @@ mod tests {
         assert_eq!(key(&mut r, vk::KEY_J, false), InputAction::Consume);
         assert_eq!(key(&mut r, vk::KEY_J, true), InputAction::PassThrough);
     }
+    /// What a shortcut does, and whether the arrows resize after it.
+    fn press(config: &str, keys: &str) -> (InputAction, bool) {
+        let mut r = HotkeyRouter::default();
+        let config = MotionConfig::from_toml_str(config).unwrap();
+        r.configure(&config).unwrap();
+        r.reset_modifiers();
+        let (mods, code) = chord(keys, false).unwrap();
+        let modifiers = [vk::LWIN, vk::LSHIFT, vk::LALT, vk::LCTRL];
+        for (i, vk) in modifiers.into_iter().enumerate() {
+            if mods & (1 << i) != 0 {
+                key(&mut r, vk, true);
+            }
+        }
+        (key(&mut r, code, true), r.in_resize_mode())
+    }
+
+    /// The Settings read the same list.
+    #[test]
+    fn the_settings_show_what_the_shortcuts_do() {
+        let list = include_str!("../../desktop/ui/shortcuts.txt");
+        let mut seen = std::collections::BTreeSet::new();
+        for line in list.lines().filter(|line| !line.starts_with('#')) {
+            let part: Vec<_> = line.split(" | ").collect();
+            let [style, keys, command, _] = part[..] else {
+                panic!("{line:?}");
+            };
+            for name in ["hyprland", "niri"] {
+                if style != "both" && style != name {
+                    continue;
+                }
+                let usual = format!("[layout]\nstyle = \"{name}\"\n");
+                let own = format!("{usual}[{name}.bindings]\n\"Ctrl+Alt+F12\" = \"{command}\"");
+                let does = press(&usual, keys);
+                assert_ne!(does, (InputAction::PassThrough, false), "{line}");
+                assert_eq!(does, press(&own, "Ctrl+Alt+F12"), "{line}");
+                assert!(
+                    seen.insert((name, chord(keys, false))),
+                    "{line} comes twice"
+                );
+            }
+        }
+        assert!(seen.len() > 60);
+    }
+
+    #[test]
+    fn the_arrows_go_to_a_window_in_the_style_of_niri_only() {
+        let direction = Direction::Left;
+        let [goes, moves, swaps] = [
+            M::FocusDirection { direction },
+            M::MoveDirection { direction },
+            M::SwapDirection { direction },
+        ]
+        .map(|command| (InputAction::Command(command), false));
+        for (style, plain, shift) in [("niri", goes, moves), ("hyprland", moves, swaps)] {
+            let config = format!("[layout]\nstyle = \"{style}\"");
+            assert_eq!(press(&config, "Win+Left"), plain);
+            assert_eq!(press(&config, "Win+Shift+Left"), shift);
+            assert_eq!(press(&config, "Win+H"), goes);
+        }
+    }
+
+    #[test]
+    fn each_style_can_have_shortcuts_of_its_own() {
+        let own = r#"
+            [bindings]
+            "Win+Z" = "close"
+            "Win+Y" = "close"
+            [niri.bindings]
+            "Win+Y" = "toggle-overview"
+            "Win+L" = "unbind"
+            [hyprland.bindings]
+            "Win+Left" = "focus --direction left"
+        "#;
+        let close = (InputAction::Command(M::CloseWindow { window: None }), false);
+        let focus = |direction| {
+            let command = M::FocusDirection { direction };
+            (InputAction::Command(command), false)
+        };
+        let of = |style| format!("{own}[layout]\nstyle = \"{style}\"");
+        let [niri, hyprland] = ["niri", "hyprland"].map(of);
+        assert_eq!(press(&niri, "Win+Z"), close);
+        assert_eq!(press(&niri, "Win+Y"), (InputAction::ToggleOverview, false));
+        assert_eq!(press(&niri, "Win+L"), (InputAction::PassThrough, false));
+        assert_eq!(press(&hyprland, "Win+Y"), close);
+        assert_eq!(press(&hyprland, "Win+L"), focus(Direction::Right));
+        assert_eq!(press(&hyprland, "Win+Left"), focus(Direction::Left));
+        // A mistake shows at once, and not only after a change of the style.
+        for (style, line) in [
+            ("niri", r#""Win+Y" = "nothing""#),
+            ("hyprland", r#""Y" = "close""#),
+        ] {
+            let wrong = format!("[{style}.bindings]\n{line}");
+            assert!(MotionConfig::from_toml_str(&wrong).is_err(), "{wrong}");
+        }
+    }
+
     #[test]
     fn default_chords_target_focused_monitor() {
         for (vk, command) in [
@@ -360,6 +502,9 @@ mod tests {
             (vk::LEFT, M::Stack(Direction::Left)),
             (vk::OEM_6, M::CycleStack { reverse: false }),
             (0x55, M::Unstack),
+            (vk::KEY_W, M::Column(ColumnChange::NextWidth)),
+            (vk::KEY_F, M::Column(ColumnChange::Fill)),
+            (vk::KEY_C, M::Column(ColumnChange::Center)),
         ] {
             let mut r = HotkeyRouter::default();
             key(&mut r, vk::LWIN, true);
@@ -368,6 +513,50 @@ mod tests {
             assert_eq!(key(&mut r, vk, false), InputAction::Consume);
         }
     }
+    #[test]
+    fn page_keys_and_the_wheel_can_do_what_the_user_wants() {
+        let step = |forward, takes_window| {
+            InputAction::Command(M::StepWorkspace {
+                monitor: None,
+                forward,
+                takes_window,
+            })
+        };
+        let mut r = HotkeyRouter::default();
+        key(&mut r, vk::LWIN, true);
+        for (vk, forward) in [(vk::PAGE_UP, false), (vk::PAGE_DOWN, true)] {
+            assert_eq!(key(&mut r, vk, true), step(forward, false));
+            assert_eq!(key(&mut r, vk, true), InputAction::Consume, "once");
+            key(&mut r, vk, false);
+        }
+        key(&mut r, vk::LSHIFT, true);
+        assert_eq!(key(&mut r, vk::PAGE_DOWN, true), step(true, true));
+        key(&mut r, vk::PAGE_DOWN, false);
+        key(&mut r, vk::LSHIFT, false);
+        let text = r#"
+            [bindings]
+            "Win+PageDown" = "column --width 40%"
+            "Win+WheelDown" = "move --next-workspace"
+            "Win+WheelLeft" = "column --width previous"
+        "#;
+        let config = MotionConfig::from_toml_str(text).unwrap();
+        r.configure(&config).unwrap();
+        for (vk, action) in [
+            (
+                vk::PAGE_DOWN,
+                InputAction::Command(M::Column(ColumnChange::Width(40))),
+            ),
+            (vk::WHEEL_DOWN, step(true, true)),
+            (
+                vk::WHEEL_LEFT,
+                InputAction::Command(M::Column(ColumnChange::PreviousWidth)),
+            ),
+            (vk::WHEEL_UP, InputAction::PassThrough),
+        ] {
+            assert_eq!(key(&mut r, vk, true), action);
+        }
+    }
+
     #[test]
     fn reject_bad_bindings_before_reload() {
         for text in [
@@ -378,6 +567,8 @@ mod tests {
             r#""Win+Q"="close"
         "win+q"="unbind""#,
             r#""Win+Q"="unknown""#,
+            r#""Alt+WheelUp"="close""#,
+            r#""Win+Q"="column --width 5%""#,
         ] {
             assert!(MotionConfig::from_toml_str(&format!("[bindings]\n{text}")).is_err());
         }

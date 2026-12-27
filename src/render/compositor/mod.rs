@@ -34,7 +34,7 @@ mod active {
         CaptureEvent, CapturePoolConfig, HybridCaptureManager,
     };
     use crate::render::compositor::scene::{
-        HybridCompositor, HybridCompositorConfig, Occasion, parse_hex_bgra,
+        Board, CutOff, Hit, HybridCompositor, HybridCompositorConfig, Occasion, parse_hex_bgra,
     };
     use crate::render::compositor::texture_pool::TexturePoolConfig;
     use crate::render::overlay::OverlayPresenter;
@@ -395,13 +395,13 @@ mod active {
         }
 
         /// Builds the tiles of the windows on a display as they are, for a motion that may
-        /// come soon, and of those that are `away` on other workspaces. Nobody sees them
-        /// until then.
+        /// come soon, and of those that are `away` on other workspaces or outside of the
+        /// display. Nobody sees them until then.
         pub fn get_ready(
             &mut self,
             area: Rect,
             windows: &[(WindowId, isize, Rect)],
-            away: &[(WindowId, isize)],
+            away: &[(WindowId, isize, Option<Rect>)],
             focused: Option<WindowId>,
             now_ns: u64,
         ) -> bool {
@@ -427,6 +427,79 @@ mod active {
         pub fn expect_window(&mut self, hwnd: isize, zooms: bool, now_ns: u64) {
             if let Self::Hybrid { compositor, .. } = self {
                 compositor.expect_window(hwnd, zooms, now_ns);
+            }
+        }
+
+        /// Shows pictures of the windows that are cut off at the edge of a display, below all
+        /// `tiles`.
+        pub fn show_cut_offs(&mut self, wanted: &[CutOff], tiles: &[isize]) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.show_cut_offs(wanted, tiles);
+            }
+        }
+
+        /// See [`HybridCompositor::open_overview`].
+        pub fn open_overview(&mut self, boards: &[Board], duration_ns: u64) -> bool {
+            let Self::Hybrid { compositor, .. } = self else {
+                return false;
+            };
+            compositor.open_overview(boards, duration_ns)
+        }
+
+        /// See [`HybridCompositor::follow_overview`].
+        pub fn follow_overview(&mut self, boards: &[Board], duration_ns: u64) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.follow_overview(boards, duration_ns);
+            }
+        }
+
+        /// See [`HybridCompositor::close_overview`].
+        pub fn close_overview(&mut self, duration_ns: u64) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.close_overview(duration_ns);
+            }
+        }
+
+        /// See [`HybridCompositor::tick_overview`].
+        pub fn tick_overview(&mut self) -> bool {
+            let Self::Hybrid { compositor, .. } = self else {
+                return false;
+            };
+            compositor.tick_overview()
+        }
+
+        /// See [`HybridCompositor::is_overview_back`].
+        pub fn is_overview_back(&self) -> bool {
+            let Self::Hybrid { compositor, .. } = self else {
+                return true;
+            };
+            compositor.is_overview_back()
+        }
+
+        /// See [`HybridCompositor::is_overview_unseen`].
+        pub fn is_overview_unseen(&self) -> bool {
+            matches!(self, Self::Hybrid { compositor, .. } if compositor.is_overview_unseen())
+        }
+
+        /// See [`HybridCompositor::drop_overview`].
+        pub fn drop_overview(&mut self) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.drop_overview();
+            }
+        }
+
+        /// See [`HybridCompositor::hit_overview`].
+        pub fn hit_overview(&self, at: (i32, i32)) -> Option<Hit> {
+            let Self::Hybrid { compositor, .. } = self else {
+                return None;
+            };
+            compositor.hit_overview(at)
+        }
+
+        /// See [`HybridCompositor::cover`].
+        pub fn cover(&mut self, places: &[(Rect, Rect)]) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.cover(places);
             }
         }
 

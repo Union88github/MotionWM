@@ -89,7 +89,7 @@ pub mod live {
         Controller, ControllerError, ExternalWindowEvent, FocusPolicy, MotionIntent,
     };
     use crate::displays::{DisplayInfo, inspect_displays};
-    use crate::input::{InputAction, broadcast_wincast_toggle_cached, cursor_position};
+    use crate::input::{InputAction, WheelArea, broadcast_wincast_toggle_cached, cursor_position};
     use crate::ipc::{
         DEFAULT_INSTANCE_MUTEX, DEFAULT_IPC_PIPE, IpcRequest, IpcResponse, SingleInstanceGuard,
         serve_one_request,
@@ -100,7 +100,7 @@ pub mod live {
     use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
     use crate::render::clock::CompositorPacer;
     use crate::render::compositor::ActiveRenderer;
-    use crate::render::compositor::scene::Occasion;
+    use crate::render::compositor::scene::{CutOff, Occasion};
     use crate::rules::{RuleEngine, WindowIdentity, WindowRuleAction};
     use crate::timeline::{MotionTimeline, TrackTarget, TransitionKind};
     use crate::win32::events::{
@@ -125,8 +125,10 @@ pub mod live {
     mod floats;
     mod grab;
     mod openings;
+    mod overview;
     mod reload;
     mod session;
+    mod strips;
 
     use events::*;
     use reload::*;
@@ -293,6 +295,9 @@ pub mod live {
         carried: Option<grab::Carried>,
         /// For which state of the desktop the mouse knows its windows.
         offered: (u64, usize),
+        /// Where the wheel does something while Left Win is down.
+        wheel_areas: Vec<WheelArea>,
+        overview: overview::Overview,
         last_settle_poll: Instant,
         wincast_message: Option<(String, u32)>,
         pacer: CompositorPacer,
@@ -603,13 +608,16 @@ pub mod live {
                         || self.controller.recovery().contains(meta.fingerprint))
                     && self.controller.backend().is_revealed(meta.fingerprint)
                 {
-                    self.execute_and_animate(
-                        ManagerCommand::FocusWindow {
-                            window: meta.window_id,
-                        },
-                        now_ns,
-                    );
+                    let window = meta.window_id;
+                    if mouse_pressed() {
+                        self.hold_strip_of(window);
+                    }
+                    self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
+                    self.leave_overview();
                 } else {
+                    if foreground != self.focus.last_foreground {
+                        self.make_way_for(foreground);
+                    }
                     // Returning from an unmanaged window (Taskbar, Wincast, popup)
                     // or blurring to one does not change model.focused_window(),
                     // but Electron/coding apps still reset DWMWA_BORDER_COLOR on
@@ -702,6 +710,8 @@ pub mod live {
                 && self.controller.model().window(window).is_some_and(|w| {
                     self.controller.model().active_workspace(w.monitor) == Some(w.workspace)
                 })
+                // The strip would run away below the pointer.
+                && !self.controller.model().is_cut_off(window)
             {
                 self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
             } else if self.config.appearance.hover_highlight
@@ -932,6 +942,7 @@ pub mod live {
                         | ManagerCommand::ToggleFullscreen
                         | ManagerCommand::MoveWorkspace { .. }
                         | ManagerCommand::MoveAndFollow { .. }
+                        | ManagerCommand::DropOnWorkspace { .. }
                         | ManagerCommand::FocusWindow { .. }
                         | ManagerCommand::FocusDirection { .. }
                 )

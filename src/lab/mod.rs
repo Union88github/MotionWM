@@ -510,6 +510,41 @@ impl DisposableSurface {
         let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, flags) };
     }
 
+    /// Windows can show the new place with the old size for a frame. So nobody should see it.
+    pub fn move_to(&mut self, rect: Rect) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+        let hwnd = HWND(self.hwnd_raw as *mut _);
+        let (
+            flags,
+            Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+        ) = (SWP_NOACTIVATE | SWP_NOZORDER, rect);
+        if unsafe { SetWindowPos(hwnd, None, x, y, width, height, flags) }.is_ok() {
+            self.rect = rect;
+        }
+    }
+
+    /// Shows the window right below another one, or below all of them.
+    pub fn show_below(&self, above: Option<isize>) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+        };
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        let hwnd = HWND(self.hwnd_raw as *mut _);
+        let put = |after| unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags) };
+        // Windows may not let it follow the window of an administrator.
+        let is_there = above.is_some_and(|above| put(HWND(above as *mut _)).is_ok());
+        if !is_there {
+            let _ = put(HWND_BOTTOM);
+        }
+    }
+
     pub fn hide(&self) {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};

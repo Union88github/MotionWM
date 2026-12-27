@@ -300,6 +300,10 @@ struct MotionTrack {
     has_tile: bool,
     /// It floats above the tiles.
     is_on_top: bool,
+    /// The display that its strip belongs to.
+    strip: Option<Rect>,
+    /// It came into the motion on the way, and keeps its distance to this one.
+    leader: Option<WindowId>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -414,6 +418,16 @@ pub(crate) struct SlideTiming {
 
 #[cfg(windows)]
 impl SlideTiming {
+    /// For something that is no tile.
+    pub(crate) fn new(start_ns: u64, duration_ns: u64, easing: Easing) -> Self {
+        Self {
+            start_ns,
+            duration_ns,
+            curve: SlideCurve::Preset(easing),
+            shared_axes: true,
+        }
+    }
+
     pub fn sample(self, t: f64) -> f64 {
         self.curve.sample(t)
     }
@@ -659,6 +673,34 @@ impl MotionTimeline {
         self.home = Some(area);
     }
 
+    /// The display that a tile of a strip belongs to. No other one shows it, wherever it is.
+    pub(crate) fn strip_of(&self, window: WindowId) -> Option<Rect> {
+        self.tracks.iter().find(|t| t.window == window)?.strip
+    }
+
+    pub(crate) fn set_homes(&mut self, strip_of: impl Fn(WindowId) -> Option<Rect>) {
+        for track in &mut self.tracks {
+            track.strip = strip_of(track.window);
+        }
+    }
+
+    /// A tile that comes into a running motion moves exactly like its neighbor.
+    pub(crate) fn follow(&mut self, window: WindowId, leader: WindowId) {
+        let curve = self.tracks.iter().find(|t| t.window == leader);
+        let curve = curve.map(|t| t.curve);
+        if let (Some(track), Some(curve)) =
+            (self.tracks.iter_mut().find(|t| t.window == window), curve)
+        {
+            track.curve = curve;
+            track.leader = Some(leader);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn leader_of(&self, window: WindowId) -> Option<WindowId> {
+        self.tracks.iter().find(|t| t.window == window)?.leader
+    }
+
     /// Tells which windows of this motion float above the tiles.
     pub(crate) fn set_on_top(&mut self, floats: impl Fn(WindowId) -> bool) {
         for track in &mut self.tracks {
@@ -738,11 +780,21 @@ impl MotionTimeline {
                 .tracks
                 .iter()
                 .find(|track| track.window == target.window)?;
-            let dx = f64::from(target.end.rect.x) - f64::from(old.current.rect.x);
+            let way = |from: Rect, to: Rect| {
+                let (dx, dy) = (f64::from(to.x) - f64::from(from.x), to.y - from.y);
+                (dx, f64::from(dy))
+            };
+            // Workspaces lie next to each other, or below each other.
+            let new = way(old.current.rect, target.end.rect);
+            let previous = way(old.start.rect, old.end.rect);
+            let (dx, previous_dx) = if new.0.abs() >= new.1.abs() {
+                (new.0, previous.0)
+            } else {
+                (new.1, previous.1)
+            };
             if dx == 0.0 {
                 return None;
             }
-            let previous_dx = f64::from(old.end.rect.x) - f64::from(old.start.rect.x);
             let velocity = previous_dx * rate / self.duration_ns as f64;
             // A reversal cannot preserve the old sign. Start with at least one
             // pixel per 120 Hz tick to avoid a pause from rounding small moves.
@@ -908,6 +960,8 @@ impl MotionTimeline {
             curve: SlideCurve::Preset(Easing::EaseOut),
             has_tile: false,
             is_on_top: false,
+            strip: None,
+            leader: None,
         }; 32];
         let prev_len = if preserve_prev {
             self.tracks.len().min(prev_tracks.len())
@@ -955,6 +1009,8 @@ impl MotionTimeline {
                 curve,
                 has_tile: true,
                 is_on_top: false,
+                strip: None,
+                leader: None,
             });
         }
         self.phase = Phase::Running;

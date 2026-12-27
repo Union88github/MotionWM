@@ -9,7 +9,8 @@ use std::{
 
 use crate::commands::ManagerCommand;
 use crate::input::{
-    Grab, HotkeyRouter, InputAction, KeyDecision, KeyEvent, KeyboardInput, StartMask, vk,
+    Grab, HotkeyRouter, InputAction, KeyDecision, KeyEvent, KeyboardInput, StartMask, Wheel,
+    WheelArea, vk,
 };
 
 // Only the first quick chord may use an unconfirmed Win press for actions
@@ -34,6 +35,9 @@ struct HookState {
     workspace_keys_queued: u64,
     /// Win and a mouse button take hold of these.
     windows: Vec<isize>,
+    /// Where Win and the wheel do something.
+    displays: Vec<WheelArea>,
+    wheel: Wheel,
 }
 
 static KEYBOARD_STATE: Mutex<Option<HookState>> = Mutex::new(None);
@@ -265,14 +269,31 @@ impl HookState {
         self.router.route_input(ev)
     }
 
-    /// Whether the next click could take hold of a window.
+    /// Whether the next click could take hold of a window, or the wheel could move something.
     fn wants_mouse(&self, now: u32, is_down: impl Fn(u16) -> bool) -> bool {
         // Windows notes the key only after the hook, and nobody may have seen its release.
         let is_new = |(time, down)| down && now.wrapping_sub(time) <= WIN_SNAPSHOT_GRACE_MS;
         self.router.owns_a_button()
+            || self.router.in_overview()
             || (self.router.win_down()
-                && self.router.grabs_windows()
+                && (self.router.grabs_windows()
+                    || self.router.binds_wheel()
+                    || !self.displays.is_empty())
                 && (self.win.last_hook.is_some_and(is_new) || is_down(vk::LWIN)))
+    }
+
+    /// The wheel turns. Returns the key that this stands for and how often it goes down, unless
+    /// the turn belongs to the app below.
+    fn turn_wheel(
+        &mut self,
+        (sideways, turned): (bool, i32),
+        at: (i32, i32),
+        time: u32,
+    ) -> Option<(u16, i32)> {
+        let below = self.displays.iter().find(|d| d.area.contains(at));
+        self.router.turn_over(below.copied());
+        let (key, steps) = self.wheel.turn(sideways, turned, time);
+        self.router.owns_wheel(key).then_some((key, steps))
     }
 }
 
@@ -319,6 +340,38 @@ pub(super) fn route_button(ev: KeyEvent, at: (i32, i32), time: u32) -> bool {
     let is_ours = pass_on(guard, answer, false);
     if is_ours {
         // This is no click into an app.
+        COMMAND_KEY_TIME.store(time, Ordering::Relaxed);
+    }
+    is_ours
+}
+
+/// The wheel turns while the user holds Win or a window. Returns whether that belongs to
+/// MotionWM, so that no app scrolls.
+#[cfg(windows)]
+pub(super) fn route_wheel(sideways: bool, turned: i32, at: (i32, i32), time: u32) -> bool {
+    let turn = KEYBOARD_STATE.lock().ok().and_then(|mut guard| {
+        let state = guard.as_mut()?;
+        let is_heard = turned != 0 && state.wants_mouse(time, is_key_physically_down);
+        is_heard.then(|| state.turn_wheel((sideways, turned), at, time))?
+    });
+    let Some((vk, steps)) = turn else {
+        return false;
+    };
+    let mut is_ours = true;
+    for _ in 0..steps {
+        let Ok(mut guard) = KEYBOARD_STATE.lock() else {
+            return false;
+        };
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        let is_key_down = true;
+        let step = KeyEvent { vk, is_key_down };
+        let answer = state.route_physical(step, time, is_key_physically_down);
+        is_ours &= pass_on(guard, answer, false);
+    }
+    if is_ours {
+        // Nobody scrolls in an app.
         COMMAND_KEY_TIME.store(time, Ordering::Relaxed);
     }
     is_ours
@@ -501,6 +554,8 @@ impl KeyboardHookGuard {
                     win: LeftWin::default(),
                     workspace_keys_queued: 0,
                     windows: Vec::new(),
+                    displays: Vec::new(),
+                    wheel: Wheel::default(),
                 };
                 if let Err(err) = Self::run(state, &ready, &worker_stop) {
                     let _ = ready.send(Err(err));
@@ -599,6 +654,33 @@ impl KeyboardHookGuard {
         }
     }
 
+    /// Tells above which displays Win and the wheel do something.
+    pub(crate) fn offer_displays(displays: Vec<WheelArea>) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.displays = displays;
+        }
+    }
+
+    /// The displays show all of their workspaces from now on, or no longer.
+    pub(crate) fn set_in_overview(on: bool) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.router.set_in_overview(on);
+            wake(state.hook_thread);
+        }
+    }
+
+    /// Whether a key has ended the overview, because the next ones belong to another app.
+    pub(crate) fn has_left_overview() -> bool {
+        KEYBOARD_STATE.lock().is_ok_and(|state| {
+            let router = state.as_ref().map(|s| &s.router);
+            router.is_some_and(|router| !router.in_overview())
+        })
+    }
+
     pub fn finish_mode(change: crate::input::ModeChange) {
         if let Ok(mut guard) = KEYBOARD_STATE.lock()
             && let Some(state) = guard.as_mut()
@@ -686,6 +768,8 @@ mod tests {
             hook_thread: 0,
             workspace_keys_queued: 0,
             windows: Vec::new(),
+            displays: Vec::new(),
+            wheel: Wheel::default(),
         }
     }
 
@@ -820,6 +904,38 @@ mod tests {
         assert!(!state.wants_mouse(9_000, |_| false), "a missed release");
         state.route_physical(up(vk::LWIN), 9_100, |_| false);
         assert!(!state.wants_mouse(9_101, |_| true));
+    }
+
+    #[test]
+    fn the_wheel_belongs_to_the_strip_below_it() {
+        use crate::layout::Rect;
+        let mut state = hook();
+        state.router.set_grabs_windows(false);
+        state.displays = vec![WheelArea {
+            monitor: 1,
+            area: Rect::new(100, 0, 100, 100),
+            scrolls: true,
+            steps: false,
+        }];
+        let turn = |state: &mut HookState, turned, x| state.turn_wheel((false, turned), (x, 5), 9);
+        assert!(!state.wants_mouse(90, |_| false));
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        assert!(state.wants_mouse(110, |_| false), "only for the wheel");
+        assert_eq!(turn(&mut state, -120, 150), Some((vk::WHEEL_DOWN, 1)));
+        assert_eq!(turn(&mut state, 60, 150), Some((vk::WHEEL_UP, 0)));
+        assert_eq!(turn(&mut state, 120, 99), None, "another display");
+        assert_eq!(turn(&mut state, 120, 200), None);
+        state.displays.clear();
+        assert!(!state.wants_mouse(110, |_| true));
+
+        // A shortcut of the user works everywhere.
+        let keys = "[bindings]\n\"Win+WheelUp\" = \"focus --next-workspace\"";
+        let config = crate::config::MotionConfig::from_toml_str(keys).unwrap();
+        state.router.configure(&config).unwrap();
+        state.router.set_grabs_windows(false);
+        assert!(state.wants_mouse(110, |_| true));
+        assert_eq!(turn(&mut state, 120, 0), Some((vk::WHEEL_UP, 1)));
+        assert_eq!(turn(&mut state, -120, 0), None);
     }
 
     #[test]

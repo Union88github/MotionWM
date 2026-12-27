@@ -1,0 +1,465 @@
+//! The overview: all workspaces of every display at once, smaller.
+//!
+//! Below it, the desktop stays as it is, and every command works as usual. Only their motions
+//! are off, because nobody would see them. The overview shows what they have changed, and in
+//! the end it comes back to the workspace that the display shows by then.
+
+use super::*;
+use crate::config::MotionSection;
+use crate::render::compositor::scene::{Board, Held, Hit, Pane};
+use crate::win32::load::is_click;
+use crate::win32::overview_window::{Press, Touch, take_touches};
+
+/// How long it takes to get there, and back again.
+const ZOOM: Duration = Duration::from_millis(260);
+/// How long the workspaces and the windows on them move after a command.
+const MOVE: Duration = Duration::from_millis(200);
+/// How often to look for windows that have changed on their own.
+const LOOK: Duration = Duration::from_millis(100);
+/// Windows does not tell when a picture of it has got a new frame.
+const FRAME_MS: u32 = 8;
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+enum Phase {
+    #[default]
+    Closed,
+    Open,
+    /// It comes back to the display.
+    Closing,
+    /// It looks like the display and fades away.
+    Back,
+}
+
+#[derive(Default)]
+pub(super) struct Overview {
+    phase: Phase,
+    /// Where the mouse button went down, on the desktop and among the workspaces.
+    pressed: Option<((i32, i32), Hit)>,
+    /// The window that the mouse takes along.
+    held: Option<Held>,
+    looked_at: Option<Instant>,
+}
+
+impl Overview {
+    pub(super) fn is_open(&self) -> bool {
+        self.phase == Phase::Open
+    }
+
+    /// Whether it still covers the displays.
+    pub(super) fn is_shown(&self) -> bool {
+        self.phase != Phase::Closed
+    }
+
+    /// Whether one would see it if a window came in front of it for a moment.
+    pub(super) fn is_in_use(&self) -> bool {
+        matches!(self.phase, Phase::Open | Phase::Closing)
+    }
+
+    /// Windows does not remember for long when a motion has begun.
+    pub(super) fn wait_ms(&self, wait_ms: u32, is_unseen: bool) -> u32 {
+        match self.phase {
+            Phase::Closed => wait_ms,
+            Phase::Open if !is_unseen => wait_ms.min(LOOK.as_millis() as u32),
+            _ => wait_ms.min(FRAME_MS),
+        }
+    }
+}
+
+const fn ns(duration: Duration) -> u64 {
+    duration.as_nanos() as u64
+}
+
+impl LiveSession {
+    /// All workspaces with their windows.
+    pub(super) fn boards(&self) -> Vec<Board> {
+        let model = self.controller.model();
+        let backend = self.controller.backend();
+        let is_there = |window| {
+            let handle = model.window(window).and_then(|w| w.handle);
+            handle.is_some_and(|handle| backend.is_window_valid(handle))
+        };
+        let held = self.overview.held;
+        let held = held.filter(|held| is_there(held.pane.window));
+        let mut places = Vec::new();
+        let mut panes_of = |monitor, workspace| {
+            model.collect_all_places(monitor, workspace, &mut places);
+            let is_held = |window| held.is_some_and(|held| held.pane.window == window);
+            let panes = places
+                .iter()
+                .filter(|p| !is_held(p.window) && is_there(p.window));
+            let panes = panes.filter_map(|place| {
+                Some(Pane {
+                    window: place.window,
+                    hwnd: *self.windows.hwnd_by_win.get(&place.window)?,
+                    place: place.rect,
+                    floats: model.is_on_top(place.window),
+                })
+            });
+            panes.collect()
+        };
+        let boards = (0..model.monitor_count()).filter_map(|monitor| {
+            let count = model.open_workspace_count(monitor) as u8;
+            Some(Board {
+                area: model.monitor_spec(monitor)?.work_rect,
+                axis: model.overview_axis(monitor),
+                active: usize::from(model.active_workspace(monitor)?) - 1,
+                workspaces: (1..=count).map(|n| panes_of(monitor, n)).collect(),
+                focused: match held {
+                    Some(held) => Some(held.pane.window),
+                    None => model
+                        .focused_window()
+                        .filter(|_| model.focused_monitor() == monitor),
+                },
+                held,
+            })
+        });
+        boards.collect()
+    }
+
+    pub(super) fn toggle_overview(&mut self, now_ns: u64) {
+        if self.overview.is_open() {
+            self.leave_overview();
+        } else {
+            self.enter_overview(now_ns);
+        }
+    }
+
+    fn enter_overview(&mut self, now_ns: u64) {
+        let model = self.controller.model();
+        if model.is_paused() || model.dragging_window().is_some() {
+            return;
+        }
+        if !self.overview.is_shown() {
+            self.end_drags(now_ns);
+            self.clear_hover_highlight(now_ns / 1_000_000);
+            self.stop_motion();
+        }
+        let boards = self.boards();
+        if !self.renderer.open_overview(&boards, ns(ZOOM)) {
+            return;
+        }
+        self.overview.phase = Phase::Open;
+        self.lower_floats();
+        let _ = take_touches();
+        self.controller.set_motion(MotionSection {
+            enabled: false,
+            ..self.config.motion
+        });
+        KeyboardHookGuard::set_in_overview(true);
+    }
+
+    pub(super) fn leave_overview(&mut self) {
+        if !self.overview.is_open() {
+            return;
+        }
+        self.overview.pressed = None;
+        self.overview.held = None;
+        self.follow_overview();
+        self.renderer.close_overview(ns(ZOOM));
+        self.overview.phase = Phase::Closing;
+        KeyboardHookGuard::set_in_overview(false);
+    }
+
+    /// Another window has come to the front, and that was no command. Its user cannot see it
+    /// below the overview.
+    pub(super) fn make_way_for(&mut self, foreground: Option<isize>) {
+        // This is also the case on an empty workspace.
+        if !self.overview.is_open() || self.controller.backend().is_keyboard_lost() {
+            return;
+        }
+        let app = foreground.map(Win32Backend::root_owner);
+        let app = app.and_then(|hwnd| self.windows.by_hwnd.get(&hwnd));
+        let focused = self.controller.model().focused_window();
+        if app.is_none_or(|app| focused != Some(app.window_id)) {
+            self.leave_overview();
+        }
+    }
+
+    /// What a command stands for while one sees all workspaces: an arrow goes on to the next
+    /// one if no window lies there. After the last one comes nothing.
+    pub(super) fn in_overview(&self, command: ManagerCommand) -> Option<ManagerCommand> {
+        let model = self.controller.model();
+        let is_open = self.overview.is_open();
+        let to = |monitor: Option<usize>, forward| {
+            let monitor = monitor.unwrap_or_else(|| model.focused_monitor());
+            Some((Some(monitor), model.next_in_overview(monitor, forward)?))
+        };
+        match command {
+            ManagerCommand::FocusDirection { direction }
+                if is_open && model.sees_workspace_next(direction) =>
+            {
+                // Without one, the next display may lie there.
+                let next = to(None, direction.along().1);
+                Some(next.map_or(command, |(monitor, workspace)| {
+                    ManagerCommand::SwitchWorkspace { monitor, workspace }
+                }))
+            }
+            ManagerCommand::StepWorkspace {
+                monitor,
+                forward,
+                takes_window,
+            } if is_open => {
+                let (monitor, workspace) = to(monitor, forward)?;
+                Some(if takes_window {
+                    ManagerCommand::MoveAndFollow {
+                        window: None,
+                        monitor,
+                        workspace,
+                    }
+                } else {
+                    ManagerCommand::SwitchWorkspace { monitor, workspace }
+                })
+            }
+            _ => Some(command),
+        }
+    }
+
+    /// Takes it away at once.
+    pub(super) fn end_overview(&mut self) {
+        if self.overview.is_shown() {
+            self.renderer.drop_overview();
+            self.overview_is_gone();
+        }
+    }
+
+    fn overview_is_gone(&mut self) {
+        self.overview = Overview::default();
+        self.check_floats(self.origin.elapsed().as_millis() as u64);
+        self.controller.set_motion(self.config.motion);
+        KeyboardHookGuard::set_in_overview(false);
+    }
+
+    /// Shows what is on the workspaces now.
+    pub(super) fn follow_overview(&mut self) {
+        if self.overview.is_shown() {
+            let boards = self.boards();
+            self.renderer.follow_overview(&boards, ns(MOVE));
+            self.overview.looked_at = Some(Instant::now());
+        }
+    }
+
+    /// Every turn of the loop.
+    pub(super) fn run_overview(&mut self, now_ns: u64) {
+        if !self.overview.is_shown() {
+            return;
+        }
+        if KeyboardHookGuard::has_left_overview() {
+            self.leave_overview();
+        }
+        for touch in take_touches() {
+            self.touch_overview(touch, now_ns);
+        }
+        let is_due = |at: Instant| at.elapsed() >= LOOK;
+        if self.overview.looked_at.is_none_or(is_due) {
+            self.follow_overview();
+        }
+        let is_there = self.renderer.tick_overview();
+        if self.overview.phase == Phase::Closing && self.renderer.is_overview_back() {
+            self.overview.phase = Phase::Back;
+            self.check_floats(now_ns / 1_000_000);
+        }
+        if !is_there {
+            self.overview_is_gone();
+        }
+    }
+
+    /// Windows puts a window in front that gets the focus, and one that is always on top would
+    /// come in front of the overview. So they are normal windows for now.
+    fn lower_floats(&mut self) {
+        let model = self.controller.model();
+        let floats = model.all_windows().filter(|w| model.is_on_top(w.id));
+        let floats: Vec<_> = floats.filter_map(|w| w.handle).collect();
+        for float in floats {
+            self.controller.backend_mut().lower(float);
+        }
+    }
+
+    /// The left button of the mouse. A click goes to a window or a workspace. A window follows
+    /// the mouse to another place, also on another workspace or display.
+    pub(super) fn touch_overview(&mut self, touch: Touch, now_ns: u64) {
+        if !self.overview.is_open() {
+            return;
+        }
+        match touch.press {
+            Press::Down => {
+                let hit = self.renderer.hit_overview(touch.at);
+                self.overview.pressed = hit.map(|hit| (touch.at, hit));
+            }
+            Press::Held => {
+                let begins = self.overview.held.is_none();
+                if begins && let Some((from, hit)) = self.overview.pressed {
+                    self.overview.held = (!is_click(from, touch.at))
+                        .then(|| self.pick_up(hit))
+                        .flatten();
+                }
+                if let Some(held) = &mut self.overview.held {
+                    held.at = touch.at;
+                    self.follow_overview();
+                }
+            }
+            Press::Lost => {
+                self.overview.pressed = None;
+                if self.overview.held.take().is_some() {
+                    self.follow_overview();
+                }
+            }
+            Press::Up => {
+                let pressed = self.overview.pressed.take();
+                if let Some(held) = self.overview.held.take() {
+                    self.drop_held(held, touch.at, now_ns);
+                } else if let Some((_, hit)) = pressed {
+                    self.choose(hit, now_ns);
+                }
+            }
+        }
+    }
+
+    /// The window at this place, if there is one that the mouse can take along.
+    fn pick_up(&self, hit: Hit) -> Option<Held> {
+        let window = hit.window?;
+        let boards = self.boards();
+        let mut panes = boards.iter().flat_map(|b| b.workspaces.iter().flatten());
+        let pane = *panes.find(|pane| pane.window == window)?;
+        let grip = (hit.at.0 - pane.place.x, hit.at.1 - pane.place.y);
+        let at = hit.at;
+        Some(Held { pane, grip, at })
+    }
+
+    fn drop_held(&mut self, held: Held, at: (i32, i32), now_ns: u64) {
+        let hit = self.renderer.hit_overview(at);
+        if let Some(hit) = hit
+            && let Some(workspace) = hit.workspace
+            && let Some(monitor) = self.display_at(hit)
+        {
+            let command = ManagerCommand::DropOnWorkspace {
+                window: held.pane.window,
+                monitor,
+                workspace: workspace as u8 + 1,
+                at: hit.at,
+                corner: (hit.at.0 - held.grip.0, hit.at.1 - held.grip.1),
+            };
+            self.execute_and_animate(command, now_ns);
+        }
+        // Where the others are, or back to its old place.
+        self.follow_overview();
+    }
+
+    fn display_at(&self, hit: Hit) -> Option<usize> {
+        let model = self.controller.model();
+        let is_here = |i: &usize| {
+            let spec = model.monitor_spec(*i);
+            spec.is_some_and(|spec| spec.work_rect == hit.area)
+        };
+        (0..model.monitor_count()).find(is_here)
+    }
+
+    /// Goes to what the user has clicked on.
+    fn choose(&mut self, hit: Hit, now_ns: u64) {
+        let monitor = self.display_at(hit);
+        let command = match (hit.window, hit.workspace) {
+            (Some(window), _) => Some(ManagerCommand::FocusWindow { window }),
+            (None, Some(workspace)) => Some(ManagerCommand::SwitchWorkspace {
+                monitor,
+                workspace: workspace as u8 + 1,
+            }),
+            (None, None) => None,
+        };
+        if let Some(command) = command {
+            self.execute_and_animate(command, now_ns);
+        }
+        self.leave_overview();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_session::*;
+    use super::*;
+    use crate::layout::Direction;
+
+    fn desk(test: i32, windows: usize) -> (LiveSession, Vec<App>) {
+        let mut session = far_session(test);
+        let area = session.area();
+        let apps = (0..windows).map(|_| App::normal(Rect::new(area.x, area.y, 420, 260)));
+        let apps: Vec<_> = apps.collect();
+        for app in &apps {
+            assert_eq!(session.opens(app), WindowMode::Tiling);
+        }
+        (session, apps)
+    }
+
+    #[test]
+    fn an_arrow_goes_on_to_the_next_workspace_only_in_the_overview() {
+        let (mut session, _apps) = desk(12, 2);
+        let arrow = |direction| ManagerCommand::FocusDirection { direction };
+        let step = |forward, takes_window| ManagerCommand::StepWorkspace {
+            monitor: None,
+            forward,
+            takes_window,
+        };
+        let to = |workspace| ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace,
+        };
+        for command in [arrow(Direction::Right), step(false, false)] {
+            assert_eq!(session.in_overview(command), Some(command));
+        }
+        session.overview.phase = Phase::Open;
+        let ask = |session: &LiveSession, command| session.in_overview(command);
+        // The second window has the focus. The first one is to the left of it.
+        let left = arrow(Direction::Left);
+        assert_eq!(ask(&session, left), Some(left));
+        assert_eq!(ask(&session, arrow(Direction::Right)), Some(to(2)));
+        assert_eq!(
+            ask(&session, arrow(Direction::Up)),
+            Some(arrow(Direction::Up))
+        );
+        assert_eq!(ask(&session, step(true, false)), Some(to(2)));
+        assert_eq!(
+            ask(&session, step(true, true)),
+            Some(ManagerCommand::MoveAndFollow {
+                window: None,
+                monitor: Some(0),
+                workspace: 2,
+            })
+        );
+        // There is nothing before the first one, and the next display can lie there.
+        assert_eq!(ask(&session, step(false, false)), None);
+        let now = session.now();
+        session.execute_and_animate(left, now);
+        assert_eq!(ask(&session, left), Some(left));
+        session.overview.phase = Phase::Closed;
+    }
+
+    #[test]
+    fn it_makes_way_for_another_app_that_comes_to_the_front() {
+        let (mut session, apps) = desk(13, 2);
+        let stranger = App::normal(apps[0].rect());
+        for (hwnd, stays) in [
+            // The focused window, and the one before it.
+            (Some(apps[1].id()), true),
+            (Some(apps[0].id()), false),
+            (Some(stranger.id()), false),
+        ] {
+            session.overview.phase = Phase::Open;
+            session.make_way_for(hwnd);
+            // Nobody has the keyboard in some places where these tests run.
+            let is_lost = session.controller.backend().is_keyboard_lost();
+            assert_eq!(session.overview.is_open(), stays || is_lost, "{hwnd:?}");
+        }
+        // It is gone as soon as the renderer has nothing to show.
+        session.overview.phase = Phase::Closing;
+        let now = session.now();
+        session.run_overview(now);
+        assert!(!session.overview.is_shown());
+    }
+
+    #[test]
+    fn nothing_opens_during_a_pause() {
+        let (mut session, _apps) = desk(14, 1);
+        let now = session.now();
+        session.execute_and_animate(ManagerCommand::TogglePause, now);
+        session.toggle_overview(now);
+        assert!(!session.overview.is_shown());
+    }
+}

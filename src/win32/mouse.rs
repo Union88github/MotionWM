@@ -1,4 +1,5 @@
-//! Hears the mouse buttons while the user holds Left Win, or a window with the mouse.
+//! Hears the buttons and the wheel of the mouse while the user holds Left Win, or a window with
+//! the mouse.
 //!
 //! Every movement of the mouse waits for such a hook. So it is there only for that time, and
 //! a game never has to do with it.
@@ -8,7 +9,7 @@ use std::cell::Cell;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use crate::input::{KeyEvent, vk};
@@ -36,20 +37,28 @@ pub(super) fn listen(on: bool) {
 }
 
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let button = match wparam.0 as u32 {
+    let message = wparam.0 as u32;
+    let button = match message {
         WM_LBUTTONDOWN => Some((vk::LBUTTON, true)),
         WM_LBUTTONUP => Some((vk::LBUTTON, false)),
         WM_RBUTTONDOWN => Some((vk::RBUTTON, true)),
         WM_RBUTTONUP => Some((vk::RBUTTON, false)),
         _ => None,
     };
-    if code >= 0
-        && lparam.0 != 0
-        && let Some((vk, is_key_down)) = button
-    {
+    let is_wheel = matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL);
+    if code >= 0 && lparam.0 != 0 && (is_wheel || button.is_some()) {
         let mouse = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let at = (mouse.pt.x, mouse.pt.y);
-        if super::hooks::route_button(KeyEvent { vk, is_key_down }, at, mouse.time) {
+        let is_ours = match button {
+            Some((vk, is_key_down)) => {
+                super::hooks::route_button(KeyEvent { vk, is_key_down }, at, mouse.time)
+            }
+            None => {
+                let turned = i32::from((mouse.mouseData >> 16) as i16);
+                super::hooks::route_wheel(message == WM_MOUSEHWHEEL, turned, at, mouse.time)
+            }
+        };
+        if is_ours {
             return LRESULT(1);
         }
     }

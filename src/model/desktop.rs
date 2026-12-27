@@ -316,7 +316,7 @@ impl Session {
                     }
                 }
                 ws.stacks.retain(|s| s.len() > 1);
-                ws.equal_tiles.retain_mut(|tile| {
+                ws.keep_tiles(|tile| {
                     let Some(&id) = slots.get(&tile.id) else {
                         return false;
                     };
@@ -351,9 +351,7 @@ impl Session {
                     return false;
                 }
                 ws.ensure_focus();
-                if let Some(mode) = mon.options.profile(i).and_then(|p| p.mode) {
-                    ws.apply_default(mode);
-                }
+                ws.apply_default(mon.default_mode_for(i));
                 if i < mon.workspaces.len() {
                     mon.workspaces[i] = ws;
                 } else {
@@ -647,6 +645,33 @@ mod tests {
         fields.remove("automatic_layout");
         let restored: AuthoritativeWorkspace = serde_json::from_value(legacy).unwrap();
         assert_eq!(serde_json::to_value(restored).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_session_from_before_the_strips_still_loads() {
+        let mut m = screens();
+        for id in 1..=3 {
+            open(&mut m, id, 0, 1, None);
+        }
+        let session = Session::capture(&m, &keys(), ids(&m));
+        let mut wire = serde_json::to_value(session).unwrap();
+        for screen in wire["screens"].as_array_mut().unwrap() {
+            for ws in screen["workspaces"].as_array_mut().unwrap() {
+                ws["scroll_start"] = 1.into();
+                for tile in ws["equal_tiles"].as_array_mut().unwrap() {
+                    let tile = tile.as_object_mut().unwrap();
+                    assert!(tile.remove("below").is_some() && tile.remove("width").is_some());
+                }
+            }
+        }
+        let saved: Session = serde_json::from_value(wire).unwrap();
+        let mut live = screens();
+        for id in [3, 1, 2] {
+            open(&mut live, id, 0, 1, None);
+        }
+        let mut cache = Disconnected::default();
+        assert!(saved.restore(&mut live, &keys(), ids(&m), &[], &mut cache));
+        assert_eq!(visible(&live), visible(&m));
     }
 
     #[test]

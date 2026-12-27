@@ -19,6 +19,35 @@ static class SettingsSmoke
         return (T)f.Controls.Find(name, true)[0];
     }
 
+    const int Win = 0x5B, Shift = 0xA0, Alt = 0xA4, Back = 0x08, Escape = 0x1B, Left = 0x25;
+
+    /// Presses keys while a field listens. Nobody else may hear of them.
+    static void Press(KeyField field, params int[] keys)
+    {
+        field.Listen();
+        foreach (int key in keys) if (!field.Press(key, true)) throw new Exception("a key went on: " + key);
+        foreach (int key in keys) if (!field.Press(key, false)) throw new Exception("a release went on: " + key);
+    }
+
+    static void ShortcutLists()
+    {
+        string text = "[bindings]\n'shift + win + f12' = 'close' # mine\n\"Win+Q\" = \"launch wt.exe\"\n[niri.bindings]\n\"Win+O\" = \"unbind\"\n";
+        var document = new Document(text);
+        var niri = new Shortcuts(document, "niri");
+        Func<Shortcuts, string, Shortcuts.Entry> with = (list, usual) => list.Entries.Find(e => e.Usual == usual);
+        Check(with(niri, "Win+Q").Keys == "shift + win + f12" && with(niri, "Win+O").Keys == null &&
+            with(new Shortcuts(document, "hyprland"), "Win+O").Keys == "Win+O", "read shortcuts of both styles and of one");
+        niri.Give(with(niri, "Win+O"), "Win+O");
+        Check(document.Text == text.Replace("\"Win+O\" = \"unbind\"\n", "") && with(niri, "Win+O").Keys == "Win+O",
+            "a usual shortcut needs no line");
+        niri.Give(with(niri, "Win+Q"), "Win+Q");
+        Check(document.Get("niri.bindings", "Win+Q", "") == "close" && document.Get("niri.bindings", "Win+Shift+F12", "") == "unbind" &&
+            document.Get("bindings", "Win+Q", "") == "launch wt.exe", "one style can differ from what counts for both");
+        niri.Reset();
+        Check(document.Names("niri.bindings").Length == 0 && document.Names("bindings").Length == 2 &&
+            new Shortcuts(new Document(""), "niri").Entries.TrueForAll(e => e.Keys == e.Usual), "go back to the usual shortcuts");
+    }
+
     [STAThread]
     public static void Main(string[] args)
     {
@@ -30,12 +59,13 @@ static class SettingsSmoke
             new Document("[bindings]\n'Alt+T' = 'launch wt'").CanEdit, "guard unsupported TOML keys");
         var escaped = new Document("[input]\nbare_win_message = \"a\\\\b\\\"c\\u0021\"");
         Check(escaped.Get("input", "bare_win_message", "") == "a\\b\"c!", "decode escaped TOML strings");
+        ShortcutLists();
         using (var f = new Settings(path))
         {
             var field = typeof(Settings).GetField("document", BindingFlags.Instance | BindingFlags.NonPublic);
             var doc = (Document)field.GetValue(f);
-            for (int i = 0; i < 5; i++) f.Navigate(i);
-            Check(doc.Text == original, "opening all five pages is read-only");
+            for (int i = 0; i < 6; i++) f.Navigate(i);
+            Check(doc.Text == original, "opening all six pages is read-only");
             f.Navigate(0);
             Find<CheckBox>(f, "smart_gaps").Checked = true;
             Find<NumericUpDown>(f, "scrolling_columns").Value = 3;
@@ -46,6 +76,44 @@ static class SettingsSmoke
                 doc.Get("layout","smart_gaps","") == "true" &&
                 doc.Get("layout","scrolling_columns","") == "3" &&
                 doc.Get("gaps","inner_logical_px","") == "19", "layout and gap controls edit separate sections");
+            Find<RadioButton>(f, "niri").Checked = true;
+            f.Navigate(0);
+            Check(doc.Get("layout","style","") == "niri" && Find<RadioButton>(f, "niri").Checked &&
+                f.Controls.Find("default_mode", true).Length == 0, "the style of Niri replaces the starting layout");
+            Find<CheckBox>(f, "center_focused_column").Checked = true;
+            var direction = Find<ComboBox>(f, "scrolling_direction");
+            direction.SelectedIndex = direction.FindStringExact("Down");
+            Check(doc.Get("layout","scrolling_direction","") == "down" &&
+                doc.Get("layout","center_focused_column","") == "true", "strip controls edit the expected fields");
+            f.Navigate(4);
+            var left = Find<KeyField>(f, "Win+Left");
+            Check(left.Shown == "Win+Left" && Find<RadioButton>(f, "niri").Checked, "the shortcuts begin with the style in use");
+            Press(left, Win, Shift, 'A');
+            Check(left.Shown == "Win+Shift+A" && !left.Listens &&
+                doc.Get("niri.bindings","Win+Shift+A","") == "focus --direction left" &&
+                doc.Get("niri.bindings","Win+Left","") == "unbind", "a field takes the keys that somebody presses");
+            var close = Find<KeyField>(f, "Win+Q");
+            var overview = Find<KeyField>(f, "Win+O");
+            Press(close, Win, 'O');
+            Check(close.Shown == "Win+O" && overview.Shown == null && overview.Text == "None" &&
+                doc.Get("niri.bindings","Win+O","") == "close" && doc.Get("niri.bindings","Win+Q","") == "unbind", "keys do one thing only");
+            Press(overview, Win, 'Q');
+            Check(overview.Shown == "Win+Q" && doc.Get("niri.bindings","Win+Q","") == "toggle-overview", "two shortcuts can change places");
+            var letter = Find<KeyField>(f, "Win+L");
+            Press(letter, Back);
+            Check(letter.Shown == null && doc.Get("niri.bindings","Win+L","") == "unbind", "Backspace takes a shortcut away");
+            Press(close, Shift, 'A');
+            bool waits = close.Listens;
+            Press(close, Escape);
+            Check(waits && !close.Listens && close.Shown == "Win+O" && !close.Press(Win, true), "a field waits for keys that work, and Escape ends that");
+            f.Navigate(4);
+            Check(Find<KeyField>(f, "Win+Left").Shown == "Win+Shift+A" && Find<KeyField>(f, "Win+L").Shown == null, "the page shows them again");
+            Find<RadioButton>(f, "hyprland").Checked = true;
+            f.Navigate(4);
+            Check(doc.Get("layout","style","") == "niri" && Find<KeyField>(f, "Win+Left").Shown == "Win+Left" &&
+                Find<KeyField>(f, "Win+O").Shown == "Win+O", "the other style keeps its shortcuts");
+            Press(Find<KeyField>(f, "Win+Shift+Left"), Win, Alt, 'X');
+            Check(doc.Get("hyprland.bindings","Win+Alt+X","") == "swap --direction left", "and has a list of its own");
             f.Navigate(1);
             Find<NumericUpDown>(f, "border_width").Value = 3;
             f.Navigate(2);

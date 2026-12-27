@@ -15,11 +15,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Some apps draw their shadow with thin windows, which do not come along with the tile.
-const LEAST_LOGICAL_PX: i32 = 24;
+pub(super) const LEAST_LOGICAL_PX: i32 = 24;
 /// An outline or a shadow reaches so far beyond its window at most.
 const OUTLINE_LOGICAL_PX: i32 = 32;
 /// Nobody looks for these windows, so they share an id.
-const NO_TILE: WindowId = WindowId(u32::MAX);
+pub(super) const NO_TILE: WindowId = WindowId(u32::MAX);
 /// Windows draws this border around windows that did not ask for a color.
 const DEFAULT_BORDER_BGRA: [u8; 4] = [0x75, 0x75, 0x75, 0x66];
 
@@ -110,7 +110,7 @@ pub(super) fn show_live(
 }
 
 /// Whether nothing of `place` is left beside all the `covers`.
-fn is_covered_by(place: Rect, covers: impl Iterator<Item = Rect>) -> bool {
+pub(super) fn is_covered_by(place: Rect, covers: impl Iterator<Item = Rect>) -> bool {
     let mut open = vec![place];
     for cover in covers {
         let beside = |part: Rect| {
@@ -140,6 +140,26 @@ fn has_frame(hwnd: isize) -> bool {
 fn is_tool_window(hwnd: isize) -> bool {
     let style = unsafe { GetWindowLongW(HWND(hwnd as *mut _), GWL_EXSTYLE) } as u32;
     style & WS_EX_TOOLWINDOW.0 != 0
+}
+
+/// How Windows draws a window that MotionWM does not arrange.
+pub(super) fn look_of_other(
+    known: &mut EdgeFills,
+    config: &HybridCompositorConfig,
+    at: (SnapshotScale, Rect),
+    hwnd: isize,
+    rects: [Rect; 2],
+    is_active: bool,
+) -> FrameLook {
+    let look = frame_look(known, config, at, (NO_TILE, Some(hwnd), rects), is_active);
+    let framed = look.framed && has_frame(hwnd);
+    FrameLook {
+        framed,
+        rounded: framed,
+        small: is_tool_window(hwnd),
+        border_bgra: DEFAULT_BORDER_BGRA,
+        ..look
+    }
 }
 
 impl MonitorStage {
@@ -176,7 +196,7 @@ impl MonitorStage {
     /// Whether the user sees a part of this place behind the tiles and the `others`, before or
     /// after the motion. In between, nobody misses it.
     fn is_open(&self, place: Rect, others: &[Rect]) -> bool {
-        let Some(place) = intersect_rect(place, self.area) else {
+        let Some(place) = intersect_rect(place, self.place) else {
             return false;
         };
         let tiles = || {
@@ -223,7 +243,7 @@ impl MonitorStage {
         } = looks;
         let tiles = self.handles_of_tiles();
         let overlay = self.surface.raw_handle();
-        order.put_above(&tiles, overlay, self.area);
+        order.put_above(&tiles, overlay, self.place);
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
         let backend = Win32Backend::new();
         let mut before = std::mem::take(&mut self.others);
@@ -239,7 +259,8 @@ impl MonitorStage {
         // Those behind the tiles that nobody can see through.
         let mut covers = Vec::new();
         for (i, &hwnd) in below.iter().enumerate() {
-            if tiles.contains(&hwnd) || is_known(hwnd) || !Win32Backend::draws_on(hwnd, self.area) {
+            if tiles.contains(&hwnd) || is_known(hwnd) || !Win32Backend::draws_on(hwnd, self.place)
+            {
                 continue;
             }
             let is_behind = lowest.is_none_or(|lowest| lowest < i);
@@ -303,18 +324,8 @@ impl MonitorStage {
                 continue;
             };
             let rects = [start.rect, end.rect];
-            let window = (NO_TILE, Some(hwnd), rects);
-            let mut look = frame_look(
-                known,
-                config,
-                (self.scale, self.area),
-                window,
-                hwnd == foreground,
-            );
-            look.framed &= has_frame(hwnd);
-            look.rounded = look.framed;
-            look.small = is_tool_window(hwnd);
-            look.border_bgra = DEFAULT_BORDER_BGRA;
+            let at_scale = (self.scale, self.area);
+            let look = look_of_other(known, config, at_scale, hwnd, rects, hwnd == foreground);
             node.hwnd = hwnd;
             node.pid = pid;
             let around = Surroundings {

@@ -13,6 +13,7 @@ impl AuthoritativeWorkspace {
     /// space for that. `slots` are the places of all tiles so far.
     fn put_line(
         &mut self,
+        windows: &Windows,
         line: (WindowId, Direction, i32),
         area: Rect,
         gap: i32,
@@ -21,25 +22,22 @@ impl AuthoritativeWorkspace {
         let (window, side, to) = line;
         let (axis, at_end) = side.along();
         let count = self.equal_tiles.len();
-        let Some(index) = self.equal_tiles.iter().position(|t| t.id == window) else {
+        let Some(index) = self.index_of(window) else {
             return false;
         };
         let row = match self.mode {
             LayoutMode::Dwindle => return self.dwindle.put_line(line, area, gap),
-            LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Scrolling
-                if axis == self.mode.axis() =>
-            {
-                self.viewport()
+            LayoutMode::Scrolling if axis == self.axis() => {
+                return self.drag_column(windows, area.span(axis), gap, (index, at_end), to);
             }
+            LayoutMode::Scrolling => self.column_of(index),
+            LayoutMode::EqualColumns | LayoutMode::Rows if axis == self.mode.axis() => 0..count,
             LayoutMode::Grid if axis == SplitAxis::Horizontal => {
                 let columns = geometry::grid_columns(count);
                 let start = index / columns * columns;
                 start..(start + columns).min(count)
             }
-            LayoutMode::EqualColumns
-            | LayoutMode::Rows
-            | LayoutMode::Scrolling
-            | LayoutMode::Grid => return false,
+            LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Grid => return false,
             // The line between the main tile and all others.
             mode if axis == mode.axis() => {
                 let main_first = !matches!(
@@ -175,8 +173,8 @@ impl WorkspaceModel {
         let ws = mon.active_workspace;
         let (area, gap) = mon.slot_area(ws);
         let old = mon.workspaces[ws].clone();
-        let fits =
-            mon.workspaces[ws].put_line(line, area, gap, slots) && self.leaves_space(index, shown);
+        let fits = mon.workspaces[ws].put_line(&self.windows, line, area, gap, slots)
+            && self.leaves_space(index, shown);
         if !fits {
             self.monitors[index].workspaces[ws] = old;
         }
@@ -187,7 +185,7 @@ impl WorkspaceModel {
     fn leaves_space(&self, index: usize, before: &[TilePlacement]) -> bool {
         let mon = &self.monitors[index];
         let mut after = Vec::with_capacity(before.len());
-        mon.emit(index, mon.active_workspace, &mut after);
+        mon.emit(&self.windows, index, mon.active_workspace, &mut after);
         let least = scale_logical_px(SMALLEST_TILE_LOGICAL_PX, mon.spec.dpi);
         after.iter().all(|tile| {
             let own = self.windows.get(&tile.window).and_then(|w| w.min_size);

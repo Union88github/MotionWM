@@ -3,6 +3,12 @@
 # strictly outside the animation frame loop.
 
 [layout]
+# How the desktop as a whole behaves:
+# - "hyprland": tiles share the display. Workspaces have fixed numbers.
+# - "niri": every workspace is a strip of columns that keep their width, and the
+#   display scrolls along it. Workspaces lie below each other, always with one
+#   more that is empty. default_mode does not count then.
+style = "hyprland"
 # Left Win + [ or ] cycles profiles for the current workspace.
 # Choose equal_columns, rows, grid, vertical_stack, horizontal_stack,
 # right_main_vertical_stack, bottom_main_horizontal_stack, dwindle or scrolling.
@@ -15,7 +21,15 @@ persistent_empty_workspaces = true
 focus_follows_cursor = false
 mouse_follows_focus = false
 smart_gaps = false
+# Strips of columns, in the "scrolling" layout and with the style of Niri:
+# so many new columns fit on the display.
 scrolling_columns = 2
+# "right", "down", or "auto" for down on a portrait display and right on others.
+scrolling_direction = "auto"
+# Keeps the focused column in the middle of the display.
+center_focused_column = false
+# Percent of the display. Left Win + Alt + W goes from one width to the next.
+column_widths = [33.33, 50, 66.67, 83.33, 100]
 
 [gaps]
 # DPI-scaled logical pixel gaps at 96 DPI:
@@ -158,6 +172,7 @@ action = "ignore"
 # min_tiles = 3
 # mode = "vertical_stack"
 
+# Shortcuts for both styles. Those of one style count more, see below.
 # [bindings]
 # "Win+Alt+D" = "mode panes"
 # With the dev workspace defined above, open a terminal there.
@@ -167,6 +182,16 @@ action = "ignore"
 # "Win+Alt+F7" = "move-workspace --monitor 0"
 # "Win+Alt+F8" = "move-workspace --monitor 1"
 # "Win+Q" = "unbind"
+
+# Only with the style of Niri. The Settings change these under "Shortcuts".
+# [niri.bindings]
+# "Win+Tab" = "toggle-overview"
+# "Win+L" = "unbind"
+
+# Only with the style of Hyprland.
+# [hyprland.bindings]
+# "Win+Left" = "focus --direction left"
+# "Win+Shift+Left" = "move --direction left"
 
 # [modes.panes]
 # h = "stack --direction left"

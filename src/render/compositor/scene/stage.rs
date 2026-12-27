@@ -198,7 +198,7 @@ pub(super) struct Wallpaper {
 }
 
 /// Explorer's window for the wallpaper, and its place.
-fn desktop_window() -> Option<(isize, Rect)> {
+pub(super) fn desktop_window() -> Option<(isize, Rect)> {
     let shell = Win32Backend::shell_window();
     let bounds = (shell != 0).then(|| Win32Backend::new().extended_frame_bounds(shell));
     Some((shell, bounds??))
@@ -246,6 +246,7 @@ impl MonitorStage {
             monitor_id,
             device_name: display.device_name.clone(),
             area,
+            place: area,
             screen: display.monitor_rect,
             scale,
             refresh_hz: display.refresh_hz,
@@ -281,21 +282,19 @@ impl MonitorStage {
         if self.wallpaper.as_ref().map(|w| w.source) == source {
             return;
         }
-        if let Some(old) = self.wallpaper.take() {
-            for visual in [&old.floor, &old.picture] {
-                let _ = unsafe { self.root_visual.RemoveVisual(visual) };
-            }
-        }
-        for node in self.nodes.values_mut() {
-            node.drop_glass(&self.tiles_layer);
-        }
+        self.drop_wallpaper();
         let dest = HWND(self.surface.raw_handle() as *mut _);
         self.wallpaper = source.and_then(|source| {
-            let (picture, thumb) = Self::register_wallpaper(dev, dest, source, self.area)?;
-            let floor = Self::floor(dev, self.area).ok()?;
+            let (picture, thumb) = Self::register_wallpaper(dev, dest, source, self.place)?;
+            let floor = Self::floor(dev, self.place).ok()?;
+            let (x, y) = (self.place.x - self.area.x, self.place.y - self.area.y);
             // Each goes below all others.
             for visual in [&picture, &floor] {
-                unsafe { self.root_visual.AddVisual(visual, true, None) }.ok()?;
+                unsafe {
+                    visual.SetOffsetX2(x as f32).ok()?;
+                    visual.SetOffsetY2(y as f32).ok()?;
+                    self.root_visual.AddVisual(visual, true, None).ok()?;
+                }
             }
             Some(Wallpaper {
                 source,
@@ -304,6 +303,34 @@ impl MonitorStage {
                 _thumb: thumb,
             })
         });
+    }
+
+    fn drop_wallpaper(&mut self) {
+        if let Some(old) = self.wallpaper.take() {
+            for visual in [&old.floor, &old.picture] {
+                let _ = unsafe { self.root_visual.RemoveVisual(visual) };
+            }
+        }
+        for node in self.nodes.values_mut() {
+            node.drop_glass(&self.tiles_layer);
+        }
+    }
+
+    /// Covers more than the area for windows, or only that again. A column can hang over the
+    /// edge there, and one may see it through a bar. Returns whether something has changed.
+    pub(super) fn cover(&mut self, dev: &SharedCompositorDevice, place: Rect) -> bool {
+        let is_seen = self.visible || self.left_at.is_some_and(|at| at.elapsed() < NOTICED);
+        if self.place == place || is_seen {
+            return false;
+        }
+        self.surface.move_to(place);
+        self.place = place;
+        let (x, y) = (self.area.x - place.x, self.area.y - place.y);
+        let _ = unsafe { self.root_visual.SetOffsetX2(x as f32) };
+        let _ = unsafe { self.root_visual.SetOffsetY2(y as f32) };
+        self.drop_wallpaper();
+        self.renew_wallpaper(dev);
+        true
     }
 
     /// An opaque layer below the wallpaper. DWM cannot tell that the wallpaper hides the
@@ -330,7 +357,7 @@ impl MonitorStage {
         }
     }
 
-    fn register_wallpaper(
+    pub(super) fn register_wallpaper(
         dev: &SharedCompositorDevice,
         dest_hwnd: HWND,
         (shell, bounds): (isize, Rect),
@@ -794,14 +821,17 @@ impl HybridCompositor {
             if stage.active_generation != generation || !stage.visible {
                 continue;
             }
-            let mut shift = 0;
+            let mut shift = (0, 0);
+            let mut shifts = Vec::new();
             let mut arriving = Vec::new();
             for node in stage.nodes.values_mut().filter(|n| n.sm.is_active()) {
                 let Some(rect) = node.take_place_on_screen(from_ns) else {
                     arriving.push(node);
                     continue;
                 };
-                shift = rect.x - node.start_pose.rect.x;
+                let start = node.start_pose.rect;
+                shift = (rect.x - start.x, rect.y - start.y);
+                shifts.push((node.window, shift));
                 if rect != node.start_pose.rect
                     && node.start_pose.alpha == 255
                     && let Ok(pose) = node.restart_from(&self.dev.dcomp, stage.area, rect)
@@ -809,11 +839,18 @@ impl HybridCompositor {
                     timeline.move_start(node.window, pose);
                 }
             }
-            // A workspace that follows another one keeps its distance to it.
-            if stage.is_workspace_slide && shift != 0 {
-                for node in arriving {
-                    let mut rect = node.start_pose.rect;
-                    rect.x += shift;
+            // A workspace that follows another one keeps its distance to it, and so does a tile
+            // that comes in along a strip.
+            for node in arriving {
+                let leader = timeline.leader_of(node.window);
+                let (dx, dy) = if stage.is_workspace_slide {
+                    shift
+                } else {
+                    let ours = shifts.iter().find(|(window, _)| Some(*window) == leader);
+                    ours.map_or((0, 0), |&(_, shift)| shift)
+                };
+                if (dx, dy) != (0, 0) {
+                    let rect = node.start_pose.shifted(dx, dy).rect;
                     if let Ok(pose) = node.restart_from(&self.dev.dcomp, stage.area, rect) {
                         timeline.move_start(node.window, pose);
                     }

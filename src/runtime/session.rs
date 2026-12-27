@@ -122,6 +122,8 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         edge_drag: None,
         carried: None,
         offered: Default::default(),
+        wheel_areas: Vec::new(),
+        overview: Default::default(),
         desktop: DesktopState {
             displays: last_displays,
             disconnected,
@@ -222,6 +224,9 @@ impl LiveSession {
                 self.follow_edge(edges::Mouse::now());
             }
             self.watch_carried(now_ns);
+            self.let_strips_go(now_ns);
+            self.bring_in_clicked(now_ns);
+            self.run_overview(now_ns);
             self.offer_windows();
             self.refresh_displays(now_ns);
             let reset_previews =
@@ -303,7 +308,8 @@ impl LiveSession {
         } else {
             self.floats.wait_ms(now_wait_ms, wait_ms)
         };
-        let wait_ms = self.edge_wait_ms(wait_ms);
+        let is_unseen = self.renderer.is_overview_unseen();
+        let wait_ms = self.overview.wait_ms(self.edge_wait_ms(wait_ms), is_unseen);
         let hover_wait_eligible = self.focus.hover_dirty && self.can_poll_pointer();
         let wait_ms = if hover_wait_eligible {
             self.focus.hover.wait_ms(now_wait_ms, wait_ms)
@@ -317,6 +323,7 @@ impl LiveSession {
 
     fn shutdown(&mut self, session_path: &Path) {
         // Guaranteed clean teardown: stop pacer, hide overlays, uncloak all hidden windows.
+        self.end_overview();
         self.edge_drag = None;
         self.carried = None;
         self.pacer.set_active(false);
@@ -331,7 +338,9 @@ impl LiveSession {
         )
         .with_detached(&self.desktop.disconnected);
         let unrestored_styles = self.controller.backend_mut().restore_styles();
+        self.renderer.show_cut_offs(&[], &[]);
         let report = self.controller.emergency_stop_and_restore();
+        self.bring_back();
         if let Err(err) = saved.save(session_path) {
             eprintln!("Could not save session: {err}");
         }
@@ -734,6 +743,7 @@ impl LiveSession {
             let hidden = self.controller.poll_hidden_tiles(now_ms);
             self.renderer.mark_hidden_resize(&hidden.resized);
             self.renderer.mark_pending_hidden_paint(&hidden.unpainted);
+            self.show_cut_offs();
             self.desktop.settle_reload(
                 now_ms,
                 |fp| {
@@ -785,6 +795,7 @@ impl LiveSession {
                     self.renderer.clear_capture();
                 }
             } else if !self.controller.has_active_previews() {
+                self.tidy_workspaces();
                 self.poll_idle(foreground, mouse_moved, now_ns);
             }
         }
@@ -816,6 +827,7 @@ impl LiveSession {
             self.activity.looks_left = MOST_LOOKS;
         }
         if !(pressed || again)
+            || self.overview.is_shown()
             || self.controller.model().is_paused()
             || self.controller.has_active_previews()
             || !self.renderer.can_warm_cache()
@@ -1013,8 +1025,12 @@ impl LiveSession {
     }
 
     pub(super) fn execute_and_animate(&mut self, command: ManagerCommand, now_ns: u64) -> bool {
+        let command = command.resolved(self.controller.model());
         let background_route = matches!(command, ManagerCommand::RouteWindow { handle, .. }
             if self.controller.backend().foreground_hwnd() != Some(handle.hwnd));
+        if matches!(command, ManagerCommand::TogglePause) {
+            self.end_overview();
+        }
         if matches!(command, ManagerCommand::ToggleMinimized) {
             self.clear_hover_highlight(now_ns / 1_000_000);
             // Keep minimized apps in the taskbar. Workspace hiding would make them unreachable.
@@ -1145,6 +1161,7 @@ impl LiveSession {
         if matches!(command, ManagerCommand::TogglePause) && !self.controller.model().is_paused() {
             self.manage_new_windows(now_ns);
         }
+        self.follow_overview();
         true
     }
 
@@ -1221,5 +1238,6 @@ impl LiveSession {
             self.pacer.set_active(false);
             self.renderer.finish_capture();
         }
+        self.show_cut_offs();
     }
 }

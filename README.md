@@ -26,8 +26,10 @@ Open an app and it takes its place. Close it and the others fill the space. You 
 
 - **Motion that keeps up.** Windows start moving within a few frames, even if an app needs half a second to redraw. A picture of the app covers the tile until then. Press the next shortcut whenever you like: windows turn around from where they are.
 - **Workspaces per display.** Every monitor has its own workspaces, four to start with and up to ten. Switching one leaves the others alone.
+- **Two styles, one switch.** Let the windows share the display, like in Hyprland. Or give each its own width on a strip that scrolls, like in Niri. A single workspace can also do it the other way.
 - **Nine layouts.** Columns, rows, grid, four main-and-stack variants, dwindle and scrolling columns. Each workspace remembers its own.
 - **Mouse works too.** Hold <kbd>Win</kbd> and drag from anywhere inside a window: the left button moves it, the right one resizes it. Drop it on another tile to swap them, or near an edge to choose a new place. Title bars and the edges between tiles work as well.
+- **See everything at once.** <kbd>Win</kbd> + <kbd>O</kbd> shows all workspaces with live windows. Drag them from one to another with the mouse.
 - **Groups and floating windows.** Put several apps in one tile with tabs, or float one above the rest.
 - **App rules.** Send an app to a workspace, float it, or leave it alone, by process, class or title.
 - **Your windows come back.** After a restart, open apps return to their workspace, order and size. If a session ends badly, the next start brings hidden windows back.
@@ -59,7 +61,9 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Win</kbd> + <kbd>1</kbd> … <kbd>9</kbd>, <kbd>0</kbd> | Switch to a workspace on this monitor |
 | <kbd>Win</kbd> + <kbd>Shift</kbd> + <kbd>1</kbd> … <kbd>0</kbd> | Take the focused app there |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd> … <kbd>0</kbd> | Send it there and stay |
+| <kbd>Win</kbd> + <kbd>Page Up</kbd> <kbd>Page Down</kbd> | Go to the previous or the next workspace, with <kbd>Shift</kbd> take the app along |
 | <kbd>Win</kbd> + <kbd>Backspace</kbd> | Go back to the last workspace |
+| <kbd>Win</kbd> + <kbd>O</kbd> | [See all workspaces](docs/workspace-controls.md#see-all-workspaces), and go back |
 | <kbd>Win</kbd> + <kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> | Focus left, down, up, right |
 | <kbd>Win</kbd> + arrow | Move the app, or cross to the next monitor |
 | <kbd>Win</kbd> + <kbd>[</kbd> <kbd>]</kbd> | Cycle through the layouts |
@@ -69,11 +73,15 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Alt</kbd> + <kbd>T</kbd> | Float or tile the app |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | Fill the display and back |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + arrow | Group the app with its neighbor |
-| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd> | Scrolling columns on this workspace |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd> | [Scrolling columns](docs/scrolling.md) on this workspace |
+| <kbd>Win</kbd> + mouse wheel | Scroll along the columns |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>W</kbd> | Give a scrolling column another width |
 | <kbd>Alt</kbd> + <kbd>P</kbd> | Pause or resume tiling |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Q</kbd> | Stop tiling and restore all windows |
 
-<kbd>Alt</kbd> + <kbd>Tab</kbd> follows the app you pick to its workspace. <kbd>Win</kbd> + <kbd>V</kbd>, <kbd>Win</kbd> + <kbd>Tab</kbd> and other Windows shortcuts stay as they are. You can change or remove every shortcut in the [configuration](docs/workspace-controls.md#customize-the-configuration).
+<kbd>Alt</kbd> + <kbd>Tab</kbd> follows the app you pick to its workspace. <kbd>Win</kbd> + <kbd>V</kbd>, <kbd>Win</kbd> + <kbd>Tab</kbd> and other Windows shortcuts stay as they are.
+
+With the [style of Niri](docs/scrolling.md#shortcuts), <kbd>Win</kbd> + arrow goes from window to window, and <kbd>Win</kbd> + <kbd>Shift</kbd> + arrow moves the app. **Settings → Shortcuts** [changes or removes shortcuts](docs/workspace-controls.md#customize-the-configuration), for each style on its own.
 
 ## Configuration
 
@@ -112,14 +120,14 @@ MotionWM is young. A few things to know:
 - The animations use a Windows preview interface that Microsoft does not document. If a Windows update removes it, windows still tile, without this motion.
 - Shortcuts do not reach MotionWM while a program that runs as administrator has the focus. [Run MotionWM elevated](docs/install.md#shortcuts-in-elevated-apps) if you need that.
 - See-through windows cost more graphics power. On a large HDR display with integrated graphics, their motion is less smooth.
-- Dialogs, small helper windows and videos in the corner disappear for a moment while tiles move.
 
 ## Documentation
 
 | Guide | About |
 | --- | --- |
 | [Layouts and dragging](docs/tiling-profiles.md) | All nine layouts, starting layouts, moving tiles with the mouse |
-| [Workspace controls](docs/workspace-controls.md) | Groups, scrolling, rules, custom shortcuts and modes |
+| [Scrolling columns](docs/scrolling.md) | The style of Niri: shortcuts, widths, workspaces and displays |
+| [Workspace controls](docs/workspace-controls.md) | The overview, groups, rules, custom shortcuts and modes |
 | [Motion](docs/motion.md) | Durations, easing, and how the animations work |
 | [Installing and starting](docs/install.md) | Source install, start at sign-in, status bars, what a restart restores |
 | [Recovery](docs/rollback.md) | Stop MotionWM and get hidden windows back |

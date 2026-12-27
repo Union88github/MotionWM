@@ -354,19 +354,16 @@ impl LiveSession {
 pub(super) fn monitor_for_rect(model: &WorkspaceModel, rect: Rect) -> Option<usize> {
     let cx = rect.x + rect.width / 2;
     let cy = rect.y + rect.height / 2;
-    monitor_for_point(model, cx, cy)
-}
-
-pub(super) fn monitor_for_point(model: &WorkspaceModel, x: i32, y: i32) -> Option<usize> {
-    for i in 0..model.monitor_count() {
-        if let Some(spec) = model.monitor_spec(i) {
-            let r = spec.monitor_rect;
-            if x >= r.left() && x < r.right() && y >= r.top() && y < r.bottom() {
-                return Some(i);
-            }
-        }
-    }
-    None
+    model.monitor_at(cx, cy).or_else(|| {
+        // It hangs over the edge of a display.
+        let part = |i: &usize| {
+            let screen = model.monitor_spec(*i)?.monitor_rect;
+            let part = crate::timeline::intersect_rect(rect, screen)?;
+            Some(i64::from(part.width) * i64::from(part.height))
+        };
+        let displays = 0..model.monitor_count();
+        displays.filter(|i| part(i).is_some()).max_by_key(part)
+    })
 }
 
 impl LiveSession {
@@ -486,10 +483,35 @@ impl LiveSession {
             } else if let Some(ws) = self.bars.server.as_ref() {
                 ws.publish_event("window_managed", json!({ "handle": hwnd }));
             }
+            if self.controller.model().focused_window() == Some(win_id) {
+                // The user goes on with this app.
+                self.leave_overview();
+            }
         } else {
             self.opening_has_owner(hwnd);
         }
     }
+}
+
+/// The steps of a wheel that turns faster than windows move are one command.
+pub(super) fn add_up_steps<I: Iterator>(
+    first: ManagerCommand,
+    queue: &mut std::iter::Peekable<I>,
+    command: impl Fn(&I::Item) -> Option<ManagerCommand>,
+) -> ManagerCommand {
+    let ManagerCommand::ScrollStrip { monitor, mut steps } = first else {
+        return first;
+    };
+    while let Some(ManagerCommand::ScrollStrip {
+        monitor: same,
+        steps: more,
+    }) = queue.peek().and_then(&command)
+        && same == monitor
+    {
+        queue.next();
+        steps += more;
+    }
+    ManagerCommand::ScrollStrip { monitor, steps }
 }
 
 // Consume only moves that are already queued. Never wait for a second
@@ -548,6 +570,8 @@ pub(super) fn command_start_ns(command: ManagerCommand, loop_ns: u64, origin: In
             | ManagerCommand::MoveToSlot { .. }
             | ManagerCommand::SwapDirection { .. }
             | ManagerCommand::FocusDirection { .. }
+            | ManagerCommand::ScrollStrip { .. }
+            | ManagerCommand::Column(_)
     ) {
         origin.elapsed().as_nanos() as u64
     } else {
@@ -585,8 +609,7 @@ impl LiveSession {
                         if opening
                             && self.config.input.route_launcher_to_cursor_monitor
                             && let Some((cx, cy)) = cursor_position()
-                            && let Some(mon_idx) =
-                                monitor_for_point(self.controller.model(), cx, cy)
+                            && let Some(mon_idx) = self.controller.model().monitor_at(cx, cy)
                             && mon_idx != self.controller.model().focused_monitor()
                         {
                             let ws = self
@@ -630,6 +653,13 @@ impl LiveSession {
                     InputAction::FinishMode(change) => KeyboardHookGuard::finish_mode(change),
                     InputAction::Grab(grab) => self.grab(grab, now_ns),
                     InputAction::Command(asked) | InputAction::Repeat(asked) => {
+                        // The hook has counted these keys.
+                        let is_workspace_key =
+                            single && matches!(asked, ManagerCommand::SwitchWorkspace { .. });
+                        let Some(asked) = self.in_overview(asked) else {
+                            continue;
+                        };
+                        let asked = asked.resolved(self.controller.model());
                         let cmd = self.take_along(asked, now_ns);
                         if matches!(action, InputAction::Repeat(_)) {
                             self.controller.expect_more();
@@ -641,9 +671,9 @@ impl LiveSession {
                             break;
                         }
                         let cmd = if single {
-                            batch_moves(self.controller.model(), cmd, &mut inputs, |i| {
-                                i.single_command()
-                            })
+                            let next = |i: &crate::input::KeyboardInput| i.single_command();
+                            let cmd = add_up_steps(cmd, &mut inputs, next);
+                            batch_moves(self.controller.model(), cmd, &mut inputs, next)
                         } else {
                             cmd
                         };
@@ -653,7 +683,7 @@ impl LiveSession {
                         {
                             break;
                         }
-                        if single
+                        if is_workspace_key
                             && let ManagerCommand::SwitchWorkspace { monitor, workspace } = asked
                             && !self.controller.model().is_paused()
                             && self.controller.model().active_workspace(
@@ -664,8 +694,10 @@ impl LiveSession {
                             self.activity.workspace_keys_applied += 1;
                         }
                         if self.config.layout.mouse_follows_focus
+                            && !matches!(cmd, ManagerCommand::ScrollStrip { .. })
                             && !mouse_pressed()
                             && !self.controller.model().is_paused()
+                            && !self.overview.is_shown()
                             && let Some(id) = self.controller.model().focused_window()
                             && (old_focus != Some(id)
                                 || matches!(
@@ -703,6 +735,7 @@ impl LiveSession {
                             &self.config,
                         );
                     }
+                    InputAction::ToggleOverview => self.toggle_overview(now_ns),
                     InputAction::ReloadConfig => reload_requested = true,
                     InputAction::ExitManager => {
                         self.shutdown_flag.store(true, Ordering::Release);
@@ -781,18 +814,6 @@ impl LiveSession {
                         }
                     }
                 }
-                CompatCommand::FocusNextWorkspace | CompatCommand::FocusPrevWorkspace => {
-                    let count = (model.open_workspace_count(monitor) as u8).max(1);
-                    let steps = if matches!(action, CompatCommand::FocusPrevWorkspace) {
-                        count - 1
-                    } else {
-                        1
-                    };
-                    ManagerCommand::SwitchWorkspace {
-                        monitor: Some(monitor),
-                        workspace: (workspace - 1 + steps) % count + 1,
-                    }
-                }
                 CompatCommand::SetLayout(mode) => ManagerCommand::SetLayoutMode {
                     monitor,
                     workspace,
@@ -821,6 +842,10 @@ impl LiveSession {
                     reload_requested = true;
                     continue;
                 }
+                CompatCommand::ToggleOverview => {
+                    self.toggle_overview(now_ns);
+                    continue;
+                }
                 CompatCommand::Redraw => {
                     let highlighted = self.focus.hover.highlighted(
                         self.controller.model().focused_window(),
@@ -846,6 +871,10 @@ impl LiveSession {
                 CompatCommand::Direct(c) => Some(*c),
                 _ => None,
             });
+            let Some(command) = self.in_overview(command) else {
+                continue;
+            };
+            let command = command.resolved(self.controller.model());
             let command = self.take_along(command, now_ns);
             self.execute_and_animate(command, command_start_ns(command, now_ns, self.origin));
         }
@@ -920,6 +949,7 @@ pub(super) fn bar_events(
         ManagerCommand::MoveWorkspace { .. }
         | ManagerCommand::SendToWorkspace { .. }
         | ManagerCommand::MoveAndFollow { .. }
+        | ManagerCommand::DropOnWorkspace { .. }
         | ManagerCommand::MoveToSlot { .. }
         | ManagerCommand::SwapDirection { .. }
         | ManagerCommand::MoveDirection { .. } => "focused_container_moved",
@@ -929,9 +959,9 @@ pub(super) fn bar_events(
         | ManagerCommand::Preselect(_)
         | ManagerCommand::CycleLayout { .. }
         | ManagerCommand::SetLayoutMode { .. } => "tiling_direction_changed",
-        ManagerCommand::FocusDirection { .. } | ManagerCommand::FocusWindow { .. } => {
-            "focus_changed"
-        }
+        ManagerCommand::FocusDirection { .. }
+        | ManagerCommand::FocusWindow { .. }
+        | ManagerCommand::ScrollStrip { .. } => "focus_changed",
         _ => "workspace_updated",
     };
     let mut extras = [None; 3];

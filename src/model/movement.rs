@@ -14,8 +14,7 @@ impl AuthoritativeWorkspace {
             SlotChange::Insert(to) => slots[to..=from].rotate_right(1),
         }
         // Reassign occupants only. Preserve slot weights and Dwindle's split tree.
-        let range = self.viewport();
-        for (tile, slot) in self.equal_tiles[range].iter_mut().zip(slots.iter()) {
+        for (tile, slot) in self.equal_tiles.iter_mut().zip(slots.iter()) {
             tile.id = slot.window;
         }
         self.dwindle.reorder(self.equal_tiles.iter().map(|t| t.id));
@@ -216,7 +215,6 @@ impl WorkspaceModel {
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
         ws.select_member(window);
         ws.focused_window = Some(window);
-        ws.scroll_start = ws.viewport().start;
         if ws.mode == LayoutMode::Dwindle {
             let _ = ws.dwindle.set_focus(window);
         }
@@ -234,19 +232,13 @@ impl WorkspaceModel {
         before: Option<&[TilePlacement]>,
     ) -> Result<(), ModelError> {
         let monitor = self.focused_monitor;
-        if let Some((_, _, id)) = self.scroll_neighbor(direction) {
-            return self.focus_window(id);
-        }
         let mut visible = Vec::new();
         let placements = before.unwrap_or_else(|| {
             self.collect_visible_placements(&mut visible);
             &visible
         });
-        let current = self
-            .focused_window()
-            .and_then(|id| placements.iter().find(|p| p.window == id));
-        let origin = current.map_or(self.monitors[monitor].usable_rect, |p| p.rect);
-        if let Some(next) = neighbor(placements, monitor, origin, direction) {
+        let (next, origin) = self.next_here(direction, placements);
+        if let Some(next) = next {
             return self.focus_window(next);
         }
         if let Some(adj) = self.adjacent_monitor(monitor, direction) {
@@ -260,9 +252,50 @@ impl WorkspaceModel {
         Ok(())
     }
 
+    /// The next window in this direction on the focused display, and where the way to it begins.
+    fn next_here(
+        &self,
+        direction: Direction,
+        placements: &[TilePlacement],
+    ) -> (Option<WindowId>, Rect) {
+        let monitor = self.focused_monitor;
+        let focused = self.focused_window();
+        let current = focused.and_then(|id| placements.iter().find(|p| p.window == id));
+        let origin = current.map_or(self.monitors[monitor].usable_rect, |p| p.rect);
+        let next = self
+            .next_on_strip(direction)
+            .or_else(|| neighbor(placements, monitor, origin, direction));
+        (next, origin)
+    }
+
+    /// Whether the overview shows another workspace next in this direction, and no window.
+    pub fn sees_workspace_next(&self, direction: Direction) -> bool {
+        let mut placements = Vec::new();
+        self.collect_visible_placements(&mut placements);
+        direction.along().0 == self.overview_axis(self.focused_monitor)
+            && self.next_here(direction, &placements).0.is_none()
+    }
+
+    /// The display at this point of the desktop.
+    pub(crate) fn monitor_at(&self, x: i32, y: i32) -> Option<usize> {
+        let mut monitors = self.monitors.iter();
+        monitors.position(|m| contains_point(m.spec.monitor_rect, x, y))
+    }
+
     /// Release coordinates are physical desktop pixels. The dragged HWND has
     /// already moved, so hit-test the assigned slots, never its observed bounds.
     pub fn drop_tile(&mut self, window: WindowId, x: i32, y: i32) -> Result<(), ModelError> {
+        let dest = self.monitor_at(x, y);
+        dest.map_or(Ok(()), |dest| self.drop_tile_on(window, dest, (x, y)))
+    }
+
+    /// The same for a point that can also lie beside this display, where a strip goes on.
+    fn drop_tile_on(
+        &mut self,
+        window: WindowId,
+        dest: usize,
+        (x, y): (i32, i32),
+    ) -> Result<(), ModelError> {
         let Some(source) = self.window(window) else {
             return Ok(());
         };
@@ -275,13 +308,6 @@ impl WorkspaceModel {
         {
             return Ok(());
         }
-        let Some(dest) = self
-            .monitors
-            .iter()
-            .position(|m| contains_point(m.spec.monitor_rect, x, y))
-        else {
-            return Ok(());
-        };
         let mon = &self.monitors[dest];
         let ws = &mon.workspaces[mon.active_workspace];
         if ws.fullscreen.is_some() || ws.floating.iter().any(|id| {
@@ -290,7 +316,7 @@ impl WorkspaceModel {
             return Ok(());
         }
         if source.monitor != dest {
-            return self.transfer_tile(window, dest, x, y);
+            return self.transfer_tile(window, dest, (x, y), true);
         }
         let mut slots = self.fitted_slots(dest);
         if slots.len() < 2 {
@@ -300,7 +326,15 @@ impl WorkspaceModel {
         let edge = mon.promotion_edge(x, y);
         let mon = &mut self.monitors[dest];
         let ws = &mut mon.workspaces[mon.active_workspace];
-        if let Some(direction) = edge {
+        if ws.scrolls() {
+            let target = closest_slot(&slots, x, y);
+            if target != from {
+                let side = nearest_side(slots[target].rect, (x, y), None);
+                ws.put_beside(window, slots[target].window, side);
+                ws.focused_window = Some(window);
+                self.focused_monitor = dest;
+            }
+        } else if let Some(direction) = edge {
             ws.promote(&mut slots, from, direction);
         } else {
             let target = closest_slot(&slots, x, y);
@@ -315,13 +349,14 @@ impl WorkspaceModel {
     }
 
     /// Append a slot first, then choose the destination in the resulting geometry.
-    /// This keeps existing windows in order regardless of the last focused tile.
+    /// This keeps existing windows in order regardless of the last focused tile. On a strip,
+    /// the window gets a column of its own unless it `joins` one.
     fn transfer_tile(
         &mut self,
         window: WindowId,
         dest: usize,
-        x: i32,
-        y: i32,
+        (x, y): (i32, i32),
+        joins: bool,
     ) -> Result<(), ModelError> {
         let mon = &mut self.monitors[dest];
         let workspace = (mon.active_workspace + 1) as u8;
@@ -329,14 +364,75 @@ impl WorkspaceModel {
         if ws.fullscreen.is_some() {
             return Ok(());
         }
+        // The user aims at the strip as it is now.
+        let shown = self.fitted_slots(dest);
+        let mon = &mut self.monitors[dest];
+        let ws = &mut mon.workspaces[mon.active_workspace];
         ws.focused_window = ws.equal_tiles.last().map(|t| t.id);
         self.move_and_follow(Some(window), Some(dest), workspace)?;
+        if self.monitors[dest].workspaces[usize::from(workspace - 1)].scrolls() {
+            self.put_on_strip(window, dest, shown, (x, y), joins);
+            return Ok(());
+        }
         let mut slots = self.fitted_slots(dest);
         let mon = &mut self.monitors[dest];
         let from = slot_of(&slots, window)?;
         let to = closest_slot(&slots, x, y);
         mon.workspaces[mon.active_workspace].rearrange(&mut slots, from, SlotChange::Insert(to));
         Ok(())
+    }
+
+    /// Puts a window where the user drops it in the overview, and goes to that workspace. A tile
+    /// finds its place among the others like after a drag on the desktop.
+    pub(crate) fn drop_on_workspace(
+        &mut self,
+        window: WindowId,
+        (monitor, workspace): (usize, u8),
+        at: (i32, i32),
+        corner: (i32, i32),
+    ) -> Result<(), ModelError> {
+        let Some(old) = self.window(window).copied() else {
+            return Ok(());
+        };
+        let mon = self.monitors.get(monitor);
+        let ws = mon.and_then(|m| m.workspaces.get(usize::from(workspace).checked_sub(1)?));
+        // An app that fills the display there makes way first.
+        let is_free = ws.is_none_or(|ws| ws.fullscreen.is_none());
+        if old.mode == WindowMode::Tiling && is_free {
+            if (old.monitor, old.workspace) == (monitor, workspace) {
+                self.focus_window(window)?;
+                return self.drop_tile_on(window, monitor, at);
+            }
+            self.switch_workspace(Some(monitor), workspace)?;
+            return self.transfer_tile(window, monitor, at, true);
+        }
+        self.move_and_follow(Some(window), Some(monitor), workspace)?;
+        let mode = self.windows.get_mut(&window).map(|w| &mut w.mode);
+        if let Some(WindowMode::Floating { rect, centered, .. }) = mode {
+            (rect.x, rect.y) = corner;
+            *centered = false;
+        }
+        Ok(())
+    }
+
+    /// Puts a window that has come from another display next to the tile at this point.
+    fn put_on_strip(
+        &mut self,
+        window: WindowId,
+        monitor: usize,
+        shown: Vec<TilePlacement>,
+        at: (i32, i32),
+        joins: bool,
+    ) {
+        let mon = &mut self.monitors[monitor];
+        let ws = &mut mon.workspaces[mon.active_workspace];
+        if shown.is_empty() {
+            return;
+        }
+        let target = shown[closest_slot(&shown, at.0, at.1)];
+        let axis = (!joins).then_some(ws.axis());
+        ws.put_beside(window, target.window, nearest_side(target.rect, at, axis));
+        ws.focused_window = Some(window);
     }
 
     /// Only a flat row/column can fold adjacent swaps into a single insertion.
@@ -380,8 +476,8 @@ impl WorkspaceModel {
         Ok(())
     }
 
-    /// Both arrow commands cross at monitor edges. Plain arrows also promote
-    /// a tile to a new main pane when the requested edge has no neighbor.
+    /// Both commands cross at monitor edges. Moving also promotes a tile to a new
+    /// main pane when the requested edge has no neighbor.
     pub fn move_direction(&mut self, direction: Direction) -> Result<(), ModelError> {
         self.move_or_swap(direction, true)
     }
@@ -393,45 +489,39 @@ impl WorkspaceModel {
     fn move_or_swap(&mut self, direction: Direction, promote: bool) -> Result<(), ModelError> {
         let focused = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
         let monitor = self.focused_monitor;
-        let mon = &self.monitors[monitor];
-        let usable = mon.usable_rect;
+        let usable = self.monitors[monitor].usable_rect;
         let managed = self
-            .windows
-            .get_mut(&focused)
+            .window(focused)
             .ok_or(LayoutError::WindowNotFound(focused))?;
-        match &mut managed.mode {
-            WindowMode::Floating { rect, centered, .. } if promote => {
-                *centered = false;
-                match direction {
-                    Direction::Up => rect.y = usable.top(),
-                    Direction::Down => rect.y = usable.bottom() - rect.height,
-                    Direction::Left => rect.x = usable.left(),
-                    Direction::Right => rect.x = usable.right() - rect.width,
-                }
-                return Ok(());
-            }
+        match managed.mode {
             WindowMode::Tiling => {}
             WindowMode::NativeFullscreen { .. } => return Ok(()),
             _ => {
-                if !promote && let Some(adj) = self.adjacent_monitor(monitor, direction) {
+                // In the style of Niri, one key does both: to the edge, and from there to the
+                // next display.
+                let stays = !self.monitors[monitor].options.is_niri();
+                if promote && (self.float_to_edge(focused, direction) || stays) {
+                    return Ok(());
+                }
+                if let Some(adj) = self.adjacent_monitor(monitor, direction) {
                     let workspace = (self.monitors[adj].active_workspace + 1) as u8;
                     self.move_and_follow(Some(focused), Some(adj), workspace)?;
+                    if promote {
+                        self.float_to_edge(focused, direction.opposite());
+                    }
                 }
                 return Ok(());
             }
         }
-        if let Some((a, b, _)) = self.scroll_neighbor(direction) {
-            let mon = &mut self.monitors[monitor];
-            let ws = &mut mon.workspaces[mon.active_workspace];
-            ws.equal_tiles.swap(a, b);
-            ws.dwindle.reorder(ws.equal_tiles.iter().map(|t| t.id));
-            ws.scroll_start = ws.viewport().start;
+        if self.move_on_focused_strip(direction) {
             return Ok(());
         }
+        let is_strip = self.follows_strip(direction).is_some();
         let mut slots = self.fitted_slots(monitor);
         let from = slot_of(&slots, focused)?;
         let rect = slots[from].rect;
-        if let Some(other) = neighbor(&slots, monitor, rect, direction) {
+        let next = neighbor(&slots, monitor, rect, direction).filter(|_| !is_strip);
+        if let Some(other) = next {
             let to = slot_of(&slots, other)?;
             let mon = &mut self.monitors[monitor];
             mon.workspaces[mon.active_workspace].rearrange(&mut slots, from, SlotChange::Swap(to));
@@ -445,11 +535,8 @@ impl WorkspaceModel {
                 Direction::Down => (cx, dest.top()),
                 Direction::Up => (cx, dest.bottom() - 1),
             };
-            self.transfer_tile(focused, adj, x, y)?;
-        } else if promote
-            && slots.len() > 1
-            && mon.workspaces[mon.active_workspace].mode != LayoutMode::Scrolling
-        {
+            self.transfer_tile(focused, adj, (x, y), false)?;
+        } else if promote && slots.len() > 1 && !is_strip {
             let spans_edge = match direction {
                 Direction::Up | Direction::Down => rect.width == usable.width,
                 Direction::Left | Direction::Right => rect.height == usable.height,
@@ -460,6 +547,26 @@ impl WorkspaceModel {
             }
         }
         Ok(())
+    }
+
+    /// Puts a floating window at this edge of its display. Says whether it was not there yet.
+    fn float_to_edge(&mut self, window: WindowId, edge: Direction) -> bool {
+        let Some(managed) = self.windows.get_mut(&window) else {
+            return false;
+        };
+        let WindowMode::Floating { rect, centered, .. } = &mut managed.mode else {
+            return false;
+        };
+        let usable = self.monitors[managed.monitor].usable_rect;
+        let before = (rect.x, rect.y);
+        match edge {
+            Direction::Up => rect.y = usable.top(),
+            Direction::Down => rect.y = usable.bottom() - rect.height,
+            Direction::Left => rect.x = usable.left(),
+            Direction::Right => rect.x = usable.right() - rect.width,
+        }
+        *centered = false;
+        before != (rect.x, rect.y)
     }
 
     /// Removes a disconnected monitor and migrates all its managed windows to a surviving monitor.
@@ -564,7 +671,7 @@ impl WorkspaceModel {
         Ok(migrated)
     }
 
-    fn adjacent_monitor(&self, from: usize, direction: Direction) -> Option<usize> {
+    pub(super) fn adjacent_monitor(&self, from: usize, direction: Direction) -> Option<usize> {
         let src = self.monitors[from].spec.monitor_rect;
         self.monitors
             .iter()
@@ -580,7 +687,7 @@ impl WorkspaceModel {
     }
 }
 
-pub(super) fn contains_point(rect: Rect, x: i32, y: i32) -> bool {
+fn contains_point(rect: Rect, x: i32, y: i32) -> bool {
     (rect.left()..rect.right()).contains(&x) && (rect.top()..rect.bottom()).contains(&y)
 }
 
@@ -603,6 +710,20 @@ fn closest_slot(slots: &[TilePlacement], x: i32, y: i32) -> usize {
         })
         .expect("nonempty workspace")
         .0
+}
+
+/// The side of a tile that is closest to a point. With an `axis`, only its two ends count.
+fn nearest_side(rect: Rect, (x, y): (i32, i32), axis: Option<SplitAxis>) -> Direction {
+    let sides = [
+        (Direction::Left, x - rect.left()),
+        (Direction::Right, rect.right() - 1 - x),
+        (Direction::Up, y - rect.top()),
+        (Direction::Down, rect.bottom() - 1 - y),
+    ];
+    let counts = |side: &Direction| axis.is_none_or(|axis| side.along().0 == axis);
+    let sides = sides.into_iter().filter(|(side, _)| counts(side));
+    let nearest = sides.min_by_key(|&(_, distance)| distance);
+    nearest.expect("both ends of an axis").0
 }
 
 fn drop_change(

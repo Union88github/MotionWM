@@ -35,6 +35,17 @@ impl LateWindows {
         self.0.iter().any(|late| late.window == window)
     }
 
+    pub fn windows(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.0.iter().map(|late| late.window)
+    }
+
+    /// Another motion stands in for a window from now on.
+    pub fn renew(&mut self, window: WindowId, generation: u64) {
+        for late in self.0.iter_mut().filter(|late| late.window == window) {
+            late.generation = generation;
+        }
+    }
+
     pub fn add(&mut self, window: WindowId, fp: HandleFingerprint, generation: u64) {
         self.forget(|id| id == window);
         self.0.push(LateWindow {
@@ -52,7 +63,8 @@ impl LateWindows {
 
 impl<B: PlatformBackend> Controller<B> {
     /// Whether the overlay can stand in for a hidden window that belongs at `place`. One
-    /// that still has to paint another size needs the time of the motion for that.
+    /// that still has to paint another size needs the time of the motion for that, and the
+    /// one that the user drags is wherever the mouse is.
     pub(super) fn can_wait(
         &self,
         window: WindowId,
@@ -63,9 +75,13 @@ impl<B: PlatformBackend> Controller<B> {
         let timeline = self.timeline();
         timeline.generation() == generation
             && timeline.stands_in_for(window)
+            && self.model.dragging_window() != Some(window)
             && self.backend.owns_shell_cloak(fp)
             && !self.hidden_by_app(fp)
-            && self.backend.extended_frame_bounds(fp.hwnd) == Some(place)
+            && self
+                .backend
+                .extended_frame_bounds(fp.hwnd)
+                .is_some_and(|frame| frame.has_size_of(place))
             && self
                 .model
                 .window(window)

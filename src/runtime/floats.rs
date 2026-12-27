@@ -76,13 +76,11 @@ impl LiveSession {
     }
 
     pub(super) fn keep_floats_on_top(&mut self, now_ms: u64) {
-        // The overlay shows all windows in the right order. They get there once it is gone,
-        // because each one lies above everything else for a moment.
-        let Some((_, looks)) = self
-            .floats
-            .due
-            .filter(|&(at, _)| now_ms >= at && !self.renderer.is_visible())
-        else {
+        // The overlay and the overview show all windows in the right order. They get there once
+        // that is gone, because each one lies above everything else for a moment.
+        let is_covered = self.renderer.is_visible() || self.overview.is_in_use();
+        let due = self.floats.due.filter(|&(at, _)| now_ms >= at);
+        let Some((_, looks)) = due.filter(|_| !is_covered) else {
             return;
         };
         let moved = self.arrange_floats(self.controller.backend().foreground_hwnd());

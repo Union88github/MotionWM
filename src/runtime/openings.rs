@@ -247,8 +247,9 @@ impl LiveSession {
         }
     }
 
-    /// The windows on the other workspaces of a display.
-    fn windows_away(&self, monitor: usize) -> Vec<(WindowId, isize)> {
+    /// The windows of a display that nobody sees: those further along its strip, and then those
+    /// on other workspaces. One that is cut off at an edge comes with its place there.
+    fn windows_away(&self, monitor: usize) -> Vec<(WindowId, isize, Option<Rect>)> {
         let model = self.controller.model();
         let active = model.active_workspace(monitor);
         let is_away = |id: WindowId| {
@@ -258,11 +259,21 @@ impl LiveSession {
                     && matches!(w.mode, WindowMode::Tiling | WindowMode::Floating { .. })
             })
         };
+        let mut seen = Vec::new();
+        model.collect_visible_placements(&mut seen);
+        let strips = model.strips();
+        let mut hidden: Vec<_> = strips.on(monitor).collect();
+        hidden.retain(|t| !seen.iter().any(|p| p.window == t.window));
+        hidden.sort_by_key(|t| !strips.is_picture(t.window));
+        let along = hidden.iter().filter_map(|t| {
+            let hwnd = *self.windows.hwnd_by_win.get(&t.window)?;
+            let place = strips.is_picture(t.window).then_some(t.rect);
+            Some((t.window, hwnd, place))
+        });
         let all = self.windows.hwnd_by_win.iter();
-        all.filter(|(id, _)| is_away(**id))
-            .map(|(&id, &hwnd)| (id, hwnd))
-            .take(MOST_AWAY)
-            .collect()
+        let elsewhere = all.filter(|(id, _)| is_away(**id));
+        let elsewhere = elsewhere.map(|(&id, &hwnd)| (id, hwnd, None));
+        along.chain(elsewhere).take(MOST_AWAY).collect()
     }
 
     /// Puts an overlay above a display that looks like it.
@@ -271,7 +282,7 @@ impl LiveSession {
         let Some(area) = model.monitor_spec(monitor).map(|s| s.work_rect) else {
             return false;
         };
-        if self.renderer.covers(area) {
+        if self.overview.is_shown() || self.renderer.covers(area) {
             return true;
         }
         let focused = model.focused_window();
@@ -408,6 +419,7 @@ impl LiveSession {
         }
         let now_ms = now_ns / 1_000_000;
         let mut answers = Vec::new();
+        let is_overview = self.overview.is_shown();
         self.openings.windows.retain(|&hwnd, opening| {
             if !self
                 .controller
@@ -420,7 +432,7 @@ impl LiveSession {
                 let covered = opening
                     .monitor
                     .and_then(|m| self.controller.model().monitor_spec(m))
-                    .is_some_and(|spec| self.renderer.covers(spec.work_rect));
+                    .is_some_and(|spec| is_overview || self.renderer.covers(spec.work_rect));
                 // Without the overlay, the soft start of Windows is better than none.
                 if opening.still && !covered {
                     Win32Backend::allow_transitions(hwnd, true);

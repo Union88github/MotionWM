@@ -74,7 +74,7 @@ pub(super) fn desktop_model(
         .map(|d| d.to_monitor_spec(1, config.gap_config()))
         .collect();
     let mut model = WorkspaceModel::new(specs, primary).ok()?;
-    apply_layout_defaults(&mut model, None, config);
+    model.follow_config(None, config, false);
     Some(model)
 }
 
@@ -119,35 +119,6 @@ pub(super) fn drain_requests(
         reloaded,
         reload_reply,
     }
-}
-
-fn apply_layout_defaults(
-    model: &mut WorkspaceModel,
-    previous: Option<&crate::config::LayoutSection>,
-    config: &MotionConfig,
-) {
-    let configured_modes = config.layout.modes();
-    model.configure_workspaces(
-        if config.layout.persistent_empty_workspaces {
-            config.layout.local_workspaces_per_monitor
-        } else {
-            1
-        },
-        config.layout.max_workspaces_per_monitor,
-        config.layout.default_mode,
-        &configured_modes,
-    );
-    for monitor in 0..model.monitor_count() {
-        let open = model.open_workspace_count(monitor);
-        for ws_num in 1..=(open as u8) {
-            let mode = config.layout.mode_for_workspace(ws_num);
-            if previous.is_some_and(|old| old.mode_for_workspace(ws_num) == mode) {
-                continue;
-            }
-            model.reset_layout(monitor, ws_num);
-        }
-    }
-    model.configure_profiles(config, false);
 }
 
 pub(super) fn reload_response(error: Option<ControllerError>) -> IpcResponse {
@@ -487,6 +458,7 @@ impl LiveSession {
             tabs_available(&self.config, self.bars.server.as_ref()),
         );
         self.let_go_of_edge();
+        self.end_overview();
         self.stop_motion();
         self.focus.pending = None;
         self.focus.launcher = None;
@@ -520,6 +492,18 @@ impl LiveSession {
         }
     }
 
+    /// Lets all windows glide to where the new configuration wants them.
+    pub(super) fn follow_layout(
+        &mut self,
+        previous: &crate::config::LayoutSection,
+        now_ns: u64,
+    ) -> Result<(), ControllerError> {
+        let tabs = tabs_available(&self.config, self.bars.server.as_ref());
+        let mut next = self.controller.model().clone();
+        next.follow_config(Some(previous), &self.config, tabs);
+        self.install(next, now_ns, false)
+    }
+
     pub(super) fn process_ipc(
         &mut self,
         ipc_rx: &Receiver<IpcCommand>,
@@ -537,6 +521,7 @@ impl LiveSession {
         }
 
         if ipc_outcome.reloaded {
+            self.end_overview();
             self.end_drags(now_ns);
             self.desktop.supersede_reload();
             if !self.config.appearance.hover_highlight {
@@ -594,17 +579,9 @@ impl LiveSession {
             ws.set_appearance(&self.config.appearance);
         }
         let mut placement_error = None;
-        if layout_changed {
-            let mut next = self.controller.model().clone();
-            apply_layout_defaults(&mut next, Some(&previous.layout), &self.config);
-            next.configure_profiles(
-                &self.config,
-                tabs_available(&self.config, self.bars.server.as_ref()),
-            );
-            if let Err(err) = self.install(next, now_ns, false) {
-                eprintln!("Reload placement failed: {err}");
-                placement_error = Some(err);
-            }
+        if layout_changed && let Err(err) = self.follow_layout(&previous.layout, now_ns) {
+            eprintln!("Reload placement failed: {err}");
+            placement_error = Some(err);
         }
         if let Some(reply) = ipc_outcome.reload_reply {
             if layout_changed && placement_error.is_none() {

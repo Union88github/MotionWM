@@ -102,7 +102,7 @@ pub(super) struct Unseen {
 /// One refresh of a 60 Hz display.
 const MAX_START_LEAD_NS: u64 = 16_700_000;
 /// Half of this is the first step of a motion on a display with this refresh rate.
-fn lead_ns(hz: Option<u32>) -> u64 {
+pub(super) fn lead_ns(hz: Option<u32>) -> u64 {
     hz.filter(|&hz| hz > 1).map_or(MAX_START_LEAD_NS, |hz| {
         (1_000_000_000 / u64::from(hz)).min(MAX_START_LEAD_NS)
     })

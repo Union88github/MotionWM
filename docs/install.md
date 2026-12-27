@@ -33,7 +33,7 @@ The installer and the uninstaller leave this task alone, because only an adminis
 ## The tray icon
 
 - **Stop tiling** restores your windows and keeps the icon. **Start tiling** resumes.
-- **Settings** changes layouts, appearance, motion and input.
+- **Settings** changes layouts, appearance, motion, input and shortcuts.
 - **Start with Windows** turns the automatic start on and off.
 - **Exit** closes everything.
 

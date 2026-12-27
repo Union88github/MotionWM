@@ -198,6 +198,22 @@ When two apps swap, they move directly between their positions. The focused app 
 
 To resize the focused pane in a stack or a row, press **Alt + Shift + E**. Press **Up** to increase its height or **Down** to decrease it. Press **Escape** to exit resize mode. **Win + Up** and **Win + Down** [move tiles](tiling-profiles.md#move-a-tile-with-the-keyboard).
 
+### Columns on a strip
+
+[Scrolling columns](scrolling.md) move as one piece. A column that comes in keeps its distance to the next one, also if you scroll on in the middle of a motion. Windows outside of the display are hidden and already have their size, so nothing has to resize when they come in. Those that only pass by stay hidden.
+
+- At an edge next to another display, a window would show up there as well, with another scale. So it stays hidden, and one window per display shows a live picture of the part that belongs here. The same code draws this picture and the tiles in motion, so nothing changes when a motion ends.
+- Some bars draw a thin frame around the display, and one can see through it. At the free ends of a strip, the overlay goes on below a frame of up to 16 logical pixels.
+- A mouse button that goes down on a column at the edge gives its window the focus. The strip only scrolls once the button is up, or the click would miss.
+
+### The overview
+
+**Win + O** shows [all workspaces](workspace-controls.md#see-all-workspaces) within 260 ms, and goes back just as fast. Press it again whenever you like: everything turns around from where it is.
+
+- One window per display shows live pictures of all windows, also of those on hidden workspaces. At first it looks like the display itself. Then Windows moves all of it back as one picture, so your apps draw nothing for that, and neither does MotionWM.
+- Below it, your windows are where they always are. A shortcut changes them at once, without a motion of their own, and the overview moves the pictures within 200 ms.
+- Floating windows are not always on top meanwhile. Windows would put one in front of the overview when it gets the focus.
+
 ## Dragging a tiled window
 
 The window follows the pointer while you drag. [Rearranging tiles](tiling-profiles.md#rearrange-tiles-with-the-mouse) uses `reflow_or_swap_ms` on the same display and `monitor_transfer_ms` across displays. If the tile stays in place, the window returns from the release position using `small_adjustment_ms`.
