@@ -776,6 +776,7 @@ impl Win32Backend {
                 is_popup,
                 is_resizable,
                 process_inaccessible,
+                out_of_reach: !process_inaccessible && Self::is_out_of_reach(pid),
             },
             rect,
             is_minimized: self.is_window_minimized(hwnd),
