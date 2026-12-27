@@ -1720,6 +1720,13 @@ impl<B: PlatformBackend> Controller<B> {
             .map(|p| p.window)
             .collect();
         let _ = self.place_visible(&before, &after, TransitionKind::ReflowOrSwap, now_ms);
+        // On a strip, a wider column can reach over the edge to the next display now.
+        for change in diff_visibility(&before, &after) {
+            let handle = self.model.window(change.window).and_then(|w| w.handle);
+            if let Some(fp) = handle {
+                self.misplaced.note(change.window, fp, now_ms);
+            }
+        }
         for sibling in pending_transfers {
             if let Some(s) = self.settle_queue.get_mut(&sibling) {
                 s.transferred = true;

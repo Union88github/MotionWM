@@ -511,7 +511,8 @@ impl DisposableSurface {
     }
 
     /// Windows can show the new place with the old size for a frame. So nobody should see it.
-    pub fn move_to(&mut self, rect: Rect) {
+    /// Returns whether it is there.
+    pub fn move_to(&mut self, rect: Rect) -> bool {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
         let hwnd = HWND(self.hwnd_raw as *mut _);
@@ -524,9 +525,11 @@ impl DisposableSurface {
                 height,
             },
         ) = (SWP_NOACTIVATE | SWP_NOZORDER, rect);
-        if unsafe { SetWindowPos(hwnd, None, x, y, width, height, flags) }.is_ok() {
+        let is_there = unsafe { SetWindowPos(hwnd, None, x, y, width, height, flags) }.is_ok();
+        if is_there {
             self.rect = rect;
         }
+        is_there
     }
 
     /// Shows the window right below another one, or below all of them.

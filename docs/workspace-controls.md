@@ -22,7 +22,7 @@ Press **Win + O**. Every display moves back and shows all of its workspaces, wit
 
 All other shortcuts work as usual, and you see what they do. **Win + Shift + 2** takes the focused window to workspace 2, for example. Letters and digits alone do nothing meanwhile, so nothing you type goes to an app that you cannot see.
 
-The overview closes when you tap Win for Start, and when an app opens or comes to the front. It needs the animations and the `hybrid` renderer. A bar can open and close it with the command `toggle-overview`.
+The overview closes when you tap Win for Start, and when an app opens or comes to the front. It needs the animations and the `hybrid` renderer. A bar can open and close it with the command `toggle-overview`. It does not open while an app that runs as administrator has the focus, unless MotionWM does too.
 
 ## Use the whole display
 
@@ -36,7 +36,7 @@ The desktop installation shows a clickable tab strip above each group. Selecting
 
 ## Use scrolling columns
 
-Press **Win + Alt + S** to turn the current workspace into a strip of columns, and **Win + ]** to go on to the next layout. Two columns fit on the display by default. When the focus moves on, the display scrolls along the strip. A new window never changes the size of the others. [Scrolling columns](scrolling.md) has all shortcuts for that, and tells how to use it everywhere, like in Niri.
+Press **Win + Alt + S** to turn the current workspace into a strip of columns, and **Win + ]** to go on to the next layout. Two columns fit on the display by default. When the focus moves on, the display scrolls along the strip. A new window never changes the size of the others, except for one that was alone and filled the display. [Scrolling columns](scrolling.md) has all shortcuts for that, and tells how to use it everywhere, like in Niri.
 
 ## Give a workspace a name and a layout
 

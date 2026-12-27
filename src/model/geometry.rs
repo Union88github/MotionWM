@@ -370,14 +370,17 @@ impl WorkspaceModel {
             return;
         }
         for mut tile in self.fitted_tiles(m_idx, ws_idx) {
-            if matches!(
-                self.windows.get(&tile.window).map(|w| w.mode),
-                Some(WindowMode::NativeFullscreen { .. })
-            ) {
+            if self.fills_screen(tile.window) {
                 tile.rect = mon.spec.monitor_rect;
             }
             out.push(tile);
         }
+    }
+
+    /// Whether an app shows a video or something else on the whole display.
+    pub(super) fn fills_screen(&self, window: WindowId) -> bool {
+        let mode = self.windows.get(&window).map(|w| w.mode);
+        matches!(mode, Some(WindowMode::NativeFullscreen { .. }))
     }
 }
 

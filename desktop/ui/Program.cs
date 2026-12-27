@@ -89,13 +89,15 @@ namespace MotionWM.Desktop
         // Limit the form editor to sections we can safely locate and patch.
         // Quoted shortcuts under [bindings] and [modes.*] are unrelated.
         static readonly Regex FormSection = new Regex(@"^\[\s*(layout|gaps|appearance|input|motion)\s*\]");
+        // A style has a table of shortcuts, [niri.bindings]. Written in another way, they stay hidden from the forms.
+        static readonly Regex StyleSection = new Regex(@"^\[\s*(hyprland|niri)\s*\]");
         static readonly Regex SimpleKey = new Regex(@"^[\w-]+\s*=");
         public bool CanEdit
         {
             get
             {
                 if (Text.Contains("'''") || Text.Contains("\"\"\"")) return false;
-                bool checkKeys = true;
+                bool checkKeys = true, style = false;
                 foreach (string line in Text.Split('\n'))
                 {
                     string s = line.TrimStart();
@@ -105,9 +107,10 @@ namespace MotionWM.Desktop
                         string header = s.Split('#')[0];
                         if (header.Contains("\"") || header.Contains("'")) return false;
                         checkKeys = FormSection.IsMatch(header);
+                        style = StyleSection.IsMatch(header);
                     }
-                    else if (checkKeys && !SimpleKey.IsMatch(s)) return false;
-                    else if (checkKeys && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion)\s*=")) return false;
+                    else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
+                    else if (checkKeys && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|bindings|hyprland|niri)\s*=")) return false;
                 }
                 return true;
             }

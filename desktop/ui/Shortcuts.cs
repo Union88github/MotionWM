@@ -39,11 +39,12 @@ namespace MotionWM.Desktop
             Read();
         }
 
-        /// The same keys can be written in other ways, like "shift + win + left".
+        /// The same keys can be written in other ways, like "shift + win + left" or "Win+F01".
         internal static string Same(string keys)
         {
             string[] part = keys.ToLowerInvariant().Split('+').Select(p => p.Trim()).ToArray();
-            int last = part.Length - 1;
+            int last = part.Length - 1, number;
+            if (part[last].StartsWith("f") && Int32.TryParse(part[last].Substring(1), out number)) part[last] = "f" + number;
             return String.Join("+", part.Take(last).OrderBy(p => p).Concat(new[] { part[last] }));
         }
 
@@ -84,12 +85,13 @@ namespace MotionWM.Desktop
             return Entries.FirstOrDefault(e => e.Keys != null && Same(e.Keys) == Same(keys));
         }
 
-        /// Gives other keys to an entry, or none. Returns the entry that has lost them by that.
-        public Entry Give(Entry entry, string keys)
+        /// Gives other keys to an entry, or none. Returns what has lost them by that: another entry, or a
+        /// command that the user has written into the file.
+        public string Give(Entry entry, string keys)
         {
-            var touched = new[] { entry.Usual, entry.Keys, keys };
+            var touched = new[] { entry.Keys, keys };
             var loser = keys == null ? null : With(keys);
-            if (loser == entry) loser = null;
+            string lost = keys == null || loser == entry ? null : loser != null ? loser.Text : Does(keys);
             if (loser != null) loser.Keys = null;
             entry.Keys = keys;
             foreach (string k in touched.Where(k => k != null))
@@ -99,7 +101,7 @@ namespace MotionWM.Desktop
                 if (command == Before(k)) document.Remove(own, k);
                 else document.Set(own, k, Document.Quote(command ?? None));
             }
-            return loser;
+            return lost;
         }
 
         /// Everything else that the user has in the list of this style stays, like a shortcut that
@@ -124,10 +126,14 @@ namespace MotionWM.Desktop
         [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int kind, Hook callback, IntPtr module, uint thread);
         [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
         [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
 
         readonly HashSet<int> held = new HashSet<int>();
         readonly Hook callback;
+        /// Ctrl + Alt + Del and the lock screen take the keyboard away, and the field does not lose the focus by
+        /// that. Nobody hears then which keys come up.
+        readonly Timer watch = new Timer { Interval = 100 };
         IntPtr hook;
         bool listens;
         string keys;
@@ -137,7 +143,16 @@ namespace MotionWM.Desktop
         /// The user has chosen these keys, or none.
         public event Action<string> Chosen;
 
-        public KeyField() { callback = OnKey; }
+        public KeyField()
+        {
+            callback = OnKey;
+            watch.Tick += delegate
+            {
+                if (TopLevelControl != null && GetForegroundWindow() == TopLevelControl.Handle) return;
+                Stop();
+                Release();
+            };
+        }
 
         public string Shown
         {
@@ -154,6 +169,7 @@ namespace MotionWM.Desktop
             // This hook is newer than the one of MotionWM. So it comes first, and nothing else
             // happens on the desktop meanwhile.
             if (hook == IntPtr.Zero) hook = SetWindowsHookEx(KeyboardHook, callback, GetModuleHandle(null), 0);
+            watch.Start();
         }
 
         internal void Listen()
@@ -183,6 +199,7 @@ namespace MotionWM.Desktop
         protected override void Dispose(bool disposing)
         {
             Release();
+            if (disposing) watch.Dispose();
             base.Dispose(disposing);
         }
 
@@ -196,6 +213,7 @@ namespace MotionWM.Desktop
         void Release()
         {
             held.Clear();
+            watch.Stop();
             if (hook == IntPtr.Zero) return;
             UnhookWindowsHookEx(hook);
             hook = IntPtr.Zero;
@@ -226,7 +244,8 @@ namespace MotionWM.Desktop
             if (Modifier(key) != null) return true;
             string[] order = { "Win", "Ctrl", "Alt", "Shift" };
             var with = order.Where(m => held.Any(k => Modifier(k) == m)).ToArray();
-            if (with.Length == 0 && key == Escape) Stop();
+            // No shortcut has Escape, so it always ends this.
+            if (key == Escape) Stop();
             else if (with.Length == 0 && (key == Back || key == Delete)) Choose(null);
             else if (with.All(m => m == "Shift")) Text = "With Win, Ctrl or Alt";
             else if (NameOf(key) == null || with.Contains("Alt") && (key == Tab || with.Length == 2 && with[1] == "Shift" && key == 'Q'))

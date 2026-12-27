@@ -621,6 +621,7 @@ impl WorkspaceModel {
             (used + 1)
                 .min(mon.max_workspaces)
                 .max(mon.options.fixed_workspaces)
+                .max(used)
         } else {
             used.max(mon.default_workspaces)
         };

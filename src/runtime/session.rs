@@ -303,11 +303,7 @@ impl LiveSession {
         } else {
             wait_ms
         };
-        let wait_ms = if self.renderer.is_visible() {
-            wait_ms
-        } else {
-            self.floats.wait_ms(now_wait_ms, wait_ms)
-        };
+        let wait_ms = self.float_wait_ms(now_wait_ms, wait_ms);
         let is_unseen = self.renderer.is_overview_unseen();
         let wait_ms = self.overview.wait_ms(self.edge_wait_ms(wait_ms), is_unseen);
         let hover_wait_eligible = self.focus.hover_dirty && self.can_poll_pointer();

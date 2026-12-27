@@ -19,7 +19,7 @@ static class SettingsSmoke
         return (T)f.Controls.Find(name, true)[0];
     }
 
-    const int Win = 0x5B, Shift = 0xA0, Alt = 0xA4, Back = 0x08, Escape = 0x1B, Left = 0x25;
+    const int Win = 0x5B, Shift = 0xA0, Ctrl = 0xA2, Alt = 0xA4, Back = 0x08, Escape = 0x1B, Left = 0x25;
 
     /// Presses keys while a field listens. Nobody else may hear of them.
     static void Press(KeyField field, params int[] keys)
@@ -43,9 +43,18 @@ static class SettingsSmoke
         niri.Give(with(niri, "Win+Q"), "Win+Q");
         Check(document.Get("niri.bindings", "Win+Q", "") == "close" && document.Get("niri.bindings", "Win+Shift+F12", "") == "unbind" &&
             document.Get("bindings", "Win+Q", "") == "launch wt.exe", "one style can differ from what counts for both");
+        Check(niri.Give(with(niri, "Win+M"), "Win+Q") == "Close the window" && with(niri, "Win+Q").Keys == null, "tell what has lost its shortcut");
         niri.Reset();
         Check(document.Names("niri.bindings").Length == 0 && document.Names("bindings").Length == 2 &&
             new Shortcuts(new Document(""), "niri").Entries.TrueForAll(e => e.Keys == e.Usual), "go back to the usual shortcuts");
+        // Shortcuts that somebody has written themselves stay, also those in the place of a usual one.
+        document = new Document("[niri.bindings]\n\"Win+Q\" = \"launch wt.exe\"\n\"Win+F01\" = \"launch calc.exe\"\n");
+        niri = new Shortcuts(document, "niri");
+        Check(with(niri, "Win+Q").Keys == null && niri.Give(with(niri, "Win+Q"), "Ctrl+Q") == null &&
+            document.Get("niri.bindings", "Win+Q", "") == "launch wt.exe" && document.Get("niri.bindings", "Ctrl+Q", "") == "close",
+            "a launcher in the place of a usual shortcut stays");
+        Check(niri.Give(with(niri, "Win+M"), "Win+F1") == "launch calc.exe" && document.Names("niri.bindings").Length == 4 &&
+            document.Get("niri.bindings", "Win+F1", "") == "toggle-minimized", "F01 and F1 are the same key");
     }
 
     [STAThread]
@@ -56,6 +65,10 @@ static class SettingsSmoke
         Check(!new Document("[layout]\n\"smart_gaps\" = true").CanEdit &&
             !new Document("layout.smart_gaps = true").CanEdit &&
             !new Document("['layout']\nsmart_gaps = true").CanEdit &&
+            !new Document("[niri]\nbindings = { \"Win+O\" = \"close\" }").CanEdit &&
+            !new Document("[hyprland]\nbindings.\"Win+O\" = \"close\"").CanEdit &&
+            !new Document("bindings = { \"Win+O\" = \"close\" }").CanEdit &&
+            new Document("[niri]\n[niri.bindings]\n\"Win+O\" = \"close\"").CanEdit &&
             new Document("[bindings]\n'Alt+T' = 'launch wt'").CanEdit, "guard unsupported TOML keys");
         var escaped = new Document("[input]\nbare_win_message = \"a\\\\b\\\"c\\u0021\"");
         Check(escaped.Get("input", "bare_win_message", "") == "a\\b\"c!", "decode escaped TOML strings");
@@ -106,6 +119,11 @@ static class SettingsSmoke
             bool waits = close.Listens;
             Press(close, Escape);
             Check(waits && !close.Listens && close.Shown == "Win+O" && !close.Press(Win, true), "a field waits for keys that work, and Escape ends that");
+            // After Ctrl + Alt + Del, nobody has heard that these came up.
+            close.Listen();
+            bool ours = close.Press(Ctrl, true) && close.Press(Alt, true) && close.Press(Escape, true);
+            Check(ours && !close.Listens && close.Shown == "Win+O", "Escape ends it also with keys that seem to be down");
+            foreach (int key in new[] { Escape, Alt, Ctrl }) close.Press(key, false);
             f.Navigate(4);
             Check(Find<KeyField>(f, "Win+Left").Shown == "Win+Shift+A" && Find<KeyField>(f, "Win+L").Shown == null, "the page shows them again");
             Find<RadioButton>(f, "hyprland").Checked = true;

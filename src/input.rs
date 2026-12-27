@@ -138,6 +138,8 @@ pub enum InputAction {
     Redraw,
     /// Show all workspaces at once, or go back to one (Win + O).
     ToggleOverview,
+    /// Go back to one, if they are still there (Escape or Enter).
+    LeaveOverview,
     /// Reload TOML configuration (Alt + Shift + O).
     ReloadConfig,
     /// Exit MotionWM cleanly and restore all hidden windows (Alt + Shift + Q).
@@ -553,9 +555,8 @@ impl HotkeyRouter {
         {
             action = InputAction::Consume;
         }
-        if action != InputAction::PassThrough && self.win_down() {
-            // Like for a button, only the release of Win keeps Start closed.
-            self.win = WinGesture::MaskPending;
+        if action != InputAction::PassThrough {
+            self.begin_turn();
         }
         KeyDecision::plain(action)
     }
@@ -769,7 +770,10 @@ impl HotkeyRouter {
         }
 
         if self.in_overview {
-            return overview_key(key, shift);
+            let action = overview_key(key, shift);
+            // The next keys are for the app again, even before the overview is gone.
+            self.in_overview = action != InputAction::LeaveOverview;
+            return action;
         }
 
         InputAction::PassThrough
@@ -782,7 +786,7 @@ fn overview_key(key: u16, shift: bool) -> InputAction {
         return InputAction::Command(ManagerCommand::FocusDirection { direction });
     }
     match key {
-        vk::ESCAPE | vk::RETURN => InputAction::ToggleOverview,
+        vk::ESCAPE | vk::RETURN => InputAction::LeaveOverview,
         vk::PAGE_UP | vk::PAGE_DOWN if !shift => {
             InputAction::Command(ManagerCommand::StepWorkspace {
                 monitor: None,
@@ -1006,8 +1010,6 @@ mod tests {
             (vk::DOWN, focus(Direction::Down)),
             (vk::PAGE_UP, step(false)),
             (vk::PAGE_DOWN, step(true)),
-            (vk::ESCAPE, InputAction::ToggleOverview),
-            (vk::RETURN, InputAction::ToggleOverview),
             (A, InputAction::Consume),
             (vk::KEY_5, InputAction::Consume),
             (vk::OEM_PLUS, InputAction::Consume),
@@ -1015,6 +1017,15 @@ mod tests {
             (VOLUME_UP, InputAction::PassThrough),
         ] {
             assert_eq!(tap(&mut router, vk), action, "{vk:#x}");
+        }
+        // The next keys are for the app again, even before the overview is gone. A second
+        // Escape must not open it again.
+        for vk in [vk::ESCAPE, vk::RETURN] {
+            assert_eq!(tap(&mut router, vk), InputAction::LeaveOverview);
+            for next in [vk::ESCAPE, vk::RETURN, A] {
+                assert_eq!(tap(&mut router, next), InputAction::PassThrough);
+            }
+            router.set_in_overview(true);
         }
         // Everything with a modifier works as usual.
         key(&mut router, vk::LSHIFT, true);

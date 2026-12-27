@@ -292,8 +292,13 @@ impl HookState {
     ) -> Option<(u16, i32)> {
         let below = self.displays.iter().find(|d| d.area.contains(at));
         self.router.turn_over(below.copied());
-        let (key, steps) = self.wheel.turn(sideways, turned, time);
-        self.router.owns_wheel(key).then_some((key, steps))
+        if !self.router.owns_wheel(Wheel::key(sideways, turned)) {
+            // What an app has got does not count for the next step.
+            self.wheel = Wheel::default();
+            return None;
+        }
+        self.router.begin_turn();
+        Some(self.wheel.turn(sideways, turned, time))
     }
 }
 
@@ -922,8 +927,28 @@ mod tests {
         state.route_physical(down(vk::LWIN), 100, |_| false);
         assert!(state.wants_mouse(110, |_| false), "only for the wheel");
         assert_eq!(turn(&mut state, -120, 150), Some((vk::WHEEL_DOWN, 1)));
-        assert_eq!(turn(&mut state, 60, 150), Some((vk::WHEEL_UP, 0)));
         assert_eq!(turn(&mut state, 120, 99), None, "another display");
+        // Not even a part of a step is a tap on Win, so Start stays closed.
+        for (x, after) in [
+            (99, InputAction::ToggleWincast),
+            (150, InputAction::PassThrough),
+        ] {
+            state.route_physical(up(vk::LWIN), 101, |_| false);
+            state.route_physical(down(vk::LWIN), 102, |_| false);
+            turn(&mut state, 40, x);
+            let (release, _) = state.route_physical(up(vk::LWIN), 103, |_| false);
+            assert_eq!(release.action, after, "above {x}");
+            state.route_physical(down(vk::LWIN), 104, |_| false);
+        }
+        // Two halves make a step, but not if an app has got something in between.
+        for (between, steps) in [(None, 1), (Some(99), 0)] {
+            state.wheel = Wheel::default();
+            turn(&mut state, 60, 150);
+            if let Some(x) = between {
+                assert_eq!(turn(&mut state, 60, x), None);
+            }
+            assert_eq!(turn(&mut state, 60, 150), Some((vk::WHEEL_UP, steps)));
+        }
         assert_eq!(turn(&mut state, 120, 200), None);
         state.displays.clear();
         assert!(!state.wants_mouse(110, |_| true));

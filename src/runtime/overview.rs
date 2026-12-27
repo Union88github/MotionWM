@@ -55,6 +55,11 @@ impl Overview {
         matches!(self.phase, Phase::Open | Phase::Closing)
     }
 
+    /// Whether a mouse button is down on it.
+    pub(super) fn is_touched(&self) -> bool {
+        self.pressed.is_some() || self.held.is_some()
+    }
+
     /// Windows does not remember for long when a motion has begun.
     pub(super) fn wait_ms(&self, wait_ms: u32, is_unseen: bool) -> u32 {
         match self.phase {
@@ -127,6 +132,13 @@ impl LiveSession {
     fn enter_overview(&mut self, now_ns: u64) {
         let model = self.controller.model();
         if model.is_paused() || model.dragging_window().is_some() {
+            return;
+        }
+        // Windows keeps the keys of an administrator's window from us. That would get them
+        // below the overview, where nobody sees it.
+        let foreground = self.controller.backend().foreground_hwnd();
+        let foreground = foreground.and_then(Win32Backend::current_pid);
+        if foreground.is_some_and(Win32Backend::is_out_of_reach) {
             return;
         }
         if !self.overview.is_shown() {
@@ -320,8 +332,7 @@ impl LiveSession {
         let boards = self.boards();
         let mut panes = boards.iter().flat_map(|b| b.workspaces.iter().flatten());
         let pane = *panes.find(|pane| pane.window == window)?;
-        let grip = (hit.at.0 - pane.place.x, hit.at.1 - pane.place.y);
-        let at = hit.at;
+        let (grip, at) = (hit.grip, hit.at);
         Some(Held { pane, grip, at })
     }
 
@@ -452,6 +463,16 @@ mod tests {
         let now = session.now();
         session.run_overview(now);
         assert!(!session.overview.is_shown());
+    }
+
+    #[test]
+    fn the_main_loop_sleeps_while_floats_wait_below_it() {
+        let (mut session, _apps) = desk(15, 1);
+        session.check_floats(5);
+        assert_eq!(session.float_wait_ms(5, 100), 0);
+        session.overview.phase = Phase::Open;
+        assert_eq!(session.float_wait_ms(5, 100), 100);
+        session.overview.phase = Phase::Closed;
     }
 
     #[test]

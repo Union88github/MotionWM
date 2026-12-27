@@ -21,6 +21,8 @@ pub struct CutOff {
     pub area: Rect,
     /// Its tile, which also lies on the next display.
     pub tile: Rect,
+    /// A click on it brings the column in. During a pause, clicks go to what lies below.
+    pub hears: bool,
 }
 
 /// Carries the pictures of a display. It never moves: Windows can show a window at its new place
@@ -152,7 +154,11 @@ impl HybridCompositor {
         )
         .ok()?;
         piece.node.show_frame_around(&self.dev.dcomp, 0).ok()?;
-        piece.hears.show(cut.window, seen, above);
+        if cut.hears {
+            piece.hears.show(cut.window, seen, above);
+        } else {
+            piece.hears.hide();
+        }
         (piece.shows, piece.frame) = (cut, frame);
         Some(())
     }

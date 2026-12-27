@@ -12,6 +12,7 @@ impl LiveSession {
     fn cut_offs(&self) -> Vec<CutOff> {
         let model = self.controller.model();
         let strips = model.strips();
+        let hears = !model.is_paused();
         let cut = strips.tiles.iter().filter(|t| strips.is_picture(t.window));
         cut.filter_map(|tile| {
             Some(CutOff {
@@ -19,6 +20,7 @@ impl LiveSession {
                 hwnd: *self.windows.hwnd_by_win.get(&tile.window)?,
                 area: model.monitor_spec(tile.monitor)?.work_rect,
                 tile: tile.rect,
+                hears,
             })
         })
         .collect()
@@ -43,7 +45,6 @@ impl LiveSession {
     /// A click on such a picture brings its column in.
     pub(super) fn bring_in_clicked(&mut self, now_ns: u64) {
         if let Some(window) = take_click()
-            && !self.controller.model().is_paused()
             && self.windows.hwnd_by_win.contains_key(&window)
         {
             self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
@@ -75,6 +76,10 @@ impl LiveSession {
 
     /// Empty workspaces that the user has left go away once nothing moves any more.
     pub(super) fn tidy_workspaces(&mut self) {
+        // The others get new numbers by that, and a click is for the one that was there.
+        if self.overview.is_touched() {
+            return;
+        }
         let model = self.controller.model_mut();
         if !model.is_paused() && model.dragging_window().is_none() && model.tidy_workspaces() {
             self.tell_bars("workspace_updated");
@@ -150,14 +155,14 @@ mod tests {
         }
     }
 
-    /// The windows of our own that show a part of another one.
+    /// The windows of our own that hear clicks on a part of another one.
     fn pictures(area: Rect) -> Vec<(HWND, Rect)> {
         let class = w!("MotionWM_EdgeWindow");
         let mut all = Vec::new();
         let mut last = None;
         while let Ok(hwnd) = unsafe { FindWindowExW(None, last, class, None) } {
             let rect = Win32Backend::raw_window_rect(hwnd.0 as isize).unwrap();
-            if rect.overlaps(area) {
+            if rect.overlaps(area) && Win32Backend::is_shown(hwnd.0 as isize) {
                 all.push((hwnd, rect));
             }
             last = Some(hwnd);
@@ -208,6 +213,13 @@ mod tests {
             direction: Direction::Left,
         });
         assert_eq!(pictures(area).len(), 1);
+        // During a pause, it could not bring anything in. So clicks go through the picture.
+        for left in [0, 1] {
+            let now = session.now();
+            session.execute_and_animate(ManagerCommand::TogglePause, now);
+            session.turn_for(200);
+            assert_eq!(pictures(area).len(), left);
+        }
         drop(session);
         assert!(pictures(area).is_empty());
     }

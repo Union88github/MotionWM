@@ -37,6 +37,15 @@ impl ColumnWidth {
     fn is_whole(self) -> bool {
         self.fills || self.share == Some(WHOLE)
     }
+
+    /// Its part of the display, if new columns take `usual`.
+    fn share_or(self, usual: u16) -> u16 {
+        if self.fills {
+            WHOLE
+        } else {
+            self.share.unwrap_or(usual)
+        }
+    }
 }
 
 /// What the user wants to do with the focused column.
@@ -415,8 +424,9 @@ impl AuthoritativeWorkspace {
 
     /// Whether its only tile takes the whole display.
     pub(super) fn fills_display(&self) -> bool {
+        let is_whole = |tile: &EqualTile| tile.width.share_or(self.strip.share) == WHOLE;
         self.equal_tiles.len() == 1
-            && (!self.scrolls() || self.strip.fills_alone || self.equal_tiles[0].width.is_whole())
+            && (!self.scrolls() || self.strip.fills_alone || is_whole(&self.equal_tiles[0]))
     }
 
     /// The columns with their places on the strip, for a display with this much space.
@@ -433,10 +443,10 @@ impl AuthoritativeWorkspace {
         let mut start = 0;
         let mut place = |tiles: Range<usize>| {
             let width = self.equal_tiles[tiles.start].width;
-            let share = if width.fills || is_alone {
+            let share = if is_alone {
                 WHOLE
             } else {
-                width.share.unwrap_or(self.strip.share)
+                width.share_or(self.strip.share)
             };
             // Rounded down, so columns that fill the display together never need more.
             let wanted = i64::from(space + gap) * i64::from(share) / i64::from(WHOLE);
@@ -479,7 +489,8 @@ impl AuthoritativeWorkspace {
             if self.view.kept == Some(window) && self.has_only_lost_tiles() {
                 at += column.start - self.view.start;
             }
-            at = at.clamp(column.end() - space, column.start);
+            // Its beginning counts if a bar leaves no room for all of it.
+            at = at.max(column.end() - space).min(column.start);
         }
         // Nothing stays empty while there is more to show.
         at.min(last.end() - space).max(0)
@@ -648,11 +659,7 @@ impl AuthoritativeWorkspace {
         };
         let head = self.column_of(index).start;
         let width = self.equal_tiles[head].width;
-        let now = if width.fills {
-            WHOLE
-        } else {
-            width.share.unwrap_or(self.strip.share)
-        };
+        let now = width.share_or(self.strip.share);
         match change {
             ColumnChange::Fill if width.is_whole() => {
                 // It can also have become this wide step by step. Then it gets the usual width.
@@ -724,13 +731,9 @@ impl WorkspaceModel {
         let (area, _) = mon.slot_area(i);
         let axis = mon.workspaces[i].strip.axis;
         for mut tile in self.fitted_tiles(monitor, i) {
-            let fills = matches!(
-                self.windows.get(&tile.window).map(|w| w.mode),
-                Some(WindowMode::NativeFullscreen { .. })
-            );
             match self.part_of(monitor, axis, area, tile.rect) {
                 Part::Nothing => {}
-                _ if fills => {
+                _ if self.fills_screen(tile.window) => {
                     tile.rect = mon.spec.monitor_rect;
                     out.push(tile);
                 }
@@ -756,6 +759,7 @@ impl WorkspaceModel {
             for mut tile in self.fitted_tiles(monitor, i) {
                 match self.part_of(monitor, axis, area, tile.rect) {
                     Part::Window => {}
+                    Part::Picture if self.fills_screen(tile.window) => {}
                     Part::Picture => strips.pictures.push(tile.window),
                     Part::Nothing => {
                         let (start, end) = tile.rect.span(axis);
@@ -871,7 +875,8 @@ impl WorkspaceModel {
     }
 
     /// Whether the user goes on to the next workspace in this direction. In the style of Niri
-    /// they lie above and below each other, and one gets there past the end of a column.
+    /// they lie above and below each other, and one gets there past the end of a column. If the
+    /// strip goes down itself, they lie side by side, and it ends there.
     pub(crate) fn leaves_workspace(&self, direction: Direction) -> bool {
         let index = self.focused_monitor;
         let mon = &self.monitors[index];
@@ -879,6 +884,7 @@ impl WorkspaceModel {
         let floats = ws.focused_window.is_some_and(|w| ws.floating.contains(&w));
         mon.options.is_niri()
             && direction.along().0 == SplitAxis::Vertical
+            && ws.strip.axis == SplitAxis::Horizontal
             && ws.scrolls()
             && ws.fullscreen.is_none()
             && !floats

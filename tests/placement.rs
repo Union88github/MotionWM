@@ -4665,6 +4665,31 @@ mod strips {
     }
 
     #[test]
+    fn a_column_that_needs_more_room_pushes_no_window_onto_the_next_display() {
+        let mut ctrl = niri();
+        open(&mut ctrl, 1, 1, 1_000_000_000);
+        open(&mut ctrl, 2, 0, 2_000_000_000);
+        rest(&mut ctrl, 100_000);
+        // Two columns fit on the primary display. The app of the second one is too wide for
+        // that, and only shows it once it is there. The strip follows it to the right, and the
+        // portrait display begins where the first one goes.
+        ctrl.backend_mut().minimums.insert(2, (1800, 300));
+        let send = ManagerCommand::SendToWorkspace {
+            monitor: Some(1),
+            workspace: 1,
+        };
+        ctrl.execute_command(send, 200_000_000_000).unwrap();
+        assert!(ctrl.model().strips().pictures.is_empty());
+        assert!(hidden(&ctrl).is_empty());
+        for now_ms in (200_000..201_000).step_by(20) {
+            ctrl.poll_settle_checks(now_ms);
+        }
+        assert_eq!(ctrl.backend().windows[&2].bounds.width, 1800);
+        assert_eq!(ctrl.model().strips().pictures, [WindowId(1)]);
+        assert_eq!(hidden(&ctrl), [1], "one only sees its picture");
+    }
+
+    #[test]
     fn a_tile_of_a_strip_belongs_to_one_display() {
         let mut ctrl = columns(4);
         // Wide columns leave a part of the one before them, at the edge to the portrait display.

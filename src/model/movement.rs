@@ -407,9 +407,12 @@ impl WorkspaceModel {
             return self.transfer_tile(window, monitor, at, true);
         }
         self.move_and_follow(Some(window), Some(monitor), workspace)?;
+        let area = self.monitors.get(monitor).map(|m| m.spec.work_rect);
         let mode = self.windows.get_mut(&window).map(|w| &mut w.mode);
-        if let Some(WindowMode::Floating { rect, centered, .. }) = mode {
-            (rect.x, rect.y) = corner;
+        if let (Some(area), Some(WindowMode::Floating { rect, centered, .. })) = (area, mode) {
+            // The pointer can also be on a column that lies beside the display.
+            let (x, y) = corner;
+            *rect = Rect { x, y, ..*rect }.pushed_into(area);
             *centered = false;
         }
         Ok(())

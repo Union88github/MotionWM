@@ -448,10 +448,10 @@ namespace MotionWM.Desktop
                 field.FlatAppearance.BorderSize = 0;
                 field.Chosen += delegate(string keys)
                 {
-                    var loser = shortcuts.Give(own, keys);
+                    string lost = shortcuts.Give(own, keys);
                     refresh();
                     Changed();
-                    if (loser != null) status.Text = "No shortcut any more: " + loser.Text;
+                    if (lost != null) status.Text = "No shortcut any more: " + lost;
                 };
                 fields.Add(own, field);
                 Row(own.Text, field, 205);

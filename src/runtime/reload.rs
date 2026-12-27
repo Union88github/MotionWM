@@ -121,6 +121,17 @@ pub(super) fn drain_requests(
     }
 }
 
+/// Whether windows or workspaces have another place with the new configuration.
+pub(super) fn changes_layout(old: &MotionConfig, new: &MotionConfig, displays: usize) -> bool {
+    old.layout != new.layout
+        || old.auto_layouts != new.auto_layouts
+        || old.gaps != new.gaps
+        || old.workspaces != new.workspaces
+        || old.appearance != new.appearance
+        // A rule can send an app to a workspace by its number.
+        || (0..displays).any(|i| old.fixed_workspaces(i) != new.fixed_workspaces(i))
+}
+
 pub(super) fn reload_response(error: Option<ControllerError>) -> IpcResponse {
     match error {
         Some(err) => IpcResponse::err(format!(
@@ -553,13 +564,10 @@ impl LiveSession {
             );
         }
 
+        let displays = self.controller.model().monitor_count();
         let layout_changed = ipc_outcome.reloaded
             && (self.desktop.placement_pending
-                || previous.layout != self.config.layout
-                || previous.auto_layouts != self.config.auto_layouts
-                || previous.gaps != self.config.gaps
-                || previous.workspaces != self.config.workspaces
-                || previous.appearance != self.config.appearance);
+                || changes_layout(&previous, &self.config, displays));
         if reset_previews
             || layout_changed
             || (self.renderer.is_visible()

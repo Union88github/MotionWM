@@ -54,7 +54,7 @@ fn place(active: Option<Kind>, are_lifted: bool, front: impl FnOnce() -> Option<
 }
 
 impl Floats {
-    pub(super) fn wait_ms(&self, now_ms: u64, limit: u32) -> u32 {
+    fn wait_ms(&self, now_ms: u64, limit: u32) -> u32 {
         self.due.map_or(limit, |(at, _)| {
             at.saturating_sub(now_ms).min(u64::from(limit)) as u32
         })
@@ -75,10 +75,23 @@ impl LiveSession {
         self.floats.due = Some((now_ms, LOOKS));
     }
 
+    /// The overlay and the overview show all windows in the right order. They get there once
+    /// that is gone, because each one lies above everything else for a moment.
+    fn are_floats_covered(&self) -> bool {
+        self.renderer.is_visible() || self.overview.is_in_use()
+    }
+
+    /// How long the main loop can sleep until it has to look after them.
+    pub(super) fn float_wait_ms(&self, now_ms: u64, limit: u32) -> u32 {
+        if self.are_floats_covered() {
+            limit
+        } else {
+            self.floats.wait_ms(now_ms, limit)
+        }
+    }
+
     pub(super) fn keep_floats_on_top(&mut self, now_ms: u64) {
-        // The overlay and the overview show all windows in the right order. They get there once
-        // that is gone, because each one lies above everything else for a moment.
-        let is_covered = self.renderer.is_visible() || self.overview.is_in_use();
+        let is_covered = self.are_floats_covered();
         let due = self.floats.due.filter(|&(at, _)| now_ms >= at);
         let Some((_, looks)) = due.filter(|_| !is_covered) else {
             return;

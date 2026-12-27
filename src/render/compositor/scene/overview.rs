@@ -82,7 +82,13 @@ pub struct Hit {
     pub at: (i32, i32),
     pub workspace: Option<usize>,
     pub window: Option<WindowId>,
+    /// Where the pointer is on that window, from its upper left corner in full size.
+    pub grip: (i32, i32),
 }
+
+/// A window with the place where one sees it now, on the display of its workspace. That is
+/// another one than in the end while it moves.
+type Seen = (usize, Pane, Rect);
 
 impl Board {
     /// From the beginning of one workspace to that of the next one.
@@ -129,6 +135,18 @@ impl Board {
         }
     }
 
+    /// The other way round: the place on the display of what lies there.
+    fn place_at(&self, workspace: usize, spot: Spot, frame: Rect) -> Rect {
+        let (x, y) = self.origin(workspace);
+        let whole = |px: f32| px.round() as i32;
+        Rect {
+            x: whole(spot.x) + self.area.x - x,
+            y: whole(spot.y) + self.area.y - y,
+            width: whole(frame.width as f32 * spot.across),
+            height: whole(frame.height as f32 * spot.down),
+        }
+    }
+
     /// Where one sees this place of a workspace on the desktop once everything rests.
     #[cfg(test)]
     pub(crate) fn seen_at(&self, workspace: usize, (x, y): (i32, i32)) -> (i32, i32) {
@@ -155,7 +173,7 @@ impl Board {
     }
 
     /// What lies at a point, seen like this.
-    fn hit(&self, camera: Spot, at: (i32, i32), panes: &[(usize, Pane)]) -> Hit {
+    fn hit(&self, camera: Spot, at: (i32, i32), panes: &[Seen]) -> Hit {
         let world = |at: i32, start: f32, scale: f32| ((at as f32 - start) / scale).round() as i32;
         let x = world(at.0, camera.x, camera.across);
         let y = world(at.1, camera.y, camera.down);
@@ -164,14 +182,27 @@ impl Board {
             (x - origin.0 + self.area.x, y - origin.1 + self.area.y)
         };
         let mut from_front = panes.iter().rev();
-        let pane = from_front.find(|(i, pane)| pane.place.contains(local(*i)));
+        let pane = from_front.find(|(i, _, seen)| seen.contains(local(*i)));
         let below = (0..self.workspaces.len()).find(|&i| self.area.contains(local(i)));
-        let workspace = pane.map(|(i, _)| *i).or(below);
+        let workspace = pane.map(|(i, ..)| *i).or(below);
+        let at = local(workspace.unwrap_or(self.active));
+        let grip = pane.map_or((0, 0), |(_, pane, seen)| {
+            let full = |px: i32, seen: i32, full: i32| {
+                (i64::from(px) * i64::from(full) / i64::from(seen.max(1))) as i32
+            };
+            (
+                full(at.0 - seen.x, seen.width, pane.place.width),
+                full(at.1 - seen.y, seen.height, pane.place.height),
+            )
+        });
         Hit {
             area: self.area,
-            at: local(workspace.unwrap_or(self.active)),
+            at,
             workspace,
-            window: pane.map(|(_, pane)| pane.window).filter(|&w| w != NO_TILE),
+            window: pane
+                .map(|(_, pane, _)| pane.window)
+                .filter(|&w| w != NO_TILE),
+            grip,
         }
     }
 }
@@ -1005,7 +1036,8 @@ impl HybridCompositor {
         // New pictures are empty in their first frame.
         let is_there = unsafe { self.dev.dcomp.Commit() }.is_ok()
             && unsafe { self.dev.dcomp.WaitForCommitCompletion() }.is_ok();
-        if !is_there || self.views.is_empty() {
+        // On a display without it, one would type into an app that hears nothing.
+        if !is_there || self.views.is_empty() || self.views.len() < boards.len() {
             self.views.clear();
             return false;
         }
@@ -1195,13 +1227,14 @@ impl HybridCompositor {
         let now_ns = self.origin.elapsed().as_nanos() as u64;
         let view = self.views.iter().find(|v| v.place.contains(at))?;
         let area = view.board.area;
-        let panes = view.panes.iter().filter(|s| !s.is_held);
-        let panes: Vec<_> = panes.map(|s| (s.workspace, s.pane)).collect();
+        let board = &view.board;
+        let panes = view.panes.iter().filter(|s| !s.is_held).map(|s| {
+            let seen = board.place_at(s.workspace, s.way.now(now_ns), s.frame);
+            (s.workspace, s.pane, seen)
+        });
+        let panes: Vec<_> = panes.collect();
         let camera = view.camera.now(now_ns);
-        Some(
-            view.board
-                .hit(camera, (at.0 - area.x, at.1 - area.y), &panes),
-        )
+        Some(board.hit(camera, (at.0 - area.x, at.1 - area.y), &panes))
     }
 }
 
@@ -1235,7 +1268,7 @@ mod tests {
 
     fn hit(board: &Board, at: (i32, i32)) -> Hit {
         let panes = board.workspaces.iter().enumerate();
-        let panes = panes.flat_map(|(i, panes)| panes.iter().map(move |&pane| (i, pane)));
+        let panes = panes.flat_map(|(i, panes)| panes.iter().map(move |&p| (i, p, p.place)));
         let at = (at.0 - board.area.x, at.1 - board.area.y);
         board.hit(board.camera(false), at, &panes.collect::<Vec<_>>())
     }
@@ -1298,6 +1331,40 @@ mod tests {
         assert_eq!(find((400, 300)), Some(WindowId(9)));
         assert_eq!(find((800, 700)), None);
         assert_eq!(find((120, 300)), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn one_finds_a_window_where_it_is_on_its_way() {
+        let board = board(SplitAxis::Vertical);
+        let [left, right] = [0, 1].map(|i| board.workspaces[0][i]);
+        // The two change places. The left one also gets wider, and its window has done that.
+        let to = Rect {
+            width: 600,
+            ..right.place
+        };
+        let from = board.spot(0, left.place, to);
+        let way = |part: f32| from.between(board.spot(0, to, to), part);
+        assert_eq!(board.place_at(0, way(0.0), to), left.place);
+        assert_eq!(board.place_at(0, way(1.0), to), to);
+        let halfway = board.place_at(0, way(0.5), to);
+        assert_eq!((halfway.x, halfway.width), (360, 540));
+        let pane = Pane { place: to, ..left };
+        let seen = [(0, pane, halfway)];
+        let find = |x: i32| {
+            let at = board.seen_at(0, (x, 400));
+            let at = (at.0 - board.area.x, at.1 - board.area.y);
+            board.hit(board.camera(false), at, &seen)
+        };
+        assert_eq!(find(200).window, None, "it has left this place");
+        assert_eq!(find(1100).window, None, "it is not there yet");
+        // The pointer keeps its place on the window, also when that gets its full size.
+        let hit = find(630);
+        assert_eq!(hit.window, Some(left.window));
+        assert!(hit.grip.0.abs_diff(300) <= 2, "{hit:?}");
+        // On another workspace, it is the same.
+        let below = board.workspaces[1][0];
+        let spot = board.spot(1, below.place, below.place);
+        assert_eq!(board.place_at(1, spot, below.place), below.place);
     }
 
     #[test]

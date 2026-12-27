@@ -320,10 +320,9 @@ impl MonitorStage {
     /// edge there, and one may see it through a bar. Returns whether something has changed.
     pub(super) fn cover(&mut self, dev: &SharedCompositorDevice, place: Rect) -> bool {
         let is_seen = self.visible || self.left_at.is_some_and(|at| at.elapsed() < NOTICED);
-        if self.place == place || is_seen {
+        if self.place == place || is_seen || !self.surface.move_to(place) {
             return false;
         }
-        self.surface.move_to(place);
         self.place = place;
         let (x, y) = (self.area.x - place.x, self.area.y - place.y);
         let _ = unsafe { self.root_visual.SetOffsetX2(x as f32) };

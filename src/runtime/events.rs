@@ -493,7 +493,8 @@ impl LiveSession {
     }
 }
 
-/// The steps of a wheel that turns faster than windows move are one command.
+/// The steps of a wheel that turns faster than windows move are one command. A step back is
+/// another one: at the end of a strip, the steps before it have moved nothing.
 pub(super) fn add_up_steps<I: Iterator>(
     first: ManagerCommand,
     queue: &mut std::iter::Peekable<I>,
@@ -507,6 +508,7 @@ pub(super) fn add_up_steps<I: Iterator>(
         steps: more,
     }) = queue.peek().and_then(&command)
         && same == monitor
+        && more.signum() == steps.signum()
     {
         queue.next();
         steps += more;
@@ -736,6 +738,7 @@ impl LiveSession {
                         );
                     }
                     InputAction::ToggleOverview => self.toggle_overview(now_ns),
+                    InputAction::LeaveOverview => self.leave_overview(),
                     InputAction::ReloadConfig => reload_requested = true,
                     InputAction::ExitManager => {
                         self.shutdown_flag.store(true, Ordering::Release);

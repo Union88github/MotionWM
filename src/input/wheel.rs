@@ -30,14 +30,19 @@ pub struct Wheel {
 }
 
 impl Wheel {
-    /// The key that this direction stands for, and how often it goes down.
-    pub fn turn(&mut self, sideways: bool, delta: i32, at_ms: u32) -> (u16, i32) {
-        let key = match (sideways, delta > 0) {
+    /// The key that this direction stands for.
+    pub fn key(sideways: bool, delta: i32) -> u16 {
+        match (sideways, delta > 0) {
             (false, true) => vk::WHEEL_UP,
             (false, false) => vk::WHEEL_DOWN,
             (true, false) => vk::WHEEL_LEFT,
             (true, true) => vk::WHEEL_RIGHT,
-        };
+        }
+    }
+
+    /// That key, and how often it goes down.
+    pub fn turn(&mut self, sideways: bool, delta: i32, at_ms: u32) -> (u16, i32) {
+        let key = Self::key(sideways, delta);
         if key != self.key || at_ms.wrapping_sub(self.at_ms) > FORGET_MS {
             self.turned = 0;
         }
@@ -61,6 +66,14 @@ impl HotkeyRouter {
         let held = self.modifiers();
         self.is_bound(key, held)
             .unwrap_or_else(|| self.turn(key, held).is_some())
+    }
+
+    /// MotionWM takes a turn of the wheel. Even a part of a step is no tap on Win. Like for a
+    /// button, only the release of Win keeps Start closed.
+    pub fn begin_turn(&mut self) {
+        if self.win_down() {
+            self.win = WinGesture::MaskPending;
+        }
     }
 
     /// Whether a shortcut of the user needs the wheel.

@@ -453,6 +453,25 @@ fn a_window_never_reaches_another_display() {
 /// One can see windows through the frame of some bars. A column that is hidden must not end
 /// below it, or its last part would vanish at once.
 #[test]
+fn a_window_that_fills_the_display_is_no_picture_of_itself() {
+    let mut desk = Desk::new(NIRI, &[wide(), Rect::new(1020, 0, 1020, 820)]);
+    desk.open(1..=3);
+    desk.focus(1);
+    desk.run(ManagerCommand::Column(ColumnChange::Width(70)));
+    let cut = WindowId(2);
+    assert_eq!(desk.model.strips().pictures, [cut]);
+    let fill = |active| ManagerCommand::SetNativeFullscreen {
+        window: cut,
+        active,
+    };
+    desk.run(fill(true));
+    assert_eq!(tile(&desk, 2), wide());
+    assert!(desk.model.strips().pictures.is_empty());
+    desk.run(fill(false));
+    assert_eq!(desk.model.strips().pictures, [cut]);
+}
+
+#[test]
 fn a_strip_goes_on_below_the_frame_of_a_bar_at_its_free_end() {
     let [left, right] = [Rect::new(-500, 0, 500, 852), Rect::new(0, 0, 1052, 852)];
     let mut desk = Desk::with_bars(NIRI, &[right, left], 16);
@@ -502,6 +521,11 @@ fn a_strip_goes_down_on_a_portrait_display() {
     assert_eq!(desk.rect(2), Rect::new(10, 10, 800, 495));
     assert_eq!(desk.rect(3), Rect::new(10, 515, 800, 495));
     assert!(desk.rect(1).bottom() <= 0);
+    // It ends there. The workspaces lie side by side.
+    assert_eq!(desk.step(Down), 3);
+    desk.run(ManagerCommand::MoveDirection { direction: Down });
+    assert_eq!((desk.order(0), desk.focused()), (vec![1, 2, 3], 3));
+    assert_eq!(desk.model.active_workspace(0), Some(1));
     assert_eq!(desk.step(Up), 2);
     // Side by side in a row.
     desk.run(ManagerCommand::Stack(Down));
@@ -856,6 +880,13 @@ fn tiles_floats_and_apps_that_fill_the_display_can_be_dropped_too() {
     drops(&mut desk, 1, (0, 1), (300, 200));
     assert_eq!((tile(&desk, 1).x, tile(&desk, 1).y), (260, 180));
     assert_eq!(tile(&desk, 1).width, size);
+    // At an edge, or on a column that lies beside the display, it comes onto that.
+    for at in [(1000, 800), (2500, 300), (-900, 5)] {
+        drops(&mut desk, 1, (0, 1), at);
+        let rect = tile(&desk, 1);
+        assert_eq!(rect.width, size);
+        assert_eq!(intersect_rect(rect, wide()), Some(rect), "{at:?}");
+    }
     // An app that fills the display makes way for the one that comes.
     desk.focus(3);
     desk.run(ManagerCommand::ToggleFullscreen);
@@ -1105,6 +1136,88 @@ fn one_can_save_and_load_the_columns() {
     desk.focus(3);
     desk.run(ManagerCommand::LoadLayout);
     assert_eq!(desk.model.strips(), saved);
+}
+
+#[test]
+fn a_column_that_fills_the_display_needs_no_gaps() {
+    let config = NIRI.replace("[gaps]", "scrolling_columns = 1\nsmart_gaps = true\n[gaps]");
+    let mut desk = Desk::new(&config, &[wide()]);
+    desk.open([1]);
+    assert_eq!(desk.rect(1), wide());
+    desk.open([2]);
+    assert_eq!(desk.rect(2), wide().inset(10));
+    desk.close(1);
+    desk.run(ManagerCommand::Column(ColumnChange::Width(50)));
+    assert_eq!(desk.at(2), (10, 495));
+}
+
+#[test]
+fn a_saved_layout_stays_when_the_limit_gets_lower() {
+    let mut desk = Desk::niri(1);
+    let to = |workspace| ManagerCommand::SwitchWorkspace {
+        monitor: None,
+        workspace,
+    };
+    for id in 2..=4 {
+        desk.run(to(id as u8));
+        desk.open([id]);
+    }
+    desk.run(ManagerCommand::SaveLayout);
+    desk.close(4);
+    desk.run(to(1));
+    assert_eq!(desk.model.open_workspace_count(0), 5);
+    let limits = "local_workspaces_per_monitor = 2\nmax_workspaces_per_monitor = 2\n[gaps]";
+    desk.saves(&NIRI.replace("[gaps]", limits));
+    assert_eq!(
+        desk.model.open_workspace_count(0),
+        4,
+        "without an empty one"
+    );
+}
+
+#[test]
+fn a_strip_survives_a_display_without_any_room() {
+    for (config, display) in [
+        (NIRI, wide()),
+        (HYPRLAND, wide()),
+        (NIRI, Rect::new(0, 0, 820, 1020)),
+    ] {
+        // A bar takes all of it, or the gaps do.
+        for bar in [505, 510] {
+            let mut desk = Desk::with_bars(config, &[display], bar);
+            desk.open(1..=3);
+            desk.step(Direction::Left);
+            for change in [
+                ColumnChange::NextWidth,
+                ColumnChange::Fill,
+                ColumnChange::Center,
+                ColumnChange::Width(40),
+            ] {
+                desk.run(ManagerCommand::Column(change));
+            }
+            for direction in [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down,
+            ] {
+                for command in [
+                    ManagerCommand::MoveDirection { direction },
+                    ManagerCommand::Stack(direction),
+                    ManagerCommand::FocusDirection { direction },
+                ] {
+                    // It may refuse that.
+                    let _ = CommandDispatcher::dispatch(&mut desk.model, command, 1);
+                }
+            }
+            for window in 1..=3 {
+                desk.focus(window);
+            }
+            desk.close(2);
+            assert_eq!(desk.model.all_windows().count(), 2);
+            assert!(desk.model.strips().tiles.is_empty(), "nobody sees them");
+        }
+    }
 }
 
 #[test]
