@@ -206,8 +206,7 @@ impl LiveSession {
             w.mode == WindowMode::Tiling && model.active_workspace(w.monitor) == Some(w.workspace)
         });
         let Some(mouse) = mouse.filter(|_| can_follow && is_there) else {
-            end_hold();
-            self.drop_edge();
+            self.let_go_of_edge();
             return;
         };
         if let Hand::Windows { asked_ns, frame } = drag.hand {
@@ -231,6 +230,14 @@ impl LiveSession {
             self.execute_and_animate(command, now_ns);
         }
         if !mouse.is_down {
+            self.drop_edge();
+        }
+    }
+
+    /// Ends the drag, although the button can still be down.
+    pub(super) fn let_go_of_edge(&mut self) {
+        if self.edge_drag.is_some() {
+            end_hold();
             self.drop_edge();
         }
     }

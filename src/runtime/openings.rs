@@ -673,7 +673,7 @@ mod tests {
 
     #[test]
     fn a_window_that_fills_the_display_by_itself_gets_no_tile() {
-        let mut session = session_without_gaps();
+        let (_turn, mut session) = session_without_gaps();
         let area = session.area();
         let game = App::without_caption(area);
         let before = game.rect();
@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn a_window_that_fills_the_display_with_its_tile_is_a_tile() {
-        let mut session = session_without_gaps();
+        let (_turn, mut session) = session_without_gaps();
         let area = session.area();
         let app = App::without_caption(Rect::new(area.x + 200, area.y + 100, 420, 260));
         session.window_created(app.id(), session.now());

@@ -206,6 +206,9 @@ impl LiveSession {
     /// Ends every drag, although the button can still be down. The window does not change
     /// places with the tile below the pointer then.
     pub(super) fn end_drags(&mut self, now_ns: u64) -> Option<WindowId> {
+        if self.carried.is_none() && self.edge_drag.is_none() {
+            return None;
+        }
         // First, because the user can take hold of something else at any time after that.
         end_hold();
         self.drop_edge();
@@ -234,9 +237,6 @@ impl LiveSession {
     /// another workspace. Everything else happens after the drag, because the tiles can change
     /// their places, and an edge would jump to where it was before.
     pub(super) fn take_along(&mut self, command: ManagerCommand, now_ns: u64) -> ManagerCommand {
-        if self.carried.is_none() && self.edge_drag.is_none() {
-            return command;
-        }
         match (self.end_drags(now_ns), command) {
             (Some(window), ManagerCommand::SwitchWorkspace { monitor, workspace }) => {
                 ManagerCommand::MoveAndFollow {

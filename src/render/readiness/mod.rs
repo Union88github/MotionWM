@@ -1040,8 +1040,8 @@ mod wgc {
 
     const WARM_TTL: Duration = Duration::from_millis(8000);
     const WARM_CAPACITY: usize = 6;
-    /// Much longer than a capture takes to start, except for tests with hardly any CPU time.
-    const NEVER_STARTS: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 1 });
+    /// Much longer than a capture ever takes to start.
+    const NEVER_STARTS: Duration = Duration::from_secs(1);
 
     #[derive(Default)]
     pub(super) struct SessionCache(VecDeque<(Instant, TrackedTarget)>);

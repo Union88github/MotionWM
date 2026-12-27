@@ -291,15 +291,7 @@ pub(super) fn bare(
 
 /// One for a small part of the main display.
 pub(super) fn session(action: &str) -> LiveSession {
-    session_with(action, MotionConfig::default())
-}
-
-/// The same without any space around the tiles.
-pub(super) fn session_without_gaps() -> LiveSession {
-    let mut config = MotionConfig::default();
-    config.gaps.inner_logical_px = 0;
-    config.gaps.outer_logical_px = 0;
-    session_with("tile", config)
+    session_at(80, action, MotionConfig::default())
 }
 
 /// One that puts every window straight to its place, where nobody sees it. Tests that run at
@@ -315,18 +307,27 @@ pub(super) fn far_session(test: i32) -> LiveSession {
     bare(display, config, rules("tile"))
 }
 
-fn session_with(action: &str, config: MotionConfig) -> LiveSession {
-    session_at(80, action, config)
-}
-
 /// Tests that need the place next to all others take turns.
 pub(super) type Turn = MutexGuard<'static, ()>;
 
 /// One next to all others, for tests where nothing else may lie on its display.
 pub(super) fn session_beside() -> (Turn, LiveSession) {
+    beside(MotionConfig::default())
+}
+
+/// The same without any space around the tiles. A window that fills the display would keep
+/// the overlays of all other tests away.
+pub(super) fn session_without_gaps() -> (Turn, LiveSession) {
+    let mut config = MotionConfig::default();
+    config.gaps.inner_logical_px = 0;
+    config.gaps.outer_logical_px = 0;
+    beside(config)
+}
+
+fn beside(config: MotionConfig) -> (Turn, LiveSession) {
     static BESIDE: Mutex<()> = Mutex::new(());
     let turn = BESIDE.lock().unwrap_or_else(PoisonError::into_inner);
-    (turn, session_at(1_000, "tile", MotionConfig::default()))
+    (turn, session_at(1_000, "tile", config))
 }
 
 /// The same with two displays side by side.

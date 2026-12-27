@@ -486,7 +486,7 @@ impl LiveSession {
             &self.config,
             tabs_available(&self.config, self.bars.server.as_ref()),
         );
-        self.drop_edge();
+        self.let_go_of_edge();
         self.stop_motion();
         self.focus.pending = None;
         self.focus.launcher = None;

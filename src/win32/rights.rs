@@ -19,16 +19,16 @@ impl Win32Backend {
     /// administrator and MotionWM does not.
     pub fn is_out_of_reach(pid: u32) -> bool {
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
-        let Ok(process) = process else {
-            return false;
-        };
-        let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
-        let own = level_of(unsafe { GetCurrentProcess() });
-        is_above(own, level_of(HANDLE(process.as_raw_handle())))
+        let level = process.and_then(|process| {
+            let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+            level_of(HANDLE(process.as_raw_handle()))
+        });
+        is_above(level_of(unsafe { GetCurrentProcess() }), level)
     }
 }
 
-/// Windows does not even tell the level of an administrator to everybody.
+/// Windows does not even tell everybody the level of an administrator. If that is another
+/// account, the process does not open at all.
 fn is_above(own: Result<u32>, other: Result<u32>) -> bool {
     match other {
         Ok(other) => own.is_ok_and(|own| other > own),
@@ -67,8 +67,9 @@ mod tests {
         let own = level_of(unsafe { GetCurrentProcess() }).unwrap();
         assert!((0x1000..=0x4000).contains(&own), "{own:#x}");
         assert!(!Win32Backend::is_out_of_reach(std::process::id()));
-        // Nobody has this number.
+        // Nobody has this number, and the kernel has the other one.
         assert!(!Win32Backend::is_out_of_reach(u32::MAX - 1));
+        assert!(Win32Backend::is_out_of_reach(4));
 
         let (medium, high) = (0x2000, 0x3000);
         assert!(is_above(Ok(medium), Ok(high)));
