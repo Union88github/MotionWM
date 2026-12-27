@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+Fixed:
+
+- MotionWM starts while an app that runs as administrator is open, such as Task Manager. It leaves the windows of such apps alone, whatever the rules say, unless it runs as administrator too. Before, one of them could keep it from starting.
+
 ## 0.2.0
 
 MotionWM has a second style now: a strip of columns that scrolls, like in Niri. Choose it under **Settings → Layout**. Nothing changes if you do not. And in both styles, **Win + O** shows all workspaces at once.

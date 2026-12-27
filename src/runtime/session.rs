@@ -182,7 +182,14 @@ impl LiveSession {
         model: WorkspaceModel,
         focus: bool,
     ) -> Result<(), ControllerError> {
-        self.install(model, self.origin.elapsed().as_nanos() as u64, focus)?;
+        match self.install(model, self.origin.elapsed().as_nanos() as u64, focus) {
+            // One window that refuses must not keep all others from their tiles. The model
+            // is in place, and the next refresh tries again.
+            Err(ControllerError::Platform(err)) => {
+                eprintln!("MotionWM could not place every window: {err}");
+            }
+            result => result?,
+        }
         let highlighted = self.controller.model().focused_window();
         apply_all_decorations(
             &mut self.controller,

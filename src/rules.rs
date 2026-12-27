@@ -13,6 +13,8 @@ pub struct WindowIdentity {
     pub is_popup: bool,
     pub is_resizable: bool,
     pub process_inaccessible: bool,
+    /// It runs as administrator and MotionWM does not, so Windows refuses every change.
+    pub out_of_reach: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -362,6 +364,10 @@ impl RuleEngine {
             || id.class_name.eq_ignore_ascii_case("tooltips_class32")
         {
             return RuleDecision::fallback(Ignore, "system overlay");
+        }
+        // No rule can change that.
+        if id.out_of_reach {
+            return RuleDecision::fallback(Ignore, "runs as administrator");
         }
         for rule in &self.rules {
             if rule.matches(id) {

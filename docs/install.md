@@ -24,7 +24,7 @@ Leave out `-StartWithWindows` to start MotionWM yourself. You can build while th
 
 ## Shortcuts in elevated apps
 
-Windows hides key presses from normal programs while an elevated app, such as Task Manager, has the focus. Normal programs cannot move its windows either, so **Win** and the mouse do nothing there. A source install can start MotionWM as administrator through a scheduled task for your account. It asks for permission once.
+Windows hides key presses from normal programs while an elevated app, such as Task Manager, has the focus. Normal programs cannot move its windows either, so **Win** and the mouse do nothing there. MotionWM leaves these windows out of the layout, even if a rule names them. A source install can start MotionWM as administrator through a scheduled task for your account. It asks for permission once.
 
 ```powershell
 .\desktop\install.ps1 -StartWithWindows -RunAsAdmin

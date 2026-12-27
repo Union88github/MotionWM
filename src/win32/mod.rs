@@ -776,6 +776,12 @@ impl Win32Backend {
                 is_popup,
                 is_resizable,
                 process_inaccessible,
+                // A game can lock its process and still let its window move, so ask the window.
+                out_of_reach: if process_inaccessible {
+                    Self::refuses_changes(hwnd)
+                } else {
+                    Self::is_out_of_reach(pid)
+                },
             },
             rect,
             is_minimized: self.is_window_minimized(hwnd),
