@@ -151,6 +151,8 @@ fn default_motion_matches_the_hyprland_preset_curve_and_durations() {
         config.motion.monitor_transfer_ms
     );
     assert_eq!(example.motion.open_ms, config.motion.open_ms);
+    assert_eq!(example.motion.border_ms, config.motion.border_ms);
+    assert_eq!(example.motion.follow_windows, config.motion.follow_windows);
     assert_eq!(
         example.motion.small_adjustment_ms,
         config.motion.small_adjustment_ms

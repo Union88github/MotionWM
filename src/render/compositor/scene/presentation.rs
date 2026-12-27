@@ -68,6 +68,7 @@ impl HybridCompositor {
             self.try_launch_pending(timeline, now_ns);
             self.fill_arrived_edges();
         }
+        self.learn_start(timeline, false);
         let status = timeline.evaluate_frame(now_ns, &mut self.frame_buf);
         let mut dirty = self.show_waiting_frames(now_ns);
 
@@ -124,6 +125,7 @@ impl HybridCompositor {
             let _ = unsafe { self.dev.dcomp.Commit() };
         }
         self.retire_idle_stages(now_ns);
+        self.pool.tidy();
     }
 
     /// Tells tiles that their motion is over. Each one leaves the overlay then, or waits
@@ -310,9 +312,8 @@ impl HybridCompositor {
         self.edge_fills.receive(&self.dev.gpu);
         for w in self.edge_fills.arrived() {
             let size = (w.frame.width, w.frame.height);
-            let Some(fill) = self.edge_fills.find(
-                &self.dev.gpu,
-                &self.dev.dcomp,
+            let Some(fill) = self.edge_fills.find_or_guess(
+                (&self.dev.gpu, &self.dev.dcomp),
                 w.window,
                 w.title,
                 size,
@@ -343,6 +344,7 @@ impl HybridCompositor {
             let _ = unsafe { self.dev.dcomp.Commit() };
         }
         self.retire_idle_stages(now_ns);
+        self.pool.tidy();
     }
 
     fn poll_holds_inner(&mut self, now_ns: u64) -> bool {
@@ -457,6 +459,7 @@ impl HybridCompositor {
         let mut hidden = false;
         let mut revealed: Vec<(u64, WindowId, u32)> = Vec::new();
         for stage in self.stages.iter_mut().filter(|s| s.visible) {
+            dirty |= stage.follow_others(&self.dev.dcomp);
             if stage.zooms(now_ns) || stage.has_active_nodes() {
                 dirty |= stage.follow_finished(&self.dev, self.origin, now_ns);
                 continue;
@@ -489,7 +492,7 @@ impl HybridCompositor {
         if hidden {
             self.retired_handoffs.extend(revealed);
             if !self.is_visible() {
-                self.idle_gpu_trim_due = Some(Instant::now() + Duration::from_secs(8));
+                self.trim_memory_in(Duration::from_secs(8));
             }
         }
     }

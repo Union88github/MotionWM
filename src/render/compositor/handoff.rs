@@ -393,15 +393,14 @@ mod tests {
 
     #[test]
     fn popout_plan_uses_the_slide_deadline_without_wait_or_fade() {
-        let from = Rect::new(119, 32, 1354, 1736);
-        let to = crate::timeline::Pose::exit_popout(from).rect;
+        let place = Rect::new(119, 32, 1354, 1736);
         let plan = HandoffPlan::build(
             TileTransitionShape::PopOut,
             0,
             260 * NS_PER_MS,
             8_333_333,
-            from,
-            to,
+            place,
+            place,
             false,
             false,
             480 * NS_PER_MS,

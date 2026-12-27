@@ -395,20 +395,12 @@ mod direct_composition {
     use std::time::Instant;
 
     #[test]
-    fn popout_scale_maps_the_full_source_to_the_inset_exit_pose() {
-        let source = Rect::new(119, 32, 1354, 1736);
-        let start = Pose::opaque(source);
-        let end = Pose::exit_popout(source);
-        let size = (source.width, source.height);
-        assert_eq!(popout_scale_factors(start.rect, size), (1.0, 1.0));
-        let (sx, sy) = popout_scale_factors(end.rect, size);
-        assert!((sx - end.rect.width as f32 / source.width as f32).abs() < 1e-6);
-        assert!((sy - end.rect.height as f32 / source.height as f32).abs() < 1e-6);
-        assert!(sx > 0.0 && sx < 1.0);
-        assert!(sy > 0.0 && sy < 1.0);
-        assert_eq!(end.alpha, 0);
-        assert!(end.rect.y > source.y);
-        assert!(end.rect.width < source.width && end.rect.height < source.height);
+    fn the_picture_of_a_window_that_leaves_fills_its_tile() {
+        let tile = Rect::new(119, 32, 1354, 1736);
+        assert_eq!(popout_scale_factors(tile, (1354, 1736)), (1.0, 1.0));
+        // Some windows are a little smaller than their tile.
+        let (sx, sy) = popout_scale_factors(tile, (1352, 1735));
+        assert!((sx * 1352.0 - 1354.0).abs() < 1e-3 && (sy * 1735.0 - 1736.0).abs() < 1e-3);
     }
 
     #[test]
@@ -432,10 +424,12 @@ mod direct_composition {
                 dpi: 168,
                 framed: true,
                 rounded: true,
+                small: false,
                 dark: true,
                 active: true,
                 border_bgra: DEFAULT_BACKDROP_BGRA,
                 hdr_page: Some([0; 3]),
+                is_glass: false,
             };
             node.set_frame(&gpu, &device, &mut frame::FrameSkins::default(), look)
                 .unwrap();
@@ -464,7 +458,7 @@ mod direct_composition {
             );
             let timing = timeline.track_resize_timing(node.window).unwrap();
             let begin = win_sched::begin_qpc_at(&device, Instant::now(), 0).unwrap();
-            node.commit_gpu_animations(&device, area, from, to, timing, begin)
+            node.commit_gpu_animations(&device, area, from, to, timing, Begin::At(begin))
                 .unwrap();
 
             // Verify X, Y, width, and height share identical normalized progress at every knot.
@@ -522,7 +516,7 @@ mod direct_composition {
             unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
         let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
         let place = Pose::opaque(Rect::new(0, 0, 700, 848));
-        let gone = Pose::exit_popout(place.rect);
+        let gone = Pose::new(place.rect, 0);
         node.start_pose = place;
         let mut framed = |shape, was_there, end, now_ns| {
             node.shape = shape;
@@ -556,7 +550,7 @@ mod direct_composition {
             from: place.rect,
             to: place.rect,
             timing,
-            begin_qpc: 0,
+            begin: Begin::At(0),
         });
         node.shape = still;
         let now_ns = timing.start_ns + timing.duration_ns / 8;
@@ -638,7 +632,10 @@ mod direct_composition {
                 content != AuthoritativeContent::None
             );
             if content == AuthoritativeContent::CachedDestination {
-                assert!(node.has_validated_source_backing());
+                assert!(matches!(
+                    node.source_backing,
+                    Some(StillSource::GpuSurface(_))
+                ));
                 assert!(matches!(
                     node.detached_source,
                     Some(StillSource::DwmFrozen { .. })
@@ -818,8 +815,8 @@ mod direct_composition {
             let size = (900, 700);
             let margins = fitted::Margins::new(size, 120, None).only(axes);
             let mut parts = Vec::new();
-            FrozenBands::capture(&device, size, margins, known, |part| {
-                parts.push(part);
+            FrozenBands::capture(&device, size, margins, known, |piece| {
+                parts.push(piece.part);
                 Ok((unsafe { device.CreateVisual()? }, SharedThumbHandle(0)))
             })
             .unwrap()
@@ -994,6 +991,45 @@ mod direct_composition {
         assert_eq!(Rc::strong_count(&second), 1);
     }
 
+    /// Films only show it now and then if Windows loses the curve of a tile's edge or border.
+    #[test]
+    fn every_motion_moves_new_objects() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+        let motion = moving(100 * MS);
+        let (from, to) = (Pose::opaque(motion.from), Pose::opaque(motion.to));
+        let area = motion.to;
+        let set_up = |node: &mut WindowNode| {
+            node.shape = TileTransitionShape::Grow {
+                cached_dest: false,
+                is_divider: true,
+            };
+            let source = Some(StillSource::DwmFrozen(FrozenBands::blank(&device)));
+            let content = AuthoritativeContent::SourceSnapshot;
+            let (size, whole) = ((area.width, area.height), motion.from);
+            node.configure_layers(
+                &gpu, &device, content, source, size, 96, 96, false, None, None, None, area, from,
+                to, whole,
+            )
+            .unwrap();
+            (node.clip.clone(), node.place.clone(), node.frame.places())
+        };
+        let first = set_up(&mut node);
+        assert!(set_up(&mut node) == first, "nothing has moved yet");
+        node.commit_gpu_animations(&device, area, from, to, motion.timing, motion.begin)
+            .unwrap();
+        // Also after it has rested.
+        node.reset_to_idle();
+        let second = set_up(&mut node);
+        assert!(second.0 != first.0 && second.1 != first.1);
+        assert!(second.2.iter().zip(&first.2).all(|(new, old)| new != old));
+        assert_eq!(second.2.len(), 8 + 8 + 4);
+    }
+
     /// A tile at rest changes once, even if the app paints its new size in two steps.
     #[test]
     fn a_resting_tile_waits_until_its_app_is_quiet() {
@@ -1067,7 +1103,7 @@ mod direct_composition {
             from,
             to,
             timing: timeline.resize_timing().unwrap(),
-            begin_qpc: 0,
+            begin: Begin::At(0),
         }
     }
 }

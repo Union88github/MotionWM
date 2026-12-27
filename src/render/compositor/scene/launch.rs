@@ -1,6 +1,7 @@
 use super::planning::{ResizeKind, StageLaunch};
 use super::stage::live_thumbnail;
 use super::*;
+use crate::render::compositor::scheduler::win_sched::{Begin, FirstFrame};
 
 fn is_large_chromium_shrink(node: &WindowNode) -> bool {
     let from = node.source_frame;
@@ -22,7 +23,6 @@ fn show_cached_destination(
     origin: Instant,
     (generation, monitor_id, scale): (u64, u32, SnapshotScale),
     node: &mut WindowNode,
-    layout_ns: u64,
     now_ns: u64,
 ) {
     if node.authoritative != AuthoritativeContent::SourceSnapshot
@@ -46,7 +46,7 @@ fn show_cached_destination(
     let size = held.size;
     let title = query_window_title_hash(node.hwnd);
     if node
-        .show_frame(&dev.dcomp, held, true, origin, layout_ns)
+        .show_frame(&dev.dcomp, held, true, origin, node.swap_after_ns)
         .is_ok()
     {
         let looks = (&dev.gpu, &dev.dcomp);
@@ -83,7 +83,7 @@ enum Placement {
     },
 }
 
-/// How long a tile takes. One that fades away without a picture hurries.
+/// How long a tile takes. One that leaves hurries.
 fn tile_timing(timeline: &MotionTimeline, node: &WindowNode, base: SlideTiming) -> SlideTiming {
     let mut timing = timeline.track_resize_timing(node.window).unwrap_or(base);
     if is_dead_popout_node(node) {
@@ -92,8 +92,22 @@ fn tile_timing(timeline: &MotionTimeline, node: &WindowNode, base: SlideTiming) 
     timing
 }
 
+/// A motion that began with its first frame. Nobody has asked yet when that was.
+pub(super) struct Unseen {
+    generation: u64,
+    first: FirstFrame,
+    ahead_ns: u64,
+}
+
 /// One refresh of a 60 Hz display.
-pub(super) const MAX_START_LEAD_NS: u64 = 16_700_000;
+const MAX_START_LEAD_NS: u64 = 16_700_000;
+/// Half of this is the first step of a motion on a display with this refresh rate.
+fn lead_ns(hz: Option<u32>) -> u64 {
+    hz.filter(|&hz| hz > 1).map_or(MAX_START_LEAD_NS, |hz| {
+        (1_000_000_000 / u64::from(hz)).min(MAX_START_LEAD_NS)
+    })
+}
+
 /// How long a motion waits for colors that are still being read.
 const LAUNCH_READ_LIMIT: Duration = Duration::from_millis(6);
 
@@ -136,6 +150,9 @@ impl HybridCompositor {
             let Some(base_timing) = launched.or_else(|| self.launch_tiles(timeline)) else {
                 return Vec::new();
             };
+            self.learn_start(timeline, true);
+            let base_timing = timeline.resize_timing().unwrap_or(base_timing);
+            self.diag.step("moves", base_timing.start_ns);
             (base_timing, Placement::Running)
         } else {
             let base_timing = timeline.resize_timing().expect("checked resize_timing");
@@ -179,20 +196,6 @@ impl HybridCompositor {
                     Placement::Deferred { .. } => 0,
                 };
                 let large_shrink = is_large_chromium_shrink(node);
-                let place = (stage.active_generation, stage.monitor_id, stage.scale);
-                if matches!(placement, Placement::Running) && self.config.gpu_surface_cache {
-                    show_cached_destination(
-                        &self.dev,
-                        &mut self.pool,
-                        &mut self.edge_fills,
-                        &mut self.diag,
-                        self.origin,
-                        place,
-                        node,
-                        layout_ns,
-                        now_ns,
-                    );
-                }
                 let resize = launch.profile(
                     node,
                     ResizeKind::Placement { large_shrink },
@@ -323,36 +326,53 @@ impl HybridCompositor {
 
     /// Commits the animations of every tile on all displays at once.
     fn launch_tiles(&mut self, timeline: &mut MotionTimeline) -> Option<SlideTiming> {
-        let Some((base_timing, begin_qpc)) = self.immediate_timing(timeline) else {
+        let Some((base_timing, begin)) = self.immediate_timing(timeline) else {
             self.use_static_fallback(timeline.generation());
             return None;
         };
         let mut commit_ok = true;
+        let now_ns = self.origin.elapsed().as_nanos() as u64;
         for stage in &mut self.stages {
             if !stage.runs(timeline.generation()) {
                 continue;
             }
             for node in stage.nodes.values_mut().filter(|n| n.sm.is_active()) {
+                let timing = tile_timing(timeline, node, base_timing);
                 commit_ok &= node
                     .commit_gpu_animations(
                         &self.dev.dcomp,
                         stage.area,
                         node.start_pose,
                         node.end_pose,
-                        tile_timing(timeline, node, base_timing),
-                        begin_qpc,
+                        timing,
+                        begin,
                     )
                     .is_ok();
+                // It comes along with the motion. Windows would draw its first frame a little
+                // ahead of the tile now and then if it came later.
+                if self.config.gpu_surface_cache {
+                    node.swap_after_ns = arrival::layout_ns(timing);
+                    show_cached_destination(
+                        &self.dev,
+                        &mut self.pool,
+                        &mut self.edge_fills,
+                        &mut self.diag,
+                        self.origin,
+                        (stage.active_generation, stage.monitor_id, stage.scale),
+                        node,
+                        now_ns,
+                    );
+                }
             }
+            commit_ok &= stage.move_others(&self.dev.dcomp).is_ok();
         }
-        if !commit_ok || unsafe { self.dev.dcomp.Commit() }.is_err() {
+        if !commit_ok || self.commit_start(timeline.generation(), begin).is_err() {
             self.diag.record_device_error();
             self.use_static_fallback(timeline.generation());
             return None;
         }
         timeline.commit_slide_timing(base_timing);
         self.step("committed");
-        self.diag.step("moves", base_timing.start_ns);
         Some(base_timing)
     }
 
@@ -401,42 +421,106 @@ impl HybridCompositor {
         entries
     }
 
-    fn immediate_timing(&mut self, timeline: &mut MotionTimeline) -> Option<(SlideTiming, i64)> {
+    fn immediate_timing(&mut self, timeline: &mut MotionTimeline) -> Option<(SlideTiming, Begin)> {
         // The colors behind the edges are usually known. A first-time read began before
         // DWM brought up the overlay, so it is about to arrive, and it can still do so later.
         self.edge_fills.wait(LAUNCH_READ_LIMIT);
         self.fill_arrived_edges();
         self.edge_fills.expire_at(Instant::now());
-        let now_ns = self.origin.elapsed().as_nanos() as u64;
-        // Setup already spent part of the duration, and the overlay shows up with the
-        // next frame that DWM composes. A fast curve would skip a third of the way by
-        // then, so start the clock with the first frame the user can see. Films at 60 Hz
-        // showed no smoother start with longer waits, only a later one.
-        if timeline.is_fresh_start() && !self.interrupts {
-            let slowest_hz = self
-                .stages
-                .iter()
-                .filter(|s| s.runs(timeline.generation()))
-                .filter_map(|s| s.refresh_hz)
-                .filter(|&hz| hz > 1)
-                .min();
-            let refresh_ns = slowest_hz.map_or(0, |hz| 1_000_000_000 / u64::from(hz));
-            let lead_ns = refresh_ns.min(MAX_START_LEAD_NS);
-            let shown_ns = if self.appears {
-                self.stage_shown_ns.saturating_add(lead_ns)
-            } else {
-                0
-            };
-            // The commit below takes effect with the next frame, half a refresh from now on
-            // average.
-            timeline.start_when_visible(shown_ns.max(now_ns.saturating_add(lead_ns / 2)));
+        let is_fresh = timeline.is_fresh_start() && !self.interrupts;
+        let running = self.stages.iter().filter(|s| s.runs(timeline.generation()));
+        let slowest_hz = running.filter_map(|s| s.refresh_hz).min();
+        if is_fresh {
+            self.start_when_seen(timeline, slowest_hz);
         } else {
             self.continue_from_screen(timeline);
         }
         let base_timing = timeline.resize_timing()?;
-        let begin_qpc =
-            win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, base_timing.start_ns).ok()?;
-        Some((base_timing, begin_qpc))
+        let begin = self.begin_of(base_timing, is_fresh.then_some(slowest_hz))?;
+        Some((base_timing, begin))
+    }
+
+    /// Setup already spent part of the duration, and the overlay shows up with a frame that
+    /// Windows has not begun yet. A fast curve would skip a third of the way by then. So the
+    /// clock starts with the first frame the user can see. This is about when that comes,
+    /// [`Self::learn_start`] knows better later.
+    pub(super) fn start_when_seen(&self, timeline: &mut MotionTimeline, hz: Option<u32>) {
+        let lead_ns = lead_ns(hz);
+        let now_ns = self.origin.elapsed().as_nanos() as u64;
+        let next_ns = win_sched::next_start_ns(&self.dev.dcomp, self.origin);
+        let next_ns = next_ns.unwrap_or(now_ns.saturating_add(lead_ns / 2));
+        let shown_ns = if self.appears {
+            self.stage_shown_ns.saturating_add(lead_ns)
+        } else {
+            0
+        };
+        timeline.start_when_visible(shown_ns.max(next_ns));
+    }
+
+    /// When the curves of a motion begin. A fresh one on a display with this refresh rate
+    /// begins with its first frame, however long that takes, and each time with the same step.
+    pub(super) fn begin_of(
+        &self,
+        timing: SlideTiming,
+        fresh: Option<Option<u32>>,
+    ) -> Option<Begin> {
+        if let Some(hz) = fresh
+            && FirstFrame::last_begun().is_some()
+        {
+            let ahead_ns = (lead_ns(hz) / 2).min(timing.duration_ns / 4);
+            return Some(Begin::FirstFrame { ahead_ns });
+        }
+        let begin_qpc = win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, timing.start_ns);
+        begin_qpc.map(Begin::At).ok()
+    }
+
+    /// Hands in the curves of a motion.
+    pub(super) fn commit_start(&mut self, generation: u64, begin: Begin) -> Result<()> {
+        self.unseen = None;
+        let Begin::FirstFrame { ahead_ns } = begin else {
+            return unsafe { self.dev.dcomp.Commit() };
+        };
+        let first = FirstFrame::of_commit(&self.dev.dcomp)?;
+        self.unseen = first.map(|first| Unseen {
+            generation,
+            first,
+            ahead_ns,
+        });
+        Ok(())
+    }
+
+    /// Windows shows the first frame of a motion when it gets to it, which takes a while if
+    /// the graphics card is busy. The curves begin with that frame, and this sets the clock of
+    /// the motion by it.
+    pub(super) fn learn_start(&mut self, timeline: &mut MotionTimeline, waits: bool) {
+        let ours = |u: &mut Unseen| u.generation == timeline.generation();
+        let Some(unseen) = self.unseen.take_if(ours) else {
+            return;
+        };
+        let shown_qpc = unseen.first.shows_qpc().or_else(|| {
+            let has_begun = waits && unsafe { self.dev.dcomp.WaitForCommitCompletion() }.is_ok();
+            unseen.first.shows_qpc().filter(|_| has_begun)
+        });
+        let seen = shown_qpc.and_then(|qpc| win_sched::before(self.origin, qpc, unseen.ahead_ns));
+        if seen.is_none() && !waits {
+            self.unseen = Some(unseen);
+            return;
+        }
+        // If Windows does not tell, the time that was expected has to do.
+        let expected = || {
+            let start_ns = timeline.start_ns();
+            let begin_qpc = win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, start_ns);
+            Some((start_ns, begin_qpc.ok()?))
+        };
+        let Some((start_ns, begin_qpc)) = seen.or_else(expected) else {
+            return;
+        };
+        timeline.has_begun(start_ns);
+        for stage in &mut self.stages {
+            if stage.active_generation == unseen.generation {
+                stage.have_begun(start_ns, begin_qpc);
+            }
+        }
     }
 
     /// The new motion begins where the old one is in that frame, and Windows gets it with
@@ -477,9 +561,7 @@ impl HybridCompositor {
             self.use_static_fallback(timeline.generation());
             return false;
         };
-        let Ok(begin_qpc) =
-            win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, base_timing.start_ns)
-        else {
+        let Some(begin) = self.begin_of(base_timing, None) else {
             self.use_static_fallback(timeline.generation());
             return false;
         };
@@ -540,7 +622,7 @@ impl HybridCompositor {
                     node.start_pose,
                     node.end_pose,
                     tile_timing,
-                    begin_qpc,
+                    begin,
                 );
                 if applied.is_err() {
                     commit_ok = false;
@@ -571,6 +653,7 @@ impl HybridCompositor {
                     deadline_ns: plan.slide_end_ns,
                 });
             }
+            commit_ok &= stage.move_others(&self.dev.dcomp).is_ok();
             if !commit_ok {
                 break;
             }

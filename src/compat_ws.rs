@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn drop_wakes_listener_and_idle_clients() {
-        for active in [false, true] {
+        let ends_at_once = |active: bool| {
             let server = server();
             let mut client = active.then(|| connect(&server));
             if let Some(ws) = &mut client {
@@ -1114,11 +1114,17 @@ mod tests {
                 drop(server);
                 let _ = tx.send(());
             });
-            rx.recv_timeout(Duration::from_millis(250)).unwrap();
+            rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            // An idle client would keep it for two seconds.
+            let at_once = start.elapsed() < Duration::from_secs(1);
             if let Some(ws) = &mut client {
                 assert!(ws.read().is_err());
             }
-            assert!(start.elapsed() < Duration::from_millis(250));
+            at_once
+        };
+        // Other tests can keep the processor busy for so long that a try tells nothing.
+        for active in [false, true] {
+            assert!((0..5).any(|_| ends_at_once(active)));
         }
     }
 

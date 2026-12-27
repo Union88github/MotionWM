@@ -19,7 +19,7 @@ impl TransitionKind {
     }
 
     const fn duration_for(self, motion: &MotionSection) -> u64 {
-        if !motion.enabled {
+        if !motion.is_on() {
             return 0;
         }
         match self {
@@ -136,30 +136,6 @@ impl Pose {
             target.height.saturating_sub(dy.saturating_mul(2)).max(1),
         );
         Self { rect, alpha: 0 }
-    }
-
-    /// 90% closing pop-out pose with a small downward drift and zero opacity.
-    /// The compositor may skip this track when no validated cached surface exists.
-    #[inline]
-    pub fn exit_popout(source: Rect) -> Self {
-        let inset_x = ((source.width as f64) * 0.05).round() as i32;
-        let inset_y = ((source.height as f64) * 0.05).round() as i32;
-        let drift_y = (source.height / 10).clamp(24, 72);
-        Self {
-            rect: Rect::new(
-                source.x.saturating_add(inset_x),
-                source.y.saturating_add(inset_y).saturating_add(drift_y),
-                source
-                    .width
-                    .saturating_sub(inset_x.saturating_mul(2))
-                    .max(1),
-                source
-                    .height
-                    .saturating_sub(inset_y.saturating_mul(2))
-                    .max(1),
-            ),
-            alpha: 0,
-        }
     }
 
     #[inline]
@@ -322,6 +298,8 @@ struct MotionTrack {
     curve: SlideCurve,
     /// The overlay has a tile for it.
     has_tile: bool,
+    /// It floats above the tiles.
+    is_on_top: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -514,7 +492,7 @@ impl MotionTimeline {
 
     pub(crate) fn duration_ms(&self, kind: TransitionKind, swap: bool) -> u64 {
         if swap
-            && self.motion.enabled
+            && self.motion.is_on()
             && let Some(ms) = self.motion.swap_ms
         {
             return ms;
@@ -570,6 +548,20 @@ impl MotionTimeline {
             self.started_ns = self.started_ns.max(visible_ns);
             self.slide_lead_ns = None;
         }
+    }
+
+    /// The first frame of a fresh motion tells when it has begun.
+    #[cfg(windows)]
+    pub(crate) fn has_begun(&mut self, start_ns: u64) {
+        if self.is_fresh_start() && !self.is_deferred() {
+            self.started_ns = start_ns;
+        }
+    }
+
+    /// When the motion has begun, or will begin.
+    #[cfg(windows)]
+    pub(crate) fn start_ns(&self) -> u64 {
+        self.started_ns
     }
 
     /// Lets a redirected motion begin later, from where it stands on screen.
@@ -665,6 +657,18 @@ impl MotionTimeline {
 
     pub(crate) fn set_home(&mut self, area: Rect) {
         self.home = Some(area);
+    }
+
+    /// Tells which windows of this motion float above the tiles.
+    pub(crate) fn set_on_top(&mut self, floats: impl Fn(WindowId) -> bool) {
+        for track in &mut self.tracks {
+            track.is_on_top = floats(track.window);
+        }
+    }
+
+    pub(crate) fn is_on_top(&self, window: WindowId) -> bool {
+        let mut tracks = self.tracks.iter();
+        tracks.any(|t| t.window == window && t.is_on_top)
     }
 
     /// Where the windows of an unfinished motion are now, and where they are going.
@@ -903,6 +907,7 @@ impl MotionTimeline {
             native_scale: false,
             curve: SlideCurve::Preset(Easing::EaseOut),
             has_tile: false,
+            is_on_top: false,
         }; 32];
         let prev_len = if preserve_prev {
             self.tracks.len().min(prev_tracks.len())
@@ -949,6 +954,7 @@ impl MotionTimeline {
                 native_scale: target.native_scale,
                 curve,
                 has_tile: true,
+                is_on_top: false,
             });
         }
         self.phase = Phase::Running;

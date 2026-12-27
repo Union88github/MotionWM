@@ -499,6 +499,17 @@ impl DisposableSurface {
         let _ = unsafe { ShowWindow(HWND(self.hwnd_raw as *mut _), SW_SHOWNOACTIVATE) };
     }
 
+    /// Shows the window without a change to what lies above and below it.
+    pub fn show_in_place(&self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+        };
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW;
+        let hwnd = HWND(self.hwnd_raw as *mut _);
+        let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, flags) };
+    }
+
     pub fn hide(&self) {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};

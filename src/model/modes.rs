@@ -43,6 +43,12 @@ impl WorkspaceModel {
         }
     }
 
+    /// Whether this window floats above all tiles.
+    pub(crate) fn is_on_top(&self, id: WindowId) -> bool {
+        let mode = self.windows.get(&id).map(|w| w.mode);
+        matches!(mode, Some(WindowMode::Floating { topmost: true, .. }))
+    }
+
     pub(crate) fn accept_float_bounds(&mut self, id: WindowId, bounds: Rect) -> bool {
         let Some(win) = self.windows.get_mut(&id) else {
             return false;

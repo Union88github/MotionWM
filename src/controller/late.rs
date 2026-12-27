@@ -102,11 +102,20 @@ impl<B: PlatformBackend> Controller<B> {
             }
             // Clicks went through it until now, so the desktop can have the keyboard.
             if self.model.focused_window() == Some(window) && self.backend.is_keyboard_lost() {
+                self.stay_below_overlay(fp);
                 let _ = self.backend.focus_window(fp);
             }
         }
         if !shown.is_empty() {
             self.recovery.record_visible_batch(&shown);
+        }
+    }
+
+    /// Windows raises a window that gets the keyboard. If that one is always on top, it would
+    /// lie above the overlay, at its place, while the overlay shows it on its way there.
+    fn stay_below_overlay(&mut self, fp: HandleFingerprint) {
+        if self.has_active_previews() {
+            self.backend.step_down(fp);
         }
     }
 
@@ -119,6 +128,7 @@ impl<B: PlatformBackend> Controller<B> {
         let Some(fp) = self.model.window(window).and_then(|w| w.handle) else {
             return Ok(());
         };
+        self.stay_below_overlay(fp);
         if self.late.contains(window) {
             if self.backend.focus_hidden(fp).is_ok() {
                 return Ok(());

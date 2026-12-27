@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 /// Win32 virtual key codes used by the native keyboard router.
 pub mod vk {
+    pub const LBUTTON: u16 = 0x01;
+    pub const RBUTTON: u16 = 0x02;
     pub const LWIN: u16 = 0x5B;
     pub const RWIN: u16 = 0x5C;
     pub const SHIFT: u16 = 0x10;
@@ -56,6 +58,11 @@ pub mod vk {
     pub const OEM_PLUS: u16 = 0xBB;
     pub const OEM_MINUS: u16 = 0xBD;
 
+    /// Of the mouse.
+    pub(super) fn is_button(key: u16) -> bool {
+        matches!(key, LBUTTON | RBUTTON)
+    }
+
     pub(super) fn is_modifier(key: u16) -> bool {
         matches!(
             key,
@@ -68,6 +75,15 @@ pub mod vk {
 pub struct KeyEvent {
     pub vk: u16,
     pub is_key_down: bool,
+}
+
+/// Somebody holds Win and presses a mouse button on a window, like in Hyprland.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Grab {
+    pub window: isize,
+    pub at: (i32, i32),
+    /// The right button changes the size of the window. The left one takes it along.
+    pub resizes: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -84,6 +100,10 @@ pub enum InputAction {
     Repeat(ManagerCommand),
     /// A key that repeats its command is up again.
     Release,
+    /// The mouse takes hold of a window.
+    Grab(Grab),
+    /// The mouse button of that is up again.
+    LetGo,
     /// Request redraw (Alt + Shift + R).
     Redraw,
     /// Reload TOML configuration (Alt + Shift + O).
@@ -145,6 +165,7 @@ enum KeyState {
     Passed,
     Consumed,
     Resize,
+    Grab,
     WorkspaceDigit,
     PreviousGesture,
 }
@@ -161,6 +182,10 @@ pub struct HotkeyRouter {
     resize_mode: bool,
     resize_step_percent: i32,
     held_direction: Option<(u16, InputAction, Instant)>,
+    /// Whether Win and a mouse button take hold of windows.
+    grabs_windows: bool,
+    /// What the mouse button that goes down next would take hold of.
+    aim: Option<Grab>,
 }
 
 impl Default for HotkeyRouter {
@@ -181,7 +206,43 @@ impl HotkeyRouter {
             resize_mode: false,
             resize_step_percent: resize_step_percent.clamp(1, 25),
             held_direction: None,
+            grabs_windows: true,
+            aim: None,
         }
+    }
+
+    pub fn set_grabs_windows(&mut self, on: bool) {
+        self.grabs_windows = on;
+    }
+
+    pub fn grabs_windows(&self) -> bool {
+        self.grabs_windows
+    }
+
+    /// Whether a mouse button holds a window.
+    pub fn holds_window(&self) -> bool {
+        let is_grab = |&button: &u16| self.keys[usize::from(button)] == KeyState::Grab;
+        [vk::LBUTTON, vk::RBUTTON].iter().any(is_grab)
+    }
+
+    /// Nobody will see the release of the buttons.
+    pub fn forget_buttons(&mut self) {
+        for button in [vk::LBUTTON, vk::RBUTTON] {
+            self.keys[usize::from(button)] = KeyState::Up;
+        }
+    }
+
+    /// Whether the release of this mouse button belongs to MotionWM.
+    pub fn owns_button(&self, button: u16) -> bool {
+        matches!(
+            self.keys[usize::from(button)],
+            KeyState::Grab | KeyState::Consumed
+        )
+    }
+
+    /// A mouse button is a key like all others, but it goes down on a window. Tell that first.
+    pub fn aim_at(&mut self, window: Option<Grab>) {
+        self.aim = window;
     }
 
     pub fn custom_mode_id(&self) -> (bool, Option<usize>) {
@@ -198,9 +259,11 @@ impl HotkeyRouter {
     pub fn reset_modifiers(&mut self) {
         let bindings = std::mem::take(&mut self.bindings);
         let epoch = self.mode_epoch;
+        let grabs_windows = self.grabs_windows;
         *self = Self::new(self.resize_step_percent);
         self.mode_epoch = epoch.wrapping_add(1);
         self.bindings = bindings;
+        self.grabs_windows = grabs_windows;
     }
 
     pub fn win_down(&self) -> bool {
@@ -295,8 +358,8 @@ impl HotkeyRouter {
                 },
                 WinGesture::MaskPending => KeyDecision {
                     action: InputAction::PassThrough,
-                    // The chord mask failed. Queue the retry and release as a
-                    // single ordered batch, passing the real up on failure.
+                    // The chord mask failed, or the mouse holds a window. Queue the retry
+                    // and release as a single ordered batch, passing the real up on failure.
                     mask: StartMask::Release,
                 },
                 _ => pass,
@@ -314,6 +377,7 @@ impl HotkeyRouter {
             self.keys[index] = KeyState::Up;
             return match state {
                 KeyState::Resize => KeyDecision::plain(InputAction::Release),
+                KeyState::Grab => KeyDecision::plain(InputAction::LetGo),
                 KeyState::Consumed | KeyState::WorkspaceDigit | KeyState::PreviousGesture => {
                     KeyDecision::plain(InputAction::Consume)
                 }
@@ -322,6 +386,8 @@ impl HotkeyRouter {
         }
 
         match state {
+            // A button does not repeat. If it goes down again, nobody has seen its release.
+            _ if vk::is_button(ev.vk) => self.keys[index] = KeyState::Up,
             KeyState::Passed => return pass,
             KeyState::Consumed => {
                 // Only OS repeats of the original chord may advance a held direction.
@@ -351,7 +417,7 @@ impl HotkeyRouter {
             {
                 return KeyDecision::plain(InputAction::Consume);
             }
-            KeyState::Up | KeyState::PreviousGesture => {}
+            KeyState::Up | KeyState::PreviousGesture | KeyState::Grab => {}
         }
 
         let action = self.binding(ev.vk);
@@ -366,6 +432,7 @@ impl HotkeyRouter {
         self.keys[index] = match action {
             InputAction::PassThrough => KeyState::Passed,
             InputAction::Command(ManagerCommand::Resize { .. }) => KeyState::Resize,
+            InputAction::Grab(_) => KeyState::Grab,
             InputAction::Command(ManagerCommand::SwitchWorkspace { .. })
                 if self.win_down() && self.is_workspace_digit(ev.vk) =>
             {
@@ -373,7 +440,12 @@ impl HotkeyRouter {
             }
             _ => KeyState::Consumed,
         };
-        if action != InputAction::PassThrough && self.win == WinGesture::Used {
+        if matches!(action, InputAction::Grab(_)) {
+            // Left Win repeats during the drag, because no other key goes down. For Windows, it
+            // would be alone again after each of them. So only its release keeps Start closed.
+            self.win = WinGesture::MaskPending;
+            KeyDecision::plain(action)
+        } else if action != InputAction::PassThrough && self.win == WinGesture::Used {
             self.win = WinGesture::MaskPending;
             KeyDecision {
                 action,
@@ -395,6 +467,15 @@ impl HotkeyRouter {
         let ctrl = held(vk::CTRL) || held(vk::LCTRL) || held(vk::RCTRL);
         if held(vk::RWIN) || vk::is_modifier(key) {
             return InputAction::PassThrough;
+        }
+        if vk::is_button(key) {
+            let is_plain_win = self.win_down() && !shift && !alt && !ctrl;
+            return match self.aim.take() {
+                // One hand is enough. The app must not notice the other button either.
+                _ if self.holds_window() => InputAction::Consume,
+                Some(grab) if is_plain_win && self.grabs_windows => InputAction::Grab(grab),
+                _ => InputAction::PassThrough,
+            };
         }
 
         if let Some(a) = self.configured(key, shift, alt, ctrl) {

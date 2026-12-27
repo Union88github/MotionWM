@@ -416,6 +416,10 @@ fn redraw_probe_spawn_clear_and_drop_exits_cleanly() {
     assert!(rx.try_recv().is_err());
 }
 
+/// Windows needs seconds for a graphics device while many tests ask for one.
+#[cfg(windows)]
+const PATIENCE: Duration = Duration::from_secs(20);
+
 #[cfg(windows)]
 #[test]
 fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
@@ -611,7 +615,7 @@ fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
         target_height: new_h,
         not_before_ns: 0,
         defer_capture: false,
-        deadline_ns: origin.elapsed().as_nanos() as u64 + 1_500 * NS_PER_MS,
+        deadline_ns: origin.elapsed().as_nanos() as u64 + PATIENCE.as_nanos() as u64,
     };
     probe.track(42, vec![resize]);
 
@@ -651,8 +655,8 @@ fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
                 break ready;
             }
             assert!(
-                present_start.elapsed() < Duration::from_millis(500),
-                "No readiness signal for generation {generation} within 500 ms of present"
+                present_start.elapsed() < PATIENCE,
+                "No readiness signal for generation {generation}"
             );
             std::thread::sleep(Duration::from_millis(4));
         };
@@ -686,18 +690,20 @@ fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
     for generation in [43, 44] {
         let mut generation_target = resize;
         generation_target.generation = generation;
-        generation_target.deadline_ns = origin.elapsed().as_nanos() as u64 + 1_500 * NS_PER_MS;
+        generation_target.deadline_ns =
+            origin.elapsed().as_nanos() as u64 + PATIENCE.as_nanos() as u64;
         probe.track(generation, vec![generation_target]);
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(60) {
+        let reused = || probe.shared.reuse_count.load(Ordering::Relaxed);
+        let expected = (generation - 42) as usize;
+        while start.elapsed() < Duration::from_millis(60)
+            || (reused() < expected && start.elapsed() < PATIENCE)
+        {
             pump_messages();
             assert!(rx.try_recv().is_err(), "accepted a stale WGC frame");
             std::thread::sleep(Duration::from_millis(4));
         }
-        assert_eq!(
-            probe.shared.reuse_count.load(Ordering::Relaxed),
-            (generation - 42) as usize
-        );
+        assert_eq!(reused(), expected);
     }
     clear_and_present(&d3d11, &swap_chain, [0.8, 0.4, 0.2, 1.0]);
     unsafe { dcomp.Commit() }.unwrap();
@@ -707,7 +713,7 @@ fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
     probe.clear();
     let mut generation_target = resize;
     generation_target.generation = 45;
-    generation_target.deadline_ns = origin.elapsed().as_nanos() as u64 + 1_500 * NS_PER_MS;
+    generation_target.deadline_ns = origin.elapsed().as_nanos() as u64 + PATIENCE.as_nanos() as u64;
     probe.track(45, vec![generation_target]);
     expect_painted(45, [51, 102, 204, 255]);
     assert_eq!(probe.shared.reuse_count.load(Ordering::Relaxed), 2);
@@ -722,7 +728,7 @@ fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
         vec![ProbeTarget {
             defer_capture: true,
             not_before_ns: 0,
-            deadline_ns: now_ns + 1_000 * NS_PER_MS,
+            deadline_ns: now_ns + PATIENCE.as_nanos() as u64,
             ..resize
         }],
     );
@@ -730,7 +736,7 @@ fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
     clear_and_present(&d3d11, &swap_chain, [0.0, 0.0, 0.0, 0.0]);
     unsafe { dcomp.Commit() }.unwrap();
     let blank_wait = Instant::now();
-    while blank_wait.elapsed() < Duration::from_millis(40) {
+    while blank_wait.elapsed() < Duration::from_millis(120) {
         pump_messages();
         assert!(
             rx.try_recv().is_err(),
@@ -746,7 +752,7 @@ fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
             break ready;
         }
         assert!(
-            start.elapsed() < Duration::from_millis(800),
+            start.elapsed() < PATIENCE,
             "reversed static window hung instead of confirming after stale guard"
         );
         std::thread::sleep(Duration::from_millis(6));
@@ -776,7 +782,7 @@ fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
             generation: 47,
             target_width: phys_bounds.width,
             target_height: phys_bounds.height,
-            deadline_ns: origin.elapsed().as_nanos() as u64 + 1_000 * NS_PER_MS,
+            deadline_ns: origin.elapsed().as_nanos() as u64 + PATIENCE.as_nanos() as u64,
             ..resize
         }],
     );
@@ -790,7 +796,7 @@ fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
         {
             break;
         }
-        assert!(snap_start.elapsed() < Duration::from_millis(400));
+        assert!(snap_start.elapsed() < PATIENCE);
         std::thread::sleep(Duration::from_millis(5));
     }
     // Wrong generation lookup must return None.

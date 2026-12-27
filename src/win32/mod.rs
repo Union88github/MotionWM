@@ -1,9 +1,23 @@
 #[cfg(windows)]
+pub(crate) mod borders;
+#[cfg(windows)]
 mod compatibility;
+#[cfg(windows)]
+pub use compatibility::Band;
 pub mod events;
+#[cfg(windows)]
+pub(crate) mod grip;
 pub mod hooks;
 #[cfg(windows)]
 pub(crate) mod launcher_border;
+#[cfg(windows)]
+pub(crate) mod order;
+#[cfg(windows)]
+pub use order::WindowOrder;
+#[cfg(windows)]
+pub(crate) mod load;
+#[cfg(windows)]
+mod mouse;
 #[cfg(windows)]
 mod previews;
 #[cfg(windows)]
@@ -156,6 +170,9 @@ pub trait PlatformBackend {
     }
     /// Lets Chromium windows paint although other windows cover them, or stops that.
     fn wake_covered(&mut self, _on: bool) {}
+    /// Puts a window that is always on top among the normal ones for a while. Windows raises
+    /// the one that gets the keyboard, and it would go above the overlay.
+    fn step_down(&mut self, _fp: HandleFingerprint) {}
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError>;
     /// Gives the keyboard to a window that this manager has hidden and is about to show.
     fn focus_hidden(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
@@ -178,6 +195,7 @@ pub trait PlatformBackend {
         &mut self,
         _fp: HandleFingerprint,
         _border_hex: Option<&str>,
+        _fade: std::time::Duration,
         _rounded_corners: bool,
     ) -> Result<(), PlatformError> {
         Ok(())
@@ -194,6 +212,7 @@ pub struct Win32Backend {
     preserve_cloak_marker: bool,
     styled: std::collections::HashSet<HandleFingerprint>,
     preview_sign: Option<previews::PreviewSign>,
+    borders: borders::Borders,
     /// Windows that have not answered yet, whether they were asked to show up, and when.
     unanswered: std::collections::HashMap<HandleFingerprint, (bool, std::time::Instant)>,
     /// When the current command began to wait for apps, and how long it has waited.
@@ -218,7 +237,7 @@ const COMMAND_TIME: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[cfg(windows)]
 impl Win32Backend {
-    fn is_topmost(hwnd: isize) -> bool {
+    pub(crate) fn is_topmost(hwnd: isize) -> bool {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_TOPMOST};
         let style = unsafe { GetWindowLongW(HWND(hwnd as *mut _), GWL_EXSTYLE) };
@@ -238,83 +257,6 @@ impl Win32Backend {
             | SWP_NOSENDCHANGING
             | SWP_NOSIZE;
         unsafe { SetWindowPos(HWND(hwnd as *mut _), Some(after), 0, 0, 0, 0, flags) }.is_ok()
-    }
-
-    /// Sorts `windows` the way they lie on screen, the lowest first.
-    pub fn sort_by_depth<T>(windows: &mut [T], hwnd: impl Fn(&T) -> isize) {
-        use windows::Win32::Foundation::{HWND, LPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
-        use windows::core::BOOL;
-
-        unsafe extern "system" fn each(hwnd: HWND, all: LPARAM) -> BOOL {
-            unsafe { &mut *(all.0 as *mut Vec<isize>) }.push(hwnd.0 as isize);
-            true.into()
-        }
-        if windows.len() < 2 {
-            return;
-        }
-        let mut all: Vec<isize> = Vec::with_capacity(512);
-        let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
-        // One that is gone already lies below the others.
-        windows.sort_by_key(|w| {
-            let at = all.iter().position(|&h| h == hwnd(w));
-            std::cmp::Reverse(at.unwrap_or(usize::MAX))
-        });
-    }
-
-    /// Whether the user sees a window on this display that is none of these, for example a
-    /// dialog or a video in the corner. Windows below all of these do not count.
-    pub fn shows_others(area: Rect, these: &[isize]) -> bool {
-        use windows::Win32::Foundation::{HWND, LPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
-        use windows::core::BOOL;
-
-        unsafe extern "system" fn each(hwnd: HWND, all: LPARAM) -> BOOL {
-            unsafe { &mut *(all.0 as *mut Vec<isize>) }.push(hwnd.0 as isize);
-            true.into()
-        }
-        let mut all: Vec<isize> = Vec::with_capacity(512);
-        let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
-        let last = all.iter().rposition(|h| these.contains(h));
-        let front = &all[..last.unwrap_or(all.len())];
-        front
-            .iter()
-            .any(|&h| !these.contains(&h) && Self::is_in_sight(h, area))
-    }
-
-    fn is_in_sight(hwnd: isize, area: Rect) -> bool {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetClassNameW, GetWindowLongW, IsIconic, IsWindowVisible,
-            WS_EX_TRANSPARENT,
-        };
-        /// A hidden taskbar still shows an edge.
-        const EDGE_PX: i32 = 8;
-
-        let h = HWND(hwnd as *mut _);
-        let shows = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
-        // Those that let clicks through are decoration, for example an outline.
-        if !shows
-            || unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT.0 != 0
-            || shell::cloak_state(h).is_ok_and(|state| state != 0)
-            || Self::opacity(hwnd) == 0
-            || Self::current_pid(hwnd) == Some(std::process::id())
-        {
-            return false;
-        }
-        let overlaps = Self::raw_window_rect(hwnd).is_some_and(|r| {
-            let width = r.right().min(area.right()) - r.left().max(area.left());
-            let height = r.bottom().min(area.bottom()) - r.top().max(area.top());
-            width > EDGE_PX && height > EDGE_PX
-        });
-        if !overlaps {
-            return false;
-        }
-        let mut class = [0u16; 64];
-        let len = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
-        let class = String::from_utf16_lossy(&class[..len]);
-        // The desktop, and the shell that stays above the overlay.
-        !["Progman", "WorkerW", "CaelestiaShellWnd"].contains(&class.as_str())
     }
 
     /// Keeps the answer of a window about its smallest size, for the command that opens it.
@@ -430,15 +372,9 @@ impl Win32Backend {
 
     /// A watchdog reveal may overlap an unfinished hide on the UI thread.
     pub(crate) fn for_watchdog() -> Self {
-        Self {
-            shell: None,
-            preserve_cloak_marker: true,
-            styled: Default::default(),
-            preview_sign: None,
-            unanswered: Default::default(),
-            waited: None,
-            minimum_sizes: Default::default(),
-        }
+        let mut backend = Self::new();
+        backend.preserve_cloak_marker = true;
+        backend
     }
 
     /// Waits a moment for an app. Several busy apps in one command share the time.
@@ -502,17 +438,34 @@ impl Win32Backend {
     /// The tabs and the toolbar of a browser are above it. Chromium keeps a window for screen
     /// readers over each page.
     pub fn page_top(hwnd: isize) -> Option<i32> {
-        // Windows moves a window and its page one after the other, and every call can read
-        // the places of the two in between. Such a wrong answer does not come twice in a row.
-        let mut last = Self::read_page_top(hwnd);
-        for _ in 0..4 {
-            let again = Self::read_page_top(hwnd);
-            if again == last {
-                break;
-            }
-            last = again;
-        }
-        last
+        same_twice(|| Self::read_page_top(hwnd))
+    }
+
+    /// How many pixels at its right and its bottom edge a window keeps for its frame. Its
+    /// `border` is there. Windows with a title bar of their own can leave one more pixel, like
+    /// those of Chromium at a scale of 125 %, and it gets the color of the border.
+    pub fn frame_edges(hwnd: isize, border: i32) -> (i32, i32) {
+        // An app can draw below the border as well, and Windows keeps scroll bars outside of
+        // some pages.
+        let gap = |gap: i32| if gap == border + 1 { gap } else { border };
+        let gaps = same_twice(|| Self::read_frame_edges(hwnd));
+        gaps.map_or((border, border), |(right, bottom)| {
+            (gap(right), gap(bottom))
+        })
+    }
+
+    fn read_frame_edges(hwnd: isize) -> Option<(i32, i32)> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO};
+
+        let mut info = WINDOWINFO {
+            cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        let frame = Self::new().extended_frame_bounds(hwnd)?;
+        unsafe { GetWindowInfo(HWND(hwnd as *mut _), &mut info) }.ok()?;
+        let page = info.rcClient;
+        Some((frame.right() - page.right, frame.bottom() - page.bottom))
     }
 
     fn read_page_top(hwnd: isize) -> Option<i32> {
@@ -663,6 +616,7 @@ impl Win32Backend {
         };
 
         self.restore_style(fp);
+        self.borders.forget(fp);
         if !self.is_window_valid(fp) {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
@@ -722,6 +676,19 @@ impl Win32Backend {
                 size_of_val(&disabled) as u32,
             )
         };
+    }
+
+    /// "Animation effects" in the settings of Windows. Many turn them off because moving things
+    /// make them dizzy.
+    pub fn has_animations() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut on = windows::core::BOOL(1);
+        let at = Some((&raw mut on).cast());
+        let _ =
+            unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, at, Default::default()) };
+        on.as_bool()
     }
 
     /// Inspects a single native `HWND` to gather its fingerprint, process/class/title metadata,
@@ -831,6 +798,15 @@ impl Win32Backend {
             )
         };
 
+        // A test only sees its own windows. It must never touch those of whoever works on this PC.
+        #[cfg(test)]
+        handles.retain(|&hwnd| {
+            use windows::Win32::System::Threading::GetCurrentThreadId;
+            use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+            let owner = unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), None) };
+            owner == unsafe { GetCurrentThreadId() }
+        });
+
         let mut out = Vec::with_capacity(handles.len());
         for hwnd in handles {
             if let Some(info) = self.inspect_window(hwnd) {
@@ -873,6 +849,20 @@ impl Drop for ThreadInputAttach {
 }
 
 #[cfg(windows)]
+/// Reads something that changes in several steps, such as the places of a window and of its
+/// page. What it says between two of them does not come twice in a row.
+fn same_twice<T: PartialEq>(read: impl Fn() -> T) -> T {
+    let mut last = read();
+    for _ in 0..4 {
+        let again = read();
+        if again == last {
+            break;
+        }
+        last = again;
+    }
+    last
+}
+
 fn activate_hwnd(hwnd: windows::Win32::Foundation::HWND) -> bool {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1276,6 +1266,10 @@ impl PlatformBackend for Win32Backend {
         }
     }
 
+    fn step_down(&mut self, fp: HandleFingerprint) {
+        self.lower(fp);
+    }
+
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::HWND;
 
@@ -1347,30 +1341,20 @@ impl PlatformBackend for Win32Backend {
         &mut self,
         fp: HandleFingerprint,
         border_hex: Option<&str>,
+        fade: std::time::Duration,
         rounded_corners: bool,
     ) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
-            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+            DWMWCP_ROUND, DwmSetWindowAttribute,
         };
 
         if !self.is_window_valid(fp) {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
         let h = HWND(fp.hwnd as *mut _);
-
-        let colorref = border_hex
-            .and_then(parse_hex_color_colorref)
-            .unwrap_or(DWMWA_COLOR_NONE);
-        let _ = unsafe {
-            DwmSetWindowAttribute(
-                h,
-                DWMWA_BORDER_COLOR,
-                (&colorref as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        };
+        self.set_border(fp, border_hex, fade);
 
         let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = if rounded_corners {
             DWMWCP_ROUND

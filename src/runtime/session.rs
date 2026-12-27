@@ -15,10 +15,13 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         .map_err(|e| format!("single-instance guard: {e}"))?;
 
     let PreparedConfig {
-        config,
+        mut config,
         rules,
         bindings,
     } = load_or_default_config(config_path.as_deref())?;
+    if follow_animation_switch(&mut config, Win32Backend::has_animations()) {
+        println!("Windows has its animations switched off, so nothing moves here either.");
+    }
 
     let display_report =
         inspect_displays(config.gap_config()).map_err(|e| format!("display inspection: {e}"))?;
@@ -38,6 +41,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     let mut backend = Win32Backend::new();
     // Discovery excludes cloaked windows left behind by a crashed process.
     journal.restore_all(&mut backend);
+    backend.restore_left_styles(crate::win32::WindowOrder::now().all());
     let mut controller = Controller::new(model, backend, journal.clone());
     controller.set_motion(config.motion);
 
@@ -65,7 +69,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         let _ = unsafe { PostThreadMessageW(ui_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
     });
     let last_displays = display_report.displays;
-    let mut renderer = ActiveRenderer::new(&last_displays, origin, &config, Arc::clone(&wake_fn));
+    let renderer = ActiveRenderer::new(&last_displays, origin, &config, Arc::clone(&wake_fn));
     let pacer_wake = Arc::clone(&wake_fn);
     let pacer = CompositorPacer::spawn(move |_| {
         let _ = tick_tx.send(());
@@ -84,40 +88,11 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
             &mut disconnected,
         )
     });
-    if let Err(err) = controller.install_desktop(
-        initial,
-        config.motion,
-        origin.elapsed().as_nanos() as u64,
-        restored || !routed.is_empty(),
-    ) {
-        controller.recover_windows();
-        return Err(format!("initial placement failed: {err}"));
+    let bars = Bars::start(&initial, &config, &windows, compat_tx, &wake_fn);
+    if tabs_available(&config, bars.server.as_ref()) {
+        initial.configure_profiles(&config, true);
     }
-    sync_visible_windows(controller.model(), &mut renderer);
-    let initial_highlighted = controller.model().focused_window();
-    apply_all_decorations(
-        &mut controller,
-        &windows.by_hwnd,
-        initial_highlighted,
-        &config,
-    );
-
-    let bars = Bars::start(
-        &mut controller,
-        &config,
-        &windows,
-        initial_highlighted,
-        compat_tx,
-        &wake_fn,
-    );
     let _ipc_thread = spawn_ipc_server(ipc_tx, Arc::clone(&shutdown_flag), Arc::clone(&wake_fn));
-
-    println!(
-        "MotionWM live session active on {} displays ({} managed windows, renderer={}). Press Alt+Shift+Q or run `motionwm stop` to exit.",
-        controller.model().monitor_count(),
-        windows.by_hwnd.len(),
-        renderer.mode().as_str()
-    );
 
     let mut session = LiveSession {
         bars,
@@ -143,6 +118,10 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         wincast_message: None,
         pending_hides: PendingHides::default(),
         openings: Default::default(),
+        floats: Default::default(),
+        edge_drag: None,
+        carried: None,
+        offered: Default::default(),
         desktop: DesktopState {
             displays: last_displays,
             disconnected,
@@ -169,6 +148,17 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         ipc: ipc_rx,
         ticks: tick_rx,
     };
+    if let Err(err) = session.begin(initial, restored || !routed.is_empty()) {
+        session.controller.recover_windows();
+        session.bars.stop();
+        return Err(format!("initial placement failed: {err}"));
+    }
+    println!(
+        "MotionWM live session active on {} displays ({} managed windows, renderer={}). Press Alt+Shift+Q or run `motionwm stop` to exit.",
+        session.controller.model().monitor_count(),
+        session.windows.by_hwnd.len(),
+        session.renderer.mode().as_str()
+    );
     let result = session.run(&inbox, &kb_hook);
     session.shutdown_flag.store(true, Ordering::Release);
     if let Err(err) = &result
@@ -184,18 +174,40 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
 }
 
 impl LiveSession {
+    /// Arranges the windows for the first time. They glide into their tiles.
+    pub(super) fn begin(
+        &mut self,
+        model: WorkspaceModel,
+        focus: bool,
+    ) -> Result<(), ControllerError> {
+        self.install(model, self.origin.elapsed().as_nanos() as u64, focus)?;
+        let highlighted = self.controller.model().focused_window();
+        apply_all_decorations(
+            &mut self.controller,
+            &self.windows.by_hwnd,
+            highlighted,
+            &self.config,
+        );
+        self.tell_bars("workspace_updated");
+        self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+        Ok(())
+    }
+
     fn run(&mut self, inbox: &Inbox, kb_hook: &KeyboardHookGuard) -> Result<(), String> {
         let startup_ms = self.origin.elapsed().as_millis() as u64;
         for &id in self.windows.hwnd_by_win.keys() {
             self.focus.decorations.schedule(id, startup_ms);
         }
-        warm_visible_cache(
-            self.controller.model(),
-            &self.windows.hwnd_by_win,
-            &mut self.renderer,
-            self.origin.elapsed().as_nanos() as u64,
-            Occasion::Idle,
-        );
+        self.check_floats(startup_ms);
+        if !self.renderer.is_visible() {
+            warm_visible_cache(
+                self.controller.model(),
+                &self.windows.hwnd_by_win,
+                &mut self.renderer,
+                self.origin.elapsed().as_nanos() as u64,
+                Occasion::Idle,
+            );
+        }
 
         while !self.shutdown_flag.load(Ordering::Acquire) {
             kb_hook.check_running()?;
@@ -206,6 +218,11 @@ impl LiveSession {
             let keyboard_reload = self.keyboard(&inbox.input, foreground, now_ns);
             let bar_reload = self.bar_commands(&inbox.bar, now_ns);
             self.system_events(&inbox.system, now_ns);
+            if self.edge_drag.is_some() {
+                self.follow_edge(edges::Mouse::now());
+            }
+            self.watch_carried(now_ns);
+            self.offer_windows();
             self.refresh_displays(now_ns);
             let reset_previews =
                 self.process_ipc(&inbox.ipc, keyboard_reload || bar_reload, kb_hook, now_ns);
@@ -213,7 +230,8 @@ impl LiveSession {
             self.controller
                 .show_late_windows(self.origin.elapsed().as_nanos() as u64);
             self.render(&inbox.ticks);
-            self.settle(foreground, mouse_moved, now_ns, kb_hook);
+            let keyboard = || kb_hook.check_running();
+            self.settle(foreground, mouse_moved, now_ns, keyboard);
             self.poll_openings(now_ns);
             self.look_ahead(foreground, mouse_moved, now_ns);
             // Keyboard, window events and compositor ticks wake us immediately.
@@ -252,13 +270,18 @@ impl LiveSession {
             .map_or(wait_ms, |end| {
                 end.saturating_sub(now_wait_ms).min(u64::from(wait_ms)) as u32
             });
-        let wait_ms = self
-            .desktop
-            .refresh_at
-            .filter(|&due| due > now_wait_ms)
-            .map_or(wait_ms, |due| {
-                u64::from(wait_ms).min(due - now_wait_ms) as u32
-            });
+        let moves = self.renderer.is_visible() || self.edge_drag.is_some();
+        let wait_ms = match self.desktop.refresh_at {
+            Some(due) if due > now_wait_ms => u64::from(wait_ms).min(due - now_wait_ms) as u32,
+            Some(_)
+                if self
+                    .desktop
+                    .is_refresh_due(now_wait_ms, self.controller.model(), moves) =>
+            {
+                0
+            }
+            _ => wait_ms,
+        };
         let wait_ms = if self.desktop.pending_reload.is_some() {
             wait_ms.min(25)
         } else {
@@ -270,6 +293,17 @@ impl LiveSession {
         } else {
             self.focus.decorations.wait_ms(now_wait_ms, wait_ms)
         };
+        let wait_ms = if self.controller.backend().has_fading_borders() {
+            wait_ms.min(crate::win32::borders::STEP_MS)
+        } else {
+            wait_ms
+        };
+        let wait_ms = if self.renderer.is_visible() {
+            wait_ms
+        } else {
+            self.floats.wait_ms(now_wait_ms, wait_ms)
+        };
+        let wait_ms = self.edge_wait_ms(wait_ms);
         let hover_wait_eligible = self.focus.hover_dirty && self.can_poll_pointer();
         let wait_ms = if hover_wait_eligible {
             self.focus.hover.wait_ms(now_wait_ms, wait_ms)
@@ -283,15 +317,13 @@ impl LiveSession {
 
     fn shutdown(&mut self, session_path: &Path) {
         // Guaranteed clean teardown: stop pacer, hide overlays, uncloak all hidden windows.
+        self.edge_drag = None;
+        self.carried = None;
         self.pacer.set_active(false);
         self.openings.release(self.controller.backend_mut());
         self.renderer.clear_capture();
         self.renderer.cancel_and_hide();
-        drop(self.bars.server.take());
-        if let Some(mut child) = self.bars.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.bars.stop();
         let saved = Session::capture(
             self.controller.model(),
             &display_keys(&self.desktop.displays),
@@ -337,19 +369,35 @@ fn prefer_interactive_priority() {
 /// only to the first caller that asks.
 static WAS_PRESSED: AtomicBool = AtomicBool::new(false);
 
-/// Whether a button is down. Also remembers a press since the last call, because a tap on
-/// a touchpad can be over within a frame.
-pub(super) fn mouse_pressed() -> bool {
+/// Whether the left and the right button are down. Also remembers a press since the last
+/// call, because a tap on a touchpad can be over within a frame.
+fn mouse_buttons() -> [bool; 2] {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-    // GetAsyncKeyState reports physical buttons even when Windows swaps them.
     let states = [VK_LBUTTON, VK_RBUTTON].map(|b| unsafe { GetAsyncKeyState(b.0.into()) });
     if states.iter().any(|&s| s & 1 != 0) {
         WAS_PRESSED.store(true, Ordering::Relaxed);
     }
-    states.iter().any(|&s| s < 0)
+    states.map(|s| s < 0)
 }
 
-fn pump_win32_messages() {
+/// Whether a button is down.
+pub(super) fn mouse_pressed() -> bool {
+    mouse_buttons().contains(&true)
+}
+
+/// Whether the button is down that moves and resizes windows.
+pub(super) fn is_drag_button_down() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    if crate::win32::hooks::holds_window() {
+        return true;
+    }
+    let [left, right] = mouse_buttons();
+    // `GetAsyncKeyState` reports the buttons of the device, also when Windows swaps them.
+    let are_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    if are_swapped { right } else { left }
+}
+
+pub(super) fn pump_win32_messages() {
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
     };
@@ -406,6 +454,7 @@ fn spawn_emergency_stop_watchdog(
                 thread::sleep(Duration::from_millis(350));
                 let mut backend = Win32Backend::for_watchdog();
                 let _ = journal.restore_snapshot(&mut backend);
+                backend.restore_left_styles(crate::win32::WindowOrder::now().all());
             }
         })
         .ok()?;
@@ -415,7 +464,7 @@ fn spawn_emergency_stop_watchdog(
     })
 }
 
-fn discover_windows(
+pub(super) fn discover_windows(
     controller: &mut Controller<Win32Backend>,
     rules: &RuleEngine,
     primary_idx: usize,
@@ -480,6 +529,8 @@ fn discover_windows(
 /// How often the pictures are taken again while a command key stays down.
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
 const MOST_LOOKS: u32 = 6;
+/// The longest that a motion waits for pictures. Most are there after 40 ms.
+const FIRST_LOOK: Duration = Duration::from_millis(80);
 
 /// Windows rounds the two times differently.
 const KEY_TICK_SPREAD_MS: u32 = 16;
@@ -526,12 +577,20 @@ pub(super) fn warm_visible_cache(
     now_ns: u64,
     occasion: Occasion,
 ) {
-    if !renderer.can_warm_cache() {
-        return;
+    if renderer.can_warm_cache() {
+        let visible = visible_windows(model, hwnd_by_win);
+        renderer.warm_visible_windows(&visible, now_ns, occasion);
     }
+}
+
+/// The windows on screen that a motion can move, with their places in the layout.
+fn visible_windows(
+    model: &WorkspaceModel,
+    hwnd_by_win: &HashMap<WindowId, isize>,
+) -> Vec<(WindowId, isize, Rect)> {
     let mut placements = Vec::with_capacity(16);
     model.collect_visible_placements(&mut placements);
-    let visible: Vec<(WindowId, isize, Rect)> = placements
+    placements
         .into_iter()
         .filter(|p| {
             !matches!(
@@ -544,8 +603,7 @@ pub(super) fn warm_visible_cache(
                 .get(&p.window)
                 .map(|&hwnd| (p.window, hwnd, p.rect))
         })
-        .collect();
-    renderer.warm_visible_windows(&visible, now_ns, occasion);
+        .collect()
 }
 
 impl LiveSession {
@@ -561,6 +619,10 @@ impl LiveSession {
             self.origin.elapsed().as_nanos() as u64,
             Occasion::Idle,
         );
+        // Somebody who holds the key goes on.
+        if crate::win32::hooks::is_command_key_down() {
+            self.get_ready(self.origin.elapsed().as_nanos() as u64);
+        }
     }
 
     /// Gives windows the size of their tiles once all apps have painted the last one, or as
@@ -584,7 +646,7 @@ impl LiveSession {
         }
     }
 
-    fn render(&mut self, tick_rx: &Receiver<()>) {
+    pub(super) fn render(&mut self, tick_rx: &Receiver<()>) {
         let got_ready = self.renderer.drain_capture_events();
         self.place_waiting_windows(false);
         if got_ready
@@ -626,16 +688,20 @@ impl LiveSession {
         }
     }
 
-    fn settle(
+    pub(super) fn settle(
         &mut self,
         foreground: Option<isize>,
         mouse_moved: bool,
         now_ns: u64,
-        kb_hook: &KeyboardHookGuard,
+        keyboard: impl FnOnce() -> Result<(), &'static str>,
     ) {
         let now_ms = now_ns / 1_000_000;
         self.renderer
             .empty_hidden_stages(self.origin.elapsed().as_nanos() as u64);
+        // Nobody sees them fade below the overlay, which has its own borders.
+        let covered = self.renderer.is_visible();
+        self.controller.backend_mut().fade_borders(covered);
+        self.keep_floats_on_top(now_ms);
         // Reassert Electron borders, also below the overlay: its end must not show a
         // border that changes a moment later. The first decoration still happens
         // immediately when focus changes.
@@ -677,7 +743,7 @@ impl LiveSession {
                     }
                     backend.extended_frame_bounds(fp.hwnd)
                 },
-                || kb_hook.check_running(),
+                keyboard,
             );
             for action in &settled {
                 if let crate::controller::SettleAction::RefusedSize { window, observed } = *action {
@@ -696,10 +762,8 @@ impl LiveSession {
                     crate::controller::SettleAction::FloatAdjusted { .. }
                         | crate::controller::SettleAction::LayoutAdjusted { .. }
                 )
-            }) && let Some(ws) = self.bars.server.as_ref()
-            {
-                ws.update_snapshot(build_bar_snapshot(self.controller.model(), &self.windows));
-                ws.publish_event("workspace_updated", json!({}));
+            }) {
+                self.tell_bars("workspace_updated");
             }
             if !self.controller.has_active_previews() && self.renderer.has_post_slide_hold() {
                 let now_ns = self.origin.elapsed().as_nanos() as u64;
@@ -740,7 +804,7 @@ impl LiveSession {
     }
 
     /// A command key went down, so the next key may start a motion. It starts sooner from
-    /// pictures that are ready by then.
+    /// pictures and tiles that are ready by then.
     fn look_ahead(&mut self, foreground: Option<isize>, mouse_moved: bool, now_ns: u64) {
         let seq = crate::win32::hooks::command_key_seq();
         let pressed = std::mem::replace(&mut self.activity.command_key_seq, seq) != seq;
@@ -769,6 +833,7 @@ impl LiveSession {
             now_ns,
             Occasion::CommandAhead,
         );
+        self.get_ready(now_ns);
     }
 
     fn poll_idle(&mut self, foreground: Option<isize>, mouse_moved: bool, now_ns: u64) {
@@ -843,7 +908,110 @@ impl LiveSession {
     }
 }
 
+/// Stands in for windows while they move.
+struct Overlay<'a> {
+    renderer: &'a mut ActiveRenderer,
+    pacer: &'a CompositorPacer,
+    hwnd_by_win: &'a HashMap<WindowId, isize>,
+    now_ns: u64,
+    /// Where a workspace slides.
+    slides_in: Option<Rect>,
+    resizes: bool,
+}
+
+impl Overlay<'_> {
+    fn prepare(
+        self,
+        timeline: &mut MotionTimeline,
+        targets: &[TrackTarget],
+        kind: TransitionKind,
+        focused: Option<WindowId>,
+    ) {
+        // Wait for the compositor concurrently with visual setup.
+        if !matches!(self.renderer.mode(), crate::config::RendererMode::Native) {
+            self.pacer.set_active(true);
+        }
+        let is_ready = self.renderer.prepare_transition(
+            timeline,
+            self.now_ns,
+            self.slides_in,
+            targets,
+            self.hwnd_by_win,
+            focused,
+            kind,
+            self.resizes,
+        );
+        if !is_ready {
+            timeline.cancel();
+        }
+    }
+}
+
 impl LiveSession {
+    /// Lets the windows glide to the places that they have in another model of the desktop.
+    /// Takes pictures of all windows that are about to move, if no key has announced that.
+    /// Without them, Windows has to freeze one window after the other first, and the motion
+    /// begins late and with a leap. Returns the time.
+    fn look_first(&mut self, model: &WorkspaceModel) -> u64 {
+        let now_ns = || self.origin.elapsed().as_nanos() as u64;
+        if self.renderer.can_warm_cache() {
+            let visible = visible_windows(model, &self.windows.hwnd_by_win);
+            let ahead = Occasion::CommandAhead;
+            self.renderer
+                .warm_visible_windows(&visible, now_ns(), ahead);
+            let begun = Instant::now();
+            while self.renderer.lacks_pictures(&visible) && begun.elapsed() < FIRST_LOOK {
+                thread::sleep(Duration::from_millis(1));
+                self.renderer.drain_capture_events();
+            }
+        }
+        now_ns()
+    }
+
+    pub(super) fn install(
+        &mut self,
+        model: WorkspaceModel,
+        now_ns: u64,
+        focus: bool,
+    ) -> Result<(), ControllerError> {
+        let now_ns = self.look_first(&model).max(now_ns);
+        let overlay = Overlay {
+            renderer: &mut self.renderer,
+            pacer: &self.pacer,
+            hwnd_by_win: &self.windows.hwnd_by_win,
+            now_ns,
+            slides_in: None,
+            resizes: false,
+        };
+        let placement = self.desktop.install(
+            &mut self.controller,
+            model,
+            self.config.motion,
+            now_ns,
+            focus,
+            |timeline, targets, kind, focused| overlay.prepare(timeline, targets, kind, focused),
+        );
+        match placement {
+            Ok(transition) => {
+                self.finish_placement(false, &transition, None);
+                Ok(())
+            }
+            Err(err) => {
+                self.stop_motion();
+                sync_visible_windows(self.controller.model(), &mut self.renderer);
+                Err(err)
+            }
+        }
+    }
+
+    /// Shows the windows themselves at once.
+    pub(super) fn stop_motion(&mut self) {
+        self.renderer.cancel_and_hide();
+        self.controller.cancel_previews();
+        self.pacer.set_active(false);
+        self.renderer.clear_capture();
+    }
+
     pub(super) fn execute_and_animate(&mut self, command: ManagerCommand, now_ns: u64) -> bool {
         let background_route = matches!(command, ManagerCommand::RouteWindow { handle, .. }
             if self.controller.backend().foreground_hwnd() != Some(handle.hwnd));
@@ -876,6 +1044,14 @@ impl LiveSession {
             }
             return true;
         }
+        let ends_pause =
+            matches!(command, ManagerCommand::TogglePause) && self.controller.model().is_paused();
+        let now_ns = if ends_pause {
+            let model = self.controller.model().clone();
+            self.look_first(&model).max(now_ns)
+        } else {
+            now_ns
+        };
         self.activity.took_over = false;
         self.activity.mouse_was_down = mouse_pressed();
         WAS_PRESSED.store(false, Ordering::Relaxed);
@@ -893,7 +1069,11 @@ impl LiveSession {
                 }
             });
         }
-        if matches!(command, ManagerCommand::Resize { .. }) {
+        let resizes = matches!(
+            command,
+            ManagerCommand::Resize { .. } | ManagerCommand::DragEdges { .. }
+        );
+        if resizes {
             // A key that stays down brings sizes faster than apps can paint them.
             let now_ns = self.origin.elapsed().as_nanos() as u64;
             let busy = self.renderer.busy_windows(now_ns);
@@ -904,36 +1084,24 @@ impl LiveSession {
         }
         let previous_layout = active_layout(self.controller.model());
         let dragged = self.controller.model().dragging_window();
+        let overlay = Overlay {
+            renderer: &mut self.renderer,
+            pacer: &self.pacer,
+            hwnd_by_win: &self.windows.hwnd_by_win,
+            now_ns,
+            slides_in: workspace_area,
+            resizes,
+        };
         let result = self.controller.execute_with_intent(
             intent,
             now_ns,
-            |timeline, targets, kind, focused_window| {
-                // Wait for the compositor concurrently with visual setup.
-                if !matches!(self.renderer.mode(), crate::config::RendererMode::Native) {
-                    self.pacer.set_active(true);
-                }
-                if !self.renderer.prepare_transition(
-                    timeline,
-                    now_ns,
-                    workspace_area,
-                    targets,
-                    &self.windows.hwnd_by_win,
-                    focused_window,
-                    kind,
-                    matches!(command, ManagerCommand::Resize { .. }),
-                ) {
-                    timeline.cancel();
-                }
-            },
+            |timeline, targets, kind, focused| overlay.prepare(timeline, targets, kind, focused),
         );
         let transition = match result {
             Ok(transition) => transition,
             Err(err) => {
                 eprintln!("MotionWM command failed: {err}");
-                self.renderer.cancel_and_hide();
-                self.controller.cancel_previews();
-                self.pacer.set_active(false);
-                self.renderer.clear_capture();
+                self.stop_motion();
                 if let Some(prev_hov) = prev_hovered {
                     let focused = self.controller.model().focused_window();
                     let highlighted = self
@@ -952,7 +1120,8 @@ impl LiveSession {
             }
         };
 
-        self.finish_placement(command, &transition, workspace_area);
+        let was_paused = matches!(command, ManagerCommand::TogglePause);
+        self.finish_placement(was_paused, &transition, workspace_area);
         self.decorate_transition(command, &transition, prev_hovered, now_ns / 1_000_000);
         self.publish_transition(
             command,
@@ -972,6 +1141,7 @@ impl LiveSession {
             ));
         }
         self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+        self.check_floats(now_ns / 1_000_000);
         if matches!(command, ManagerCommand::TogglePause) && !self.controller.model().is_paused() {
             self.manage_new_windows(now_ns);
         }
@@ -980,7 +1150,7 @@ impl LiveSession {
 
     fn finish_placement(
         &mut self,
-        command: ManagerCommand,
+        was_paused: bool,
         transition: &crate::model::ModelTransition,
         workspace_area: Option<Rect>,
     ) {
@@ -997,7 +1167,7 @@ impl LiveSession {
             .collect();
         // remove_source already evicts closed/minimized windows. Keep the
         // survivors' WGC sessions available for the resize immediately below.
-        if matches!(command, ManagerCommand::TogglePause) {
+        if was_paused {
             self.renderer.clear_capture();
         } else if !hidden_windows.is_empty() {
             self.renderer.evict_hidden_windows(&hidden_windows);

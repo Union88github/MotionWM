@@ -240,6 +240,18 @@ impl WindowStateMachine {
         }
     }
 
+    /// A motion begins with the first frame that Windows shows of it.
+    pub fn has_begun(&mut self, start_ns: u64, end_ns: u64) {
+        if let WindowCompositorState::Compositing {
+            started_ns,
+            deadline_ns,
+            ..
+        } = &mut self.state
+        {
+            (*started_ns, *deadline_ns) = (start_ns, end_ns);
+        }
+    }
+
     /// Applies one event deterministically and returns the required compositor action.
     pub fn apply(&mut self, event: NodeEvent) -> NodeAction {
         match event {

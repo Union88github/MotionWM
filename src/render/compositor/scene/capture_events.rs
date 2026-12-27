@@ -2,7 +2,7 @@ use super::presentation::{RevealSource, queue_native_reveal};
 use super::stage::live_thumbnail;
 use super::*;
 use crate::render::compositor::diagnostics::RejectReason;
-use crate::render::compositor::validation::SafeEdgeBands;
+use crate::render::compositor::validation::{SafeEdgeBands, shows_through};
 
 struct CaptureNode<'a> {
     node: &'a mut WindowNode,
@@ -39,7 +39,7 @@ pub(super) fn learn_and_fill(
         }
     }
     if confirmed || (larger && !known) {
-        fills.send(&dev.gpu, &frame.texture, from);
+        fills.send(&dev.gpu, (&frame.texture, frame.page_alpha), from);
     }
 }
 
@@ -58,6 +58,7 @@ fn captured_edges(
         dpi,
         axes: (true, true),
         bars: true,
+        is_new: false,
     }
 }
 
@@ -214,7 +215,7 @@ impl HybridCompositor {
                     .is_some_and(|s| frame.capture_scale == s.scale)
                 && owner.is_none_or(|(generation, _)| frame.generation == generation)
         });
-        let target = stage.and_then(|stage| {
+        let mut target = stage.and_then(|stage| {
             let (generation, window) = owner?;
             stage.capture_node(
                 monitor_id,
@@ -223,6 +224,16 @@ impl HybridCompositor {
                 matches!(event, CaptureEvent::ReadinessRevoked { .. }),
             )
         });
+        if let Some(frame) = captured {
+            self.pool
+                .note_opaque(frame.window, frame.is_opaque, frame.page_alpha);
+            if let Some(CaptureNode { node, .. }) = &mut target {
+                node.page_alpha = frame.page_alpha;
+                if shows_through(frame.page_alpha) {
+                    let _ = node.cut_shadow(&self.dev.gpu, &self.dev.dcomp, &mut self.frame_skins);
+                }
+            }
+        }
         // Rejected textures do not suppress event diagnostics or readiness metadata.
         match event {
             CaptureEvent::FrameRejected {
@@ -326,9 +337,7 @@ impl HybridCompositor {
                         &self.dev.gpu,
                         &self.dev.dcomp,
                         n.end_pose.rect,
-                        &frame.texture,
-                        frame.width,
-                        frame.height,
+                        frame.upload(),
                     ) {
                         surf.set_layout(frame.layout.clone());
                         prov_tex_size = (frame.width as i32, frame.height as i32);
@@ -554,9 +563,7 @@ impl HybridCompositor {
                     scale,
                     raw_bounds,
                     ext,
-                    &frame.texture,
-                    frame.width,
-                    frame.height,
+                    frame.upload(),
                     frame.frame_qpc_100ns,
                     min_gen,
                     dominant_bg_bgra,
@@ -570,9 +577,10 @@ impl HybridCompositor {
                     picture.set_layout(frame.layout.clone());
                     let size = (frame.width as i32, frame.height as i32);
                     let from = captured_edges(window, hwnd, title_hash, size, dpi_x);
-                    self.edge_fills.send(&self.dev.gpu, &frame.texture, from);
+                    let picture = (&frame.texture, frame.page_alpha);
+                    self.edge_fills.send(&self.dev.gpu, picture, from);
                     let _ = unsafe { self.dev.dcomp.Commit() };
-                    self.idle_gpu_trim_due = Some(Instant::now() + Duration::from_secs(5));
+                    self.trim_memory_in(Duration::from_secs(5));
                 }
                 self.diag.update_resources(self.pool.stats().total_bytes, 0);
             }
@@ -650,9 +658,7 @@ impl HybridCompositor {
                         scale,
                         raw_bounds,
                         end_rect,
-                        &frame.texture,
-                        frame.width,
-                        frame.height,
+                        frame.upload(),
                         frame.frame_qpc_100ns,
                         generation,
                         dominant_bg_bgra,
@@ -706,9 +712,7 @@ impl HybridCompositor {
                         &self.dev.gpu,
                         &self.dev.dcomp,
                         n.end_pose.rect,
-                        &frame.texture,
-                        frame.width,
-                        frame.height,
+                        frame.upload(),
                     ) {
                         Ok(surf) => {
                             surf.set_layout(frame.layout.clone());

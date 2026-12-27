@@ -2,6 +2,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -126,10 +127,16 @@ impl RendererMode {
 #[serde(default, deny_unknown_fields)]
 pub struct MotionSection {
     pub enabled: bool,
+    /// Nothing moves while "Animation effects" is off in the settings of Windows.
+    pub follow_windows: bool,
+    /// It is off right now, and that counts. Not in the file.
+    #[serde(skip)]
+    pub windows_stands_still: bool,
     pub renderer: Option<RendererMode>,
     pub compositor_slides: bool,
     pub gpu_surface_cache: bool,
-    pub gpu_memory_budget_mb: u32,
+    /// For pictures of windows. Omit for 1 % of the memory of the PC, from 64 to 160 MB.
+    pub gpu_memory_budget_mb: Option<u32>,
     pub max_cached_surfaces: usize,
     pub max_variants_per_window: usize,
     pub capture_retention_ms: u64,
@@ -145,15 +152,19 @@ pub struct MotionSection {
     pub reflow_or_swap_ms: u64,
     /// Same-size swaps only. Omit to inherit reflow_or_swap_ms.
     pub swap_ms: Option<u64>,
+    /// How long the border of a window takes to its new color when the focus moves on.
+    pub border_ms: u64,
 }
 
 impl MotionSection {
     pub const DEFAULT: Self = Self {
         enabled: true,
+        follow_windows: true,
+        windows_stands_still: false,
         renderer: None,
         compositor_slides: false,
         gpu_surface_cache: true,
-        gpu_memory_budget_mb: 160,
+        gpu_memory_budget_mb: None,
         max_cached_surfaces: 20,
         max_variants_per_window: 6,
         capture_retention_ms: 3_000,
@@ -170,12 +181,18 @@ impl MotionSection {
         small_adjustment_ms: 75,
         reflow_or_swap_ms: 180,
         swap_ms: None,
+        border_ms: 250,
     };
+
+    /// Whether windows move at all, or jump to their places.
+    pub const fn is_on(&self) -> bool {
+        self.enabled && !self.windows_stands_still
+    }
 
     /// Resolves the active renderer preserving backward compatibility for
     /// existing configs that omit `renderer`.
     pub const fn effective_renderer(&self) -> RendererMode {
-        if !self.enabled {
+        if !self.is_on() {
             return RendererMode::Native;
         }
         match self.renderer {
@@ -190,9 +207,17 @@ impl MotionSection {
         }
     }
 
+    /// How long a border fades. It does not without animations.
+    pub const fn border_fade(&self) -> Duration {
+        match self.effective_renderer() {
+            RendererMode::Native => Duration::ZERO,
+            RendererMode::Legacy | RendererMode::Hybrid => Duration::from_millis(self.border_ms),
+        }
+    }
+
     /// True when DirectComposition compositor-clock timing should be used.
     pub const fn uses_compositor_slides(&self) -> bool {
-        if !self.enabled {
+        if !self.is_on() {
             return false;
         }
         match self.renderer {
@@ -217,6 +242,9 @@ pub struct InputSection {
     pub route_launcher_to_cursor_monitor: bool,
     #[serde(default = "default_resize_step")]
     pub resize_step_percent: i32,
+    /// Win and a mouse button move and resize windows from anywhere inside them.
+    #[serde(default = "default_true")]
+    pub drag_with_win: bool,
 }
 
 fn default_wincast_msg() -> String {
@@ -233,6 +261,7 @@ impl Default for InputSection {
             bare_win_message: default_wincast_msg(),
             route_launcher_to_cursor_monitor: true,
             resize_step_percent: default_resize_step(),
+            drag_with_win: true,
         }
     }
 }
@@ -563,10 +592,11 @@ impl MotionConfig {
                 )));
             }
         }
-        if !(16..=1024).contains(&self.motion.gpu_memory_budget_mb) {
+        if let Some(mb) = self.motion.gpu_memory_budget_mb
+            && !(16..=1024).contains(&mb)
+        {
             return Err(ConfigError::Validation(format!(
-                "motion.gpu_memory_budget_mb must be in 16..=1024 (got {})",
-                self.motion.gpu_memory_budget_mb
+                "motion.gpu_memory_budget_mb must be in 16..=1024 (got {mb})"
             )));
         }
         if !(2..=64).contains(&self.motion.max_cached_surfaces) {
@@ -595,6 +625,7 @@ impl MotionConfig {
             ("small_adjustment_ms", self.motion.small_adjustment_ms),
             ("reflow_or_swap_ms", self.motion.reflow_or_swap_ms),
             ("swap_ms", self.motion.swap_ms.unwrap_or_default()),
+            ("border_ms", self.motion.border_ms),
         ] {
             if ms > 2_000 {
                 return Err(ConfigError::Validation(format!(

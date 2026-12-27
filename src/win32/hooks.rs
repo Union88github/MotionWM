@@ -1,6 +1,6 @@
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, MutexGuard};
 #[cfg(windows)]
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -9,7 +9,7 @@ use std::{
 
 use crate::commands::ManagerCommand;
 use crate::input::{
-    HotkeyRouter, InputAction, KeyDecision, KeyEvent, KeyboardInput, StartMask, vk,
+    Grab, HotkeyRouter, InputAction, KeyDecision, KeyEvent, KeyboardInput, StartMask, vk,
 };
 
 // Only the first quick chord may use an unconfirmed Win press for actions
@@ -30,9 +30,29 @@ struct HookState {
     win: LeftWin,
     ui_thread: u32,
     workspace_keys_queued: u64,
+    /// Win and a mouse button take hold of these.
+    windows: Vec<isize>,
 }
 
 static KEYBOARD_STATE: Mutex<Option<HookState>> = Mutex::new(None);
+static HOLDS_WINDOW: AtomicBool = AtomicBool::new(false);
+
+/// Whether the user holds a window with Win and a mouse button. Windows does not know about
+/// the button, because no app is supposed to see it.
+pub fn holds_window() -> bool {
+    HOLDS_WINDOW.load(Ordering::Acquire)
+}
+
+/// Nobody will see the release of the button.
+pub fn forget_buttons() {
+    HOLDS_WINDOW.store(false, Ordering::Release);
+    if let Ok(mut guard) = KEYBOARD_STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        state.router.forget_buttons();
+    }
+}
+
 static PASSED_APP_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic sequence incremented on every non-hotkey keystroke passed through to the app.
@@ -59,12 +79,20 @@ pub fn command_key_seq() -> u64 {
     COMMAND_KEY_SEQ.load(Ordering::Relaxed)
 }
 
+#[cfg(all(windows, test))]
+pub(crate) fn hold_window() {
+    HOLDS_WINDOW.store(true, Ordering::Release);
+}
+
 #[cfg(windows)]
 const MASK_KEY: u16 = 0xE8; // Unassigned VK. Suppress the Start menu without invoking a command.
 #[cfg(windows)]
 const MASK_TAG: usize = 0x4D574D4B;
 #[cfg(windows)]
 const RELEASE_TAG: usize = 0x4D575755;
+/// Tests press the keys of the user with it.
+#[cfg(all(windows, test))]
+pub(crate) const TEST_TAG: usize = 0x4D575454;
 
 /// A lone Left Win tap belongs to the launcher. Without one, it opens Start as usual.
 fn start_mask(decision: KeyDecision, has_launcher: impl Fn() -> bool) -> StartMask {
@@ -209,12 +237,83 @@ impl HookState {
         }
         self.router.route_input(ev)
     }
+
+    /// Whether the next click could take hold of a window.
+    fn wants_mouse(&self, now: u32, is_down: impl Fn(u16) -> bool) -> bool {
+        // Windows notes the key only after the hook, and nobody may have seen its release.
+        let is_new = |(time, down)| down && now.wrapping_sub(time) <= WIN_SNAPSHOT_GRACE_MS;
+        [vk::LBUTTON, vk::RBUTTON]
+            .iter()
+            .any(|&button| self.router.owns_button(button))
+            || (self.router.win_down()
+                && self.router.grabs_windows()
+                && (self.win.last_hook.is_some_and(is_new) || is_down(vk::LWIN)))
+    }
+}
+
+/// Which window a mouse button takes hold of: one that has a place on the desktop, or a
+/// dialog of one.
+#[cfg(windows)]
+fn window_to_grab(windows: &[isize], (x, y): (i32, i32)) -> Option<isize> {
+    use super::Win32Backend;
+    let hwnd = Win32Backend::window_at_point(x, y)?;
+    let is_dialog = || {
+        Win32Backend::window_has_caption(hwnd) && windows.contains(&Win32Backend::root_owner(hwnd))
+    };
+    (windows.contains(&hwnd) || is_dialog()).then_some(hwnd)
+}
+
+/// A mouse button went down or up while the user holds Win or a window. Returns whether it
+/// belongs to MotionWM, so that nobody else hears of it.
+#[cfg(windows)]
+pub(super) fn route_button(ev: KeyEvent, at: (i32, i32), time: u32) -> bool {
+    let Ok(mut guard) = KEYBOARD_STATE.lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    if !ev.is_key_down {
+        if !state.router.owns_button(ev.vk) {
+            return false;
+        }
+    } else if !state.router.holds_window() {
+        let Some(window) = window_to_grab(&state.windows, at) else {
+            return false;
+        };
+        let resizes = ev.vk == vk::RBUTTON;
+        let grab = Grab {
+            window,
+            at,
+            resizes,
+        };
+        state.router.aim_at(Some(grab));
+    }
+    let answer = state.route_physical(ev, time, is_key_physically_down);
+    HOLDS_WINDOW.store(state.router.holds_window(), Ordering::Release);
+    let is_ours = pass_on(guard, answer, false);
+    if is_ours {
+        // This is no click into an app.
+        COMMAND_KEY_TIME.store(time, Ordering::Relaxed);
+    }
+    is_ours
+}
+
+/// Whether the hook for the mouse has something to do.
+#[cfg(windows)]
+fn wants_mouse() -> bool {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    KEYBOARD_STATE.lock().is_ok_and(|state| {
+        let now = unsafe { GetTickCount() };
+        let state = state.as_ref();
+        state.is_some_and(|s| s.wants_mouse(now, is_key_physically_down))
+    })
 }
 
 #[cfg(windows)]
 fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
+    #[cfg(test)]
+    let injected = injected && tag != TEST_TAG;
     if injected && tag != RELEASE_TAG {
         return false;
     }
@@ -227,7 +326,6 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
     if injected {
         return state.suppress_replacement(ev);
     }
-    let ui_thread = state.ui_thread;
     let old_mode = state.router.custom_mode_id();
     let (decision, input) = state.route_physical(ev, time, is_key_physically_down);
     if decision.is_app_key_press(ev) {
@@ -243,6 +341,23 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
         COMMAND_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
         wake = true;
     }
+    pass_on(guard, (decision, input), wake)
+}
+
+/// Hands a command to the session and keeps Start closed if the shortcut is ours. Returns
+/// whether Windows must not see the key.
+#[cfg(windows)]
+fn pass_on(
+    mut guard: MutexGuard<'_, Option<HookState>>,
+    (decision, input): (KeyDecision, Option<KeyboardInput>),
+    mut wake: bool,
+) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let ui_thread = state.ui_thread;
     if let Some(input) = input {
         let switch = matches!(
             input.single_command(),
@@ -326,6 +441,8 @@ impl KeyboardStop {
                 }
                 unsafe { DispatchMessageW(&msg) };
             }
+            // The hook for the keys runs while this thread looks for messages.
+            super::mouse::listen(wants_mouse());
         }
     }
 }
@@ -359,6 +476,7 @@ impl KeyboardHookGuard {
                     ui_thread,
                     win: LeftWin::default(),
                     workspace_keys_queued: 0,
+                    windows: Vec::new(),
                 };
                 if let Err(err) = Self::run(state, &ready, &worker_stop) {
                     let _ = ready.send(Err(err));
@@ -431,6 +549,8 @@ impl KeyboardHookGuard {
         if let Ok(mut guard) = KEYBOARD_STATE.lock() {
             *guard = None;
         }
+        HOLDS_WINDOW.store(false, Ordering::Release);
+        super::mouse::listen(false);
         let _ = unsafe { UnhookWindowsHookEx(hook) };
         if let Err(err) = outcome {
             eprintln!("{err}");
@@ -444,6 +564,15 @@ impl KeyboardHookGuard {
             .ok()
             .and_then(|state| state.as_ref().map(|s| s.workspace_keys_queued))
             .unwrap_or_default()
+    }
+
+    /// Tells which windows Win and a mouse button take hold of.
+    pub(crate) fn offer_windows(windows: Vec<isize>) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.windows = windows;
+        }
     }
 
     pub fn finish_mode(change: crate::input::ModeChange) {
@@ -531,7 +660,116 @@ mod tests {
             win: LeftWin::default(),
             ui_thread: 0,
             workspace_keys_queued: 0,
+            windows: Vec::new(),
         }
+    }
+
+    const SOME_WINDOW: Grab = Grab {
+        window: 7,
+        at: (40, 50),
+        resizes: false,
+    };
+
+    /// What becomes of a button that goes down above a window.
+    fn click(state: &mut HookState, button: u16, time: u32) -> KeyDecision {
+        state.router.aim_at(Some(Grab {
+            resizes: button == vk::RBUTTON,
+            ..SOME_WINDOW
+        }));
+        let has_win = state.router.win_down();
+        let is_down = |key| has_win && key == vk::LWIN;
+        let (decision, _) = state.route_physical(down(button), time, is_down);
+        decision
+    }
+
+    #[test]
+    fn win_and_a_mouse_button_take_hold_of_a_window_and_start_stays_closed() {
+        for button in [vk::LBUTTON, vk::RBUTTON] {
+            let mut state = hook();
+            state.route_physical(down(vk::LWIN), 100, |_| false);
+            let press = click(&mut state, button, 140);
+            let resizes = button == vk::RBUTTON;
+            let grab = Grab {
+                resizes,
+                ..SOME_WINDOW
+            };
+            assert_eq!(press.action, InputAction::Grab(grab));
+            assert!(press.consume(false) && state.router.holds_window());
+
+            // One hand is enough, and no app hears of the other one.
+            let other = vk::LBUTTON + vk::RBUTTON - button;
+            assert_eq!(click(&mut state, other, 160).action, InputAction::Consume);
+            let (release, _) = state.route_physical(up(other), 170, |_| false);
+            assert_eq!(release.action, InputAction::Consume);
+
+            // The user lets go of Win first. It has repeated until now.
+            for time in [600, 633, 666] {
+                let (repeat, _) = state.route_physical(down(vk::LWIN), time, |_| true);
+                assert_eq!(repeat.action, InputAction::PassThrough);
+            }
+            let (win, _) = state.route_physical(up(vk::LWIN), 700, |_| false);
+            assert_eq!(win.action, InputAction::PassThrough);
+            assert_eq!(win.mask, StartMask::Release);
+            assert!(win.consume(true) && !win.consume(false));
+            assert!(state.wants_mouse(5_000, |_| false));
+            let (release, input) = state.route_physical(up(button), 5_000, |_| false);
+            assert_eq!(release.action, InputAction::LetGo);
+            assert!(release.consume(false) && input.is_some());
+            assert!(!state.router.holds_window() && !state.wants_mouse(5_001, |_| false));
+
+            // Now it is a click like all others.
+            assert_eq!(
+                click(&mut state, button, 5_100).action,
+                InputAction::PassThrough
+            );
+        }
+    }
+
+    #[test]
+    fn other_clicks_stay_with_the_app() {
+        for modifier in [vk::LSHIFT, vk::LCTRL, vk::LALT] {
+            let mut state = hook();
+            state.route_physical(down(vk::LWIN), 100, |_| false);
+            state.route_physical(down(modifier), 110, |_| false);
+            let is_down = |key| key == modifier || key == vk::LWIN;
+            state.router.aim_at(Some(SOME_WINDOW));
+            let (press, _) = state.route_physical(down(vk::LBUTTON), 140, is_down);
+            assert!(!press.consume(true), "with {modifier}");
+            assert!(!state.router.owns_button(vk::LBUTTON));
+        }
+        let mut state = hook();
+        state.router.set_grabs_windows(false);
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        assert!(!state.wants_mouse(110, |_| true), "it is switched off");
+        assert!(!click(&mut state, vk::LBUTTON, 140).consume(true));
+    }
+
+    #[test]
+    fn a_press_is_a_new_one_if_nobody_has_seen_the_last_release() {
+        for forgets in [true, false] {
+            let mut state = hook();
+            state.route_physical(down(vk::LWIN), 100, |_| false);
+            click(&mut state, vk::LBUTTON, 140);
+            if forgets {
+                state.router.forget_buttons();
+                assert!(!state.wants_mouse(9_000, |_| false));
+            }
+            let press = click(&mut state, vk::LBUTTON, 9_100);
+            assert!(matches!(press.action, InputAction::Grab(_)));
+        }
+    }
+
+    #[test]
+    fn the_mouse_is_heard_only_while_win_is_down() {
+        let mut state = hook();
+        assert!(!state.wants_mouse(90, |_| false));
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        // Windows notes the key a moment later.
+        assert!(state.wants_mouse(101, |_| false));
+        assert!(state.wants_mouse(9_000, |key| key == vk::LWIN));
+        assert!(!state.wants_mouse(9_000, |_| false), "a missed release");
+        state.route_physical(up(vk::LWIN), 9_100, |_| false);
+        assert!(!state.wants_mouse(9_101, |_| true));
     }
 
     #[test]

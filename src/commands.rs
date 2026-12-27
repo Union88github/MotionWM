@@ -106,10 +106,19 @@ pub enum ManagerCommand {
         x: i32,
         y: i32,
     },
+    /// The user drags one side of a tile, or two at a corner. Each goes to a place on the
+    /// desktop, and the neighbors behind it follow.
+    DragEdges {
+        window: WindowId,
+        edges: DraggedEdges,
+    },
     RemoveMonitor {
         monitor: usize,
     },
 }
+
+/// Up to one side for each axis, and where it goes.
+pub type DraggedEdges = [Option<(Direction, i32)>; 2];
 
 impl ManagerCommand {
     pub(crate) fn scroll_step(self, model: &WorkspaceModel) -> Option<(usize, i32)> {
@@ -344,6 +353,14 @@ impl CommandDispatcher {
                     if !model.is_paused() && before.iter().any(|tile| tile.window == window) {
                         model.drop_tile(window, x, y)?;
                     }
+                }
+            }
+            ManagerCommand::DragEdges { window, edges } => {
+                if model.dragging_window() == Some(window) {
+                    model.end_user_drag();
+                }
+                for (side, to) in edges.into_iter().flatten() {
+                    model.drag_edge(window, side, to);
                 }
             }
             ManagerCommand::RemoveMonitor { monitor } => {

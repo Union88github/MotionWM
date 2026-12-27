@@ -65,13 +65,19 @@ const CORNER_LOGICAL_PX: i32 = 8;
 const SAMPLES: usize = 80;
 /// Holds the round corner of a window at any scale up to 300 %, and a bit more.
 const CORNER_PX: i32 = 32;
+/// The pieces of a page that are looked at, for each axis, if another window covers a part.
+const GLIMPSES: i32 = 6;
+const GLIMPSE_LOGICAL_PX: i32 = 16;
+/// The shadow of another window darkens what is closer.
+const SHADOW_LOGICAL_PX: i32 = 24;
 /// What one more read of the screen costs, as the number of pixels that take as long:
 /// every read waits for DWM once.
 const READ_COST_PX: i64 = 900_000;
 /// Scatters the samples of a longer row, so they cannot fall in step with text.
 const SCATTER: usize = 7919;
 
-/// A pixel in the format of its image, zero-extended to eight bytes.
+/// A pixel in the format of its image, zero-extended to eight bytes. Its alpha only counts in
+/// a window that something shows through. All others have solid ones.
 pub(in crate::render::compositor) type Pixel = u64;
 
 /// Row-major pixels of a strip. `wide` pixels are four half floats (scRGB),
@@ -166,9 +172,18 @@ fn scaled(logical: i32, dpi: u32) -> i32 {
 }
 
 impl EdgeFill {
+    /// Whether nothing shows through any of its colors.
+    fn is_solid(&self) -> bool {
+        let mut colors = self.right.iter().chain(&self.bottom);
+        colors.all(|&px| px == solid(px, self.wide))
+    }
+
+    /// `frame` are the pixels at the right and the bottom edge that belong to the frame of
+    /// the window.
     pub fn from_strips(
         size: (i32, i32),
         dpi: u32,
+        frame: (i32, i32),
         right: Option<&Strip>,
         bottom: Option<&Strip>,
     ) -> Self {
@@ -198,7 +213,7 @@ impl EdgeFill {
         let mut rows = right.map_or_else(Vec::new, |s| beside(s, scroll, padding));
         let bars = right.and_then(|s| {
             let low = last_strip(&rows, wide, dpi)?;
-            let bar = scroll_bar(s, page_of(s, low), scroll, dpi);
+            let bar = scroll_bar(s, page_of(s, low), scroll, dpi).max(frame.0);
             // The gap opens right beside the bar. A page can end there with its padding, in
             // another color than the column before it. A faint thumb changes the color where
             // the page does not.
@@ -215,7 +230,8 @@ impl EdgeFill {
             let low = low.filter(|&low| is_status_bar(low, page, s, bottom, dpi));
             Some(EdgeBars {
                 right: bar,
-                bottom: low.unwrap_or(border_px(dpi)),
+                bottom: low.unwrap_or(frame.1),
+                frame,
                 caption: None,
             })
         });
@@ -246,6 +262,65 @@ impl EdgeFill {
             bars,
         }
     }
+}
+
+/// The colors of a window that others cover in part: one for its title bar, and one for its
+/// page. `is_seen` tells whether the user sees a place in the window, and `at` its color.
+fn glimpse(
+    (width, height): (i32, i32),
+    dpi: u32,
+    is_seen: impl Fn(i32, i32) -> bool,
+    at: impl Fn(i32, i32) -> Pixel,
+) -> Option<EdgeFill> {
+    let side = scaled(GLIMPSE_LOGICAL_PX, dpi).min(width).min(height);
+    let far = scaled(SHADOW_LOGICAL_PX, dpi);
+    let inside = |at: i32, len: i32| at.clamp(len.min(4) / 2, len - 1 - len.min(4) / 2);
+    let is_free = |x: i32, y: i32| {
+        let around = [
+            (-far, -far),
+            (side + far, -far),
+            (-far, side + far),
+            (side + far, side + far),
+        ];
+        let mut around = around.iter();
+        around.all(|&(dx, dy)| is_seen(inside(x + dx, width), inside(y + dy, height)))
+    };
+    let pieces = |rows: std::ops::Range<i32>, lines: i32| {
+        let place =
+            |i: i32, pieces: i32, room: i32| (room - side).max(0) * (2 * i + 1) / (2 * pieces);
+        let places = (0..lines * GLIMPSES).map(move |i| {
+            let x = place(i % GLIMPSES, GLIMPSES, width);
+            (
+                x,
+                rows.start + place(i / GLIMPSES, lines, rows.end - rows.start),
+            )
+        });
+        places.filter(|&(x, y)| is_free(x, y)).collect::<Vec<_>>()
+    };
+    let color = |pieces: &[(i32, i32)]| {
+        let mut votes: Vec<_> = pieces
+            .iter()
+            .flat_map(|&(x, y)| (0..side * side).map(move |i| (x + i % side, y + i / side)))
+            .map(|(x, y)| at(x, y))
+            .map(|px| (key(px, false), px))
+            .collect();
+        most_common(&mut votes).map(|(px, _)| px)
+    };
+    let caption = scaled(CAPTION_LOGICAL_PX, dpi).min(height / 3);
+    let page = color(&pieces(caption..height, GLIMPSES))?;
+    let titles = pieces(0..caption, 1);
+    let title = color(&titles).unwrap_or(page);
+    // Few title bars are as high as the highest ones.
+    let end_of = |&(x, _): &(i32, i32)| (0..caption).rfind(|&y| similar(at(x, y), title, false));
+    let end = titles.iter().filter_map(end_of).max().unwrap_or(caption);
+    let row = |y: i32| if y <= end { title } else { page };
+    Some(EdgeFill {
+        size: (width, height),
+        wide: false,
+        right: (0..height).map(row).collect(),
+        bottom: vec![page; width as usize],
+        bars: None,
+    })
 }
 
 /// How often the color changes along an edge.
@@ -576,6 +651,15 @@ fn channels(px: Pixel, wide: bool) -> [f32; 3] {
     }
 }
 
+/// The same color with nothing that shows through.
+fn solid(px: Pixel, wide: bool) -> Pixel {
+    if wide {
+        px & 0xffff_ffff_ffff | 0x3c00 << 48
+    } else {
+        px | 0xff00_0000
+    }
+}
+
 /// How bright a color is, as light from 0 to 1. `white` is as bright as white in half floats.
 pub(in crate::render::compositor) fn light(px: Pixel, wide: bool, white: f32) -> f32 {
     let [r, g, b] = channels(px, wide).map(|v| match (wide, v / 255.0) {
@@ -664,9 +748,11 @@ pub(super) use active::*;
 mod active {
     use super::*;
     use crate::layout::WindowId;
+    use crate::render::compositor::validation::shows_through;
     use crate::render::compositor::window_node::fitted::SeenBars;
     use crate::render::compositor::window_node::frame::Corner;
     use crate::render::d3d11::D3d11Context;
+    use crate::timeline::intersect_rect;
     use crate::win32::Win32Backend;
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -678,12 +764,12 @@ mod active {
         D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::DirectComposition::{
-        IDCompositionDesktopDevice, IDCompositionSurface,
+        IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionSurfaceFactory,
     };
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-        DXGI_SAMPLE_DESC,
+        DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
     use windows::Win32::Graphics::Gdi::{
@@ -772,7 +858,7 @@ mod active {
         }
 
         /// `None` while the GPU still works on it.
-        fn receive(&self, gpu: &D3d11Context) -> Option<Result<Strip>> {
+        fn receive(&self, gpu: &D3d11Context, page_alpha: u8) -> Option<Result<Strip>> {
             let _guard = gpu.lock_context();
             let context = gpu.immediate_context();
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -796,11 +882,14 @@ mod active {
                         px.extend_from_slice(std::slice::from_raw_parts(line.cast(), width));
                     } else {
                         let line = std::slice::from_raw_parts(line.cast::<u32>(), width);
-                        px.extend(line.iter().map(|&p| Pixel::from(p | 0xff00_0000)));
+                        px.extend(line.iter().map(|&p| Pixel::from(p)));
                     }
                 }
             }
             unsafe { context.Unmap(&self.staging, 0) };
+            if !shows_through(page_alpha) {
+                px.iter_mut().for_each(|px| *px = solid(*px, self.wide));
+            }
             Some(Ok(Strip {
                 width,
                 height,
@@ -813,6 +902,7 @@ mod active {
     /// Both edges and the caption buttons of a captured window on their way from the GPU.
     struct SentEdges {
         from: Wanted,
+        page_alpha: u8,
         strips: [SentStrip; 3],
         read: [Option<Strip>; 3],
     }
@@ -831,13 +921,23 @@ mod active {
     impl FillSurfaces {
         fn new(
             gpu: &D3d11Context,
-            device: &IDCompositionDesktopDevice,
+            factory: &IDCompositionSurfaceFactory,
             fill: &EdgeFill,
         ) -> Result<Self> {
-            let surface = |px: &[Pixel], width: usize, height: usize| {
-                (!px.is_empty())
-                    .then(|| color_surface(gpu, device, px, fill.wide, width as u32, height as u32))
-                    .transpose()
+            let format = pixel_format(fill.wide);
+            let alpha_mode = if fill.is_solid() {
+                DXGI_ALPHA_MODE_IGNORE
+            } else {
+                DXGI_ALPHA_MODE_PREMULTIPLIED
+            };
+            let surface = |px: &[Pixel], width: usize, height: usize| -> Result<_> {
+                if px.is_empty() {
+                    return Ok(None);
+                }
+                let (w, h) = (width as u32, height as u32);
+                let surface = unsafe { factory.CreateSurface(w, h, format, alpha_mode)? };
+                paint_colors(gpu, &surface, px, fill.wide, w)?;
+                Ok(Some(surface))
             };
             Ok(Self {
                 right: surface(&fill.right, 1, fill.right.len())?,
@@ -846,25 +946,28 @@ mod active {
         }
     }
 
-    pub(in crate::render::compositor) fn color_surface(
+    fn pixel_format(wide: bool) -> DXGI_FORMAT {
+        if wide {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        }
+    }
+
+    /// Paints a surface of the matching [`pixel_format`] with rows of `width` pixels.
+    pub(in crate::render::compositor) fn paint_colors(
         gpu: &D3d11Context,
-        device: &IDCompositionDesktopDevice,
+        surface: &IDCompositionSurface,
         px: &[Pixel],
         wide: bool,
         width: u32,
-        height: u32,
-    ) -> Result<IDCompositionSurface> {
-        let (format, size) = if wide {
-            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8)
-        } else {
-            (DXGI_FORMAT_B8G8R8A8_UNORM, 4)
-        };
+    ) -> Result<()> {
+        let size = if wide { 8 } else { 4 };
+        let height = px.len() as u32 / width;
         let bytes: Vec<u8> = px
             .iter()
             .flat_map(|p| p.to_le_bytes().into_iter().take(size as usize))
             .collect();
-        let surface =
-            unsafe { device.CreateSurface(width, height, format, DXGI_ALPHA_MODE_PREMULTIPLIED)? };
         let _guard = gpu.lock_context();
         let mut at = POINT::default();
         unsafe {
@@ -885,9 +988,8 @@ mod active {
                 width * size,
                 0,
             );
-            surface.EndDraw()?;
+            surface.EndDraw()
         }
-        Ok(surface)
     }
 
     struct Known {
@@ -918,11 +1020,24 @@ mod active {
         pub axes: (bool, bool),
         /// Whether the scroll bar and the status bar matter too.
         pub bars: bool,
+        /// Nothing is known yet, so the part that others do not cover is better than nothing.
+        pub is_new: bool,
     }
 
-    /// The edges of the requested windows and when the screen was read.
-    /// The last part is empty if something covered the window's corner.
-    type Reading = (Instant, Vec<(Wanted, EdgeFill, Option<Corner>)>);
+    impl Wanted {
+        fn frame_edges(&self) -> (i32, i32) {
+            Win32Backend::frame_edges(self.hwnd, border_px(self.dpi))
+        }
+    }
+
+    /// What was on the screen.
+    struct Reading {
+        taken: Instant,
+        /// The last part is empty if something covered the window's corner.
+        edges: Vec<(Wanted, EdgeFill, Option<Corner>)>,
+        /// The windows that others cover in part.
+        glimpses: Vec<(Wanted, EdgeFill)>,
+    }
 
     /// A corner that could not be read this often is left alone.
     const CORNER_TRIES: u32 = 4;
@@ -932,6 +1047,8 @@ mod active {
     #[derive(Default)]
     pub(in crate::render::compositor) struct EdgeFills {
         known: HashMap<WindowId, Vec<Known>>,
+        /// The rest of the windows, as far as somebody could see them.
+        glimpses: HashMap<WindowId, EdgeFill>,
         bars: HashMap<WindowId, SeenBars>,
         /// The corner of a window and the scale the window had then.
         /// For every scale that the window has been seen at.
@@ -944,6 +1061,19 @@ mod active {
         /// The windows no longer look like themselves on screen after this time.
         usable_until: Option<Instant>,
         landed: Vec<Wanted>,
+        /// Makes the surfaces, see [`Self::free_memory`].
+        factory: Option<IDCompositionSurfaceFactory>,
+    }
+
+    fn factory_in<'a>(
+        slot: &'a mut Option<IDCompositionSurfaceFactory>,
+        gpu: &D3d11Context,
+        device: &IDCompositionDesktopDevice,
+    ) -> Result<&'a IDCompositionSurfaceFactory> {
+        if slot.is_none() {
+            *slot = Some(unsafe { device.CreateSurfaceFactory(gpu.dxgi_device())? });
+        }
+        slot.as_ref().ok_or_else(|| E_FAIL.into())
     }
 
     impl EdgeFills {
@@ -951,6 +1081,7 @@ mod active {
             if let Some(bars) = fill.bars {
                 self.bars.entry(window).or_default().learn(fill.size, bars);
             }
+            self.glimpses.remove(&window);
             let sizes = self.known.entry(window).or_default();
             let same = |k: &Known| k.fill.size == fill.size && k.title == title;
             let old = sizes.iter().position(same).map(|i| sizes.remove(i));
@@ -977,6 +1108,7 @@ mod active {
 
         pub fn remove(&mut self, window: WindowId) {
             self.known.remove(&window);
+            self.glimpses.remove(&window);
             self.bars.remove(&window);
             self.corners.retain(|&(w, _), _| w != window);
             self.corner_tries.retain(|&(w, _), _| w != window);
@@ -987,6 +1119,10 @@ mod active {
 
         pub fn bars(&self, window: WindowId) -> Option<&SeenBars> {
             self.bars.get(&window)
+        }
+
+        pub fn is_new(&self, window: WindowId) -> bool {
+            !self.known.contains_key(&window) && !self.glimpses.contains_key(&window)
         }
 
         /// Whether a resting window should be looked at. Asks a few times at most.
@@ -1038,9 +1174,30 @@ mod active {
         /// Surfaces belong to a graphics device, and frames to a display's scale.
         pub fn clear(&mut self) {
             self.known.clear();
+            self.glimpses.clear();
             self.sent.clear();
             self.corners.clear();
             self.corner_tries.clear();
+            self.factory = None;
+        }
+
+        /// Saves the next motion 0.6 ms.
+        pub fn prepare(
+            &mut self,
+            gpu: &D3d11Context,
+            device: &IDCompositionDesktopDevice,
+        ) -> Result<()> {
+            factory_in(&mut self.factory, gpu, device).map(|_| ())
+        }
+
+        /// DirectComposition puts edges of about the same length next to each other into a
+        /// texture of 4 to 11 MB, and keeps all of these as long as their factory lives. The
+        /// colors stay here, so new surfaces take no time.
+        pub fn free_memory(&mut self) {
+            for known in self.known.values_mut().flatten() {
+                known.surfaces = None;
+            }
+            self.factory = None;
         }
 
         pub fn knows(&self, w: &Wanted) -> bool {
@@ -1052,7 +1209,14 @@ mod active {
         /// The screen shows a see-through window mixed with what lies below it. Colors that
         /// a capture brought, even of another size, come closer.
         pub fn prefers_guess(&self, w: &Wanted) -> bool {
-            self.known.contains_key(&w.window) && Win32Backend::opacity(w.hwnd) < 255
+            self.shows_through(w.window)
+                || self.known.contains_key(&w.window) && Win32Backend::opacity(w.hwnd) < 255
+        }
+
+        /// Whether one sees what lies behind the page, as far as a capture has told.
+        pub fn shows_through(&self, window: WindowId) -> bool {
+            let mut sizes = self.known.get(&window).into_iter().flatten();
+            sizes.any(|k| !k.fill.is_solid())
         }
 
         /// Colors for an image of `size` that cover the given axes.
@@ -1071,7 +1235,9 @@ mod active {
                 .iter_mut()
                 .rfind(|k| k.covers(title, size, axes))?;
             if known.surfaces.is_none() {
-                known.surfaces = Some(Rc::new(FillSurfaces::new(gpu, device, &known.fill).ok()?));
+                let factory = factory_in(&mut self.factory, gpu, device).ok()?;
+                let surfaces = FillSurfaces::new(gpu, factory, &known.fill).ok()?;
+                known.surfaces = Some(Rc::new(surfaces));
             }
             known.surfaces.clone()
         }
@@ -1093,23 +1259,31 @@ mod active {
             }
             let fits =
                 |f: &EdgeFill| !(across && f.right.is_empty() || down && f.bottom.is_empty());
-            let known = self.known.get(&window)?.iter().rfind(|k| fits(&k.fill))?;
+            let known = self.known.get(&window);
+            let known = known.and_then(|k| k.iter().map(|k| &k.fill).rfind(|f| fits(f)));
+            let known = known.or_else(|| self.glimpses.get(&window))?;
             let sized = |colors: &[Pixel], len: i32| match colors {
                 [] => Vec::new(),
                 _ => resample(colors, len.max(1) as usize),
             };
             let fill = EdgeFill {
                 size,
-                right: sized(&known.fill.right, size.1),
-                bottom: sized(&known.fill.bottom, size.0),
-                ..known.fill.clone()
+                right: sized(&known.right, size.1),
+                bottom: sized(&known.bottom, size.0),
+                ..known.clone()
             };
-            FillSurfaces::new(gpu, device, &fill).ok().map(Rc::new)
+            let factory = factory_in(&mut self.factory, gpu, device).ok()?;
+            FillSurfaces::new(gpu, factory, &fill).ok().map(Rc::new)
         }
 
         /// Reads the edges of a captured window without waiting for the GPU, which can be
         /// busy with the app. [`Self::receive`] learns them.
-        pub fn send(&mut self, gpu: &D3d11Context, texture: &ID3D11Texture2D, from: Wanted) {
+        pub fn send(
+            &mut self,
+            gpu: &D3d11Context,
+            (texture, page_alpha): (&ID3D11Texture2D, u8),
+            from: Wanted,
+        ) {
             self.sent.retain(|s| s.from.window != from.window);
             if self.sent.len() >= MOST_SENT {
                 self.sent.remove(0);
@@ -1122,6 +1296,7 @@ mod active {
             {
                 self.sent.push(SentEdges {
                     from,
+                    page_alpha,
                     strips: [right, bottom, buttons],
                     read: [None, None, None],
                 });
@@ -1134,7 +1309,7 @@ mod active {
                 let mut failed = false;
                 for (strip, read) in edges.strips.iter().zip(&mut edges.read) {
                     if read.is_none()
-                        && let Some(result) = strip.receive(gpu)
+                        && let Some(result) = strip.receive(gpu, edges.page_alpha)
                     {
                         failed |= result.is_err();
                         *read = result.ok();
@@ -1143,7 +1318,13 @@ mod active {
                 if let [Some(right), Some(bottom), Some(buttons)] = &edges.read {
                     let from = edges.from;
                     let size = (from.frame.width, from.frame.height);
-                    let mut fill = EdgeFill::from_strips(size, from.dpi, Some(right), Some(bottom));
+                    let mut fill = EdgeFill::from_strips(
+                        size,
+                        from.dpi,
+                        from.frame_edges(),
+                        Some(right),
+                        Some(bottom),
+                    );
                     if let Some(bars) = &mut fill.bars {
                         bars.caption = caption_buttons(buttons, from.dpi);
                     }
@@ -1203,11 +1384,17 @@ mod active {
             self.usable_until = Some(at);
         }
 
-        fn keep(&mut self, (taken, batch): Reading) {
-            if self.usable_until.is_some_and(|until| taken > until) {
+        fn keep(&mut self, reading: Reading) {
+            if self.usable_until.is_some_and(|until| reading.taken > until) {
                 return;
             }
-            for (wanted, fill, frame) in batch {
+            for (wanted, fill) in reading.glimpses {
+                if !self.known.contains_key(&wanted.window) {
+                    self.glimpses.insert(wanted.window, fill);
+                    self.landed.push(wanted);
+                }
+            }
+            for (wanted, fill, frame) in reading.edges {
                 // Nobody would ever forget what is learned about a closed window.
                 if Win32Backend::current_pid(wanted.hwnd).is_none() {
                     continue;
@@ -1230,9 +1417,11 @@ mod active {
         let on_screen = |part: (i32, i32, i32, i32), frame: Rect| {
             Rect::new(frame.x + part.0, frame.y + part.1, part.2, part.3)
         };
-        let jobs: Vec<_> = wanted
-            .iter()
-            .filter(|w| is_readable(w))
+        let shown = wanted.iter().filter(|w| !is_protected(w));
+        let (free, mut covered): (Vec<&Wanted>, Vec<&Wanted>) = shown.partition(|w| is_free(w));
+        covered.retain(|w| w.is_new);
+        let jobs: Vec<_> = free
+            .into_iter()
             .map(|w| {
                 let size = (w.frame.width, w.frame.height);
                 let [right, bottom] = strips(size, w.dpi);
@@ -1250,25 +1439,39 @@ mod active {
             .iter()
             .flat_map(|(_, r, b, corner)| [*r, *b, *corner])
             .flatten()
+            .chain(covered.iter().map(|w| w.frame))
             .collect();
         let areas = merge_reads(parts);
-        let Some(screens) = areas
-            .iter()
-            .map(|&area| read_screen_area(area))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return (Instant::now(), Vec::new());
-        };
+        let screens = areas.iter().map(|&area| read_screen_area(area));
+        let screens = screens.collect::<Option<Vec<_>>>();
         let taken = Instant::now();
-        let crop = |part: Rect| {
-            let holds = |all: &Rect| {
-                all.left() <= part.left()
-                    && all.top() <= part.top()
-                    && all.right() >= part.right()
-                    && all.bottom() >= part.bottom()
+        let Some(screens) = screens else {
+            return Reading {
+                taken,
+                edges: Vec::new(),
+                glimpses: Vec::new(),
             };
+        };
+        let screen_of = |part: Rect| {
+            let holds = |all: &Rect| intersect_rect(*all, part) == Some(part);
             let at = areas.iter().position(holds).expect("every part is read");
-            let (all, screen) = (areas[at], &screens[at]);
+            (areas[at], &screens[at])
+        };
+        let glimpses = covered.into_iter().filter_map(|w| {
+            let (all, screen) = screen_of(w.frame);
+            let (left, top) = (w.frame.x, w.frame.y);
+            let is_seen =
+                |x: i32, y: i32| Win32Backend::window_at_point(left + x, top + y) == Some(w.hwnd);
+            let at = |x: i32, y: i32| {
+                let row = (top + y - all.y) as usize * all.width as usize;
+                Pixel::from(screen[row + (left + x - all.x) as usize] | 0xff00_0000)
+            };
+            let fill = glimpse((w.frame.width, w.frame.height), w.dpi, is_seen, at)?;
+            Some((*w, fill))
+        });
+        let glimpses = glimpses.collect();
+        let crop = |part: Rect| {
+            let (all, screen) = screen_of(part);
             let (x, y) = ((part.x - all.x) as usize, (part.y - all.y) as usize);
             let (w, h) = (part.width as usize, part.height as usize);
             Strip {
@@ -1281,19 +1484,29 @@ mod active {
                     .collect(),
             }
         };
-        let fills = jobs
+        let edges = jobs
             .into_iter()
             .map(|(w, right, bottom, corner)| {
                 let (right, bottom) = (right.map(crop), bottom.map(crop));
                 let size = (w.frame.width, w.frame.height);
-                let fill = EdgeFill::from_strips(size, w.dpi, right.as_ref(), bottom.as_ref());
+                let fill = EdgeFill::from_strips(
+                    size,
+                    w.dpi,
+                    w.frame_edges(),
+                    right.as_ref(),
+                    bottom.as_ref(),
+                );
                 let frame = corner
                     .filter(|_| is_corner_free(w))
                     .map(|corner| Corner::from_run(border_start(&crop(corner))));
                 (*w, fill, frame)
             })
             .collect();
-        (taken, fills)
+        Reading {
+            taken,
+            edges,
+            glimpses,
+        }
     }
 
     /// Where the solid run of the top border starts, on a picture of the top left corner.
@@ -1320,16 +1533,20 @@ mod active {
         })
     }
 
-    /// Protected windows read as black, and a covered window shows its cover.
-    fn is_readable(w: &Wanted) -> bool {
+    /// Protected windows read as black.
+    fn is_protected(w: &Wanted) -> bool {
         let mut affinity = WDA_NONE.0;
         let _ = unsafe { GetWindowDisplayAffinity(HWND(w.hwnd as *mut _), &mut affinity) };
+        affinity != WDA_NONE.0
+    }
+
+    /// A covered window shows its cover.
+    fn is_free(w: &Wanted) -> bool {
         let x = w.frame.right() - (w.frame.width / 8).max(1);
-        affinity == WDA_NONE.0
-            && [1, 2, 3].iter().all(|i| {
-                let y = w.frame.y + w.frame.height * i / 4;
-                Win32Backend::window_at_point(x, y) == Some(w.hwnd)
-            })
+        [1, 2, 3].iter().all(|i| {
+            let y = w.frame.y + w.frame.height * i / 4;
+            Win32Backend::window_at_point(x, y) == Some(w.hwnd)
+        })
     }
 
     fn read_screen_area(area: Rect) -> Option<Vec<u32>> {
@@ -1383,6 +1600,17 @@ mod active {
 mod tests {
     use super::*;
 
+    /// The frame of the window is as wide as its border.
+    fn measure(
+        size: (i32, i32),
+        dpi: u32,
+        right: Option<&Strip>,
+        bottom: Option<&Strip>,
+    ) -> EdgeFill {
+        let border = border_px(dpi);
+        EdgeFill::from_strips(size, dpi, (border, border), right, bottom)
+    }
+
     const TITLE: Pixel = 0xff2b_2f3a;
     const PAGE: Pixel = 0xff46_4d5c;
     const TEXT: Pixel = 0xffcc_d2d8;
@@ -1410,7 +1638,7 @@ mod tests {
             200..203 => TEXT,
             _ => PAGE,
         });
-        let fill = EdgeFill::from_strips((900, 400), 96, Some(&app), None);
+        let fill = measure((900, 400), 96, Some(&app), None);
         assert_eq!(fill.right.len(), 400);
         assert!(fill.bottom.is_empty());
         for (y, &px) in fill.right.iter().enumerate() {
@@ -1421,6 +1649,35 @@ mod tests {
             };
             assert_eq!(px, expected, "row {y}");
         }
+    }
+
+    #[test]
+    fn what_is_seen_of_a_covered_window_tells_its_colors() {
+        let size = (600, 400);
+        let text = |x: i32, y: i32| y % 20 < 11 && x % 3 == 0;
+        let app = |x: i32, y: i32| match y {
+            0..30 if (10..90).contains(&x) && text(x, y) => TEXT,
+            0..30 => TITLE,
+            _ if text(x, y) => TEXT,
+            _ => PAGE,
+        };
+        let row = |fill: &EdgeFill, y: usize| fill.right[y];
+        // Only the lower left corner shows, and a part of the title bar.
+        let is_seen = |x: i32, y: i32| x < 200 && y > 220 || x > 380 && y < 90;
+        let at = |x: i32, y: i32| if is_seen(x, y) { app(x, y) } else { STATUS };
+        let fill = glimpse(size, 96, is_seen, at).unwrap();
+        assert_eq!((fill.right.len(), fill.bottom.len()), (400, 600));
+        assert_eq!((row(&fill, 0), row(&fill, 29)), (TITLE, TITLE));
+        assert_eq!((row(&fill, 30), row(&fill, 399)), (PAGE, PAGE));
+        assert!(fill.bottom.iter().all(|&px| px == PAGE) && fill.bars.is_none());
+        // Without the title bar, the color of the page is still better than nothing.
+        let is_seen = |x: i32, y: i32| x < 200 && y > 220;
+        let fill = glimpse(size, 96, is_seen, at).unwrap();
+        assert!(fill.right.iter().all(|&px| px == PAGE));
+        // Its shadow is all that a window leaves of another one.
+        assert!(glimpse(size, 96, |x, _| x < 30, at).is_none());
+        assert!(glimpse((3, 3), 96, |_, _| false, at).is_none());
+        assert!(glimpse((3, 3), 96, |_, _| true, at).is_some());
     }
 
     #[test]
@@ -1441,7 +1698,7 @@ mod tests {
                     *px = with_channels(0x3c00 << 48, [r, g, b], true);
                 }
             }
-            let fill = EdgeFill::from_strips((900, 400), 96, Some(&app), None);
+            let fill = measure((900, 400), 96, Some(&app), None);
             let step = |y: usize| apart(fill.right[y], fill.right[y - 1], wide);
             assert!(step(32) > 20, "the title bar keeps a sharp edge");
             let worst = (60..380).map(step).max().unwrap();
@@ -1466,14 +1723,14 @@ mod tests {
                 _ if y >= 400 - bar => STATUS,
                 _ => PAGE,
             });
-            let fill = EdgeFill::from_strips((900, 400), 96, Some(&part), None);
+            let fill = measure((900, 400), 96, Some(&part), None);
             fill.bars.unwrap().bottom
         };
         assert_eq!(app(22), 22);
         assert_eq!(app(0), border_px(96));
         // A large footer is part of the page.
         assert_eq!(app(150), border_px(96));
-        let unknown = EdgeFill::from_strips((900, 400), 96, None, None);
+        let unknown = measure((900, 400), 96, None, None);
         assert_eq!(unknown.bars, None);
     }
 
@@ -1483,7 +1740,7 @@ mod tests {
         let bar = |bottom: Option<&dyn Fn(usize, usize) -> Pixel>| {
             let right = strip(114, 400, |_, y| if y >= 376 { STATUS } else { PAGE });
             let bottom = bottom.map(|paint| strip(900, 156, paint));
-            let fill = EdgeFill::from_strips((900, 400), 96, Some(&right), bottom.as_ref());
+            let fill = measure((900, 400), 96, Some(&right), bottom.as_ref());
             fill.bars.unwrap().bottom
         };
         // A sidebar can have the color of the bar.
@@ -1514,7 +1771,7 @@ mod tests {
                 true => PAGE,
                 false => around,
             });
-            let fill = EdgeFill::from_strips((900, 400), 96, Some(&right), None);
+            let fill = measure((900, 400), 96, Some(&right), None);
             fill.bars.unwrap()
         };
         assert_eq!(page(TITLE).bottom, border_px(96));
@@ -1524,12 +1781,13 @@ mod tests {
             (97.., _) | (_, 376..) => STATUS,
             _ => PAGE,
         });
-        let fill = EdgeFill::from_strips((900, 400), 96, Some(&app), None);
+        let fill = measure((900, 400), 96, Some(&app), None);
         assert_eq!(
             fill.bars,
             Some(EdgeBars {
                 right: 17,
                 bottom: 24,
+                frame: (1, 1),
                 caption: None,
             })
         );
@@ -1543,7 +1801,7 @@ mod tests {
             _ if y % 20 < 6 && x < 260 && x % 3 == 0 => TEXT,
             _ => PAGE,
         });
-        let fill = EdgeFill::from_strips((300, 500), 96, None, Some(&app));
+        let fill = measure((300, 500), 96, None, Some(&app));
         assert!(fill.bottom[..80].iter().all(|&p| p == TITLE));
         assert!(fill.bottom[80..].iter().all(|&p| p == PAGE));
     }
@@ -1567,7 +1825,7 @@ mod tests {
             _ => PAGE,
         });
         for app in [chat, full_width] {
-            let fill = EdgeFill::from_strips((900, 500), 96, Some(&app), None);
+            let fill = measure((900, 500), 96, Some(&app), None);
             for (y, &px) in fill.right.iter().enumerate() {
                 let expected = match y {
                     0..32 => TITLE,
@@ -1579,7 +1837,7 @@ mod tests {
         }
         // A panel beside the page is not on it.
         let panel = strip(114, 500, |_, y| if y < 300 { PAGE } else { CARD });
-        let fill = EdgeFill::from_strips((900, 500), 96, Some(&panel), None);
+        let fill = measure((900, 500), 96, Some(&panel), None);
         assert_eq!((fill.right[299], fill.right[300]), (PAGE, CARD));
     }
 
@@ -1593,7 +1851,7 @@ mod tests {
                 _ if is_column(x, y) => COLUMN,
                 _ => PAGE,
             });
-            let fill = EdgeFill::from_strips((900, 500), 96, Some(&part), None);
+            let fill = measure((900, 500), 96, Some(&part), None);
             assert_eq!(fill.bars.unwrap().right, border_px(96));
             fill.right
         };
@@ -1620,7 +1878,7 @@ mod tests {
             (60..540, ..96) => CARD,
             _ => PAGE,
         });
-        let fill = EdgeFill::from_strips((600, 500), 96, Some(&right), Some(&bottom));
+        let fill = measure((600, 500), 96, Some(&right), Some(&bottom));
         assert_eq!(fill.bars.unwrap().bottom, 40);
         assert!(fill.bottom.iter().all(|&p| p == PAGE));
     }
@@ -1637,7 +1895,7 @@ mod tests {
                     PAGE
                 }
             });
-            let fill = EdgeFill::from_strips((900, 500), 96, Some(&part), None);
+            let fill = measure((900, 500), 96, Some(&part), None);
             fill.bars.unwrap().right
         };
         assert_eq!(app(12), 12);
@@ -1663,7 +1921,7 @@ mod tests {
                     PAGE
                 }
             });
-            let fill = EdgeFill::from_strips((900, 500), 96, Some(&part), None);
+            let fill = measure((900, 500), 96, Some(&part), None);
             fill.bars.unwrap().right
         };
         for lines in [0, 2, 3, 4, 8, 14] {
@@ -1740,11 +1998,11 @@ mod tests {
         let noise =
             |x: usize, y: usize| 0xff00_0000 | ((x * 7919 + y * 104_729) as u64 & 0xff_ffff);
         let part = strip(100, 200, |x, y| if y < 50 { PAGE } else { noise(x, y) });
-        let fill = EdgeFill::from_strips((400, 200), 96, Some(&part), None);
+        let fill = measure((400, 200), 96, Some(&part), None);
         assert!(fill.right.iter().all(|&p| p == PAGE));
 
         let photo = strip(100, 200, noise);
-        let fill = EdgeFill::from_strips((400, 200), 96, Some(&photo), None);
+        let fill = measure((400, 200), 96, Some(&photo), None);
         assert!(fill.right.iter().all(|&p| p == fill.right[0]));
     }
 
@@ -1760,7 +2018,7 @@ mod tests {
             _ => page,
         });
         app.wide = true;
-        let fill = EdgeFill::from_strips((500, 60), 96, Some(&app), None);
+        let fill = measure((500, 60), 96, Some(&app), None);
         assert!(fill.wide && fill.right.iter().all(|&p| p == page || p == dither));
     }
 

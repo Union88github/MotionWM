@@ -25,7 +25,7 @@ pub fn analyze_resize_grid(
     new_w: i32,
     new_h: i32,
 ) -> FrameAnalysis {
-    analyze_grid_impl(
+    let analysis = analyze_grid_impl(
         &grid.full,
         grid.has_right_strip.then_some(&grid.right_strip),
         grid.has_bottom_strip.then_some(&grid.bottom_strip),
@@ -35,7 +35,12 @@ pub fn analyze_resize_grid(
         old_h,
         new_w,
         new_h,
-    )
+    );
+    FrameAnalysis {
+        has_open_edge: grid.has_open_edge,
+        has_bare_part: grid.has_bare_part,
+        ..analysis
+    }
 }
 
 #[derive(Default)]
@@ -846,6 +851,8 @@ fn analyze_grid_impl(
         exposed_blank,
         dark_band_in_page,
         exposed_hash: exposed.hash,
+        has_open_edge: false,
+        has_bare_part: false,
         narrow_vertical_only,
         narrow_marginal_strip,
         large_horizontal_growth: dw > 300,

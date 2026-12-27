@@ -55,13 +55,18 @@ impl D3d11Context {
             D3D_FEATURE_LEVEL_11_1,
         };
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
-            ID3D11Multithread,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_SDK_VERSION,
+            D3D11CreateDevice, ID3D11Multithread,
         };
         use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice1};
         use windows::core::Interface;
 
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        // A driver starts a thread per core for its shader compiler, which is worth it for a
+        // game. MotionWM has four small shaders, and those threads took 26 to 60 MB.
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT
+            | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
         let mut device = None;
         let mut context = None;
 
@@ -70,7 +75,7 @@ impl D3d11Context {
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -164,15 +169,33 @@ impl D3d11Context {
         }
     }
 
-    /// Flushes deferred D3D11 destructions and releases idle GPU driver
-    /// scratch/staging memory back to the OS.
-    pub fn trim_gpu_memory(&self) {
+    /// Gives back the memory that nobody needs any more. A driver only looks for that when it
+    /// ends work that somebody asks about, and it frees what the round before has found. So
+    /// this takes at least two calls, a few milliseconds apart.
+    ///
+    /// The driver of an Intel Arc then keeps up to 20 MB, or one texture of any size, until
+    /// something large goes. `with_reserve` makes and drops such a thing. It is never used, so
+    /// that takes 0.3 ms, and it needs up to four more calls to go.
+    pub fn trim_gpu_memory(&self, with_reserve: bool) {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_QUERY_DESC, D3D11_QUERY_EVENT};
         use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
         use windows::core::Interface;
 
+        let question = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut end = None;
+        let _ = unsafe { self.device.CreateQuery(&question, Some(&mut end)) };
+        if with_reserve {
+            self.make_large_texture();
+        }
         let _guard = self.lock_context();
         unsafe {
             self.immediate_context().ClearState();
+            if let Some(end) = &end {
+                self.immediate_context().End(end);
+            }
             self.immediate_context().Flush();
         }
         if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
@@ -180,6 +203,34 @@ impl D3d11Context {
                 dxgi3.Trim();
             }
         }
+    }
+
+    /// 32 MB, which are free again at once.
+    fn make_large_texture(&self) {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 4096,
+            Height: 2048,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        let _ = unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) };
     }
 
     /// Whether the device works, on the graphics card that a new one would get. A dock can

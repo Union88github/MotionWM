@@ -11,7 +11,7 @@ use crate::layout::Rect;
 #[cfg(windows)]
 use {
     super::{SharedThumbHandle, apply_clip_radii},
-    crate::render::compositor::scheduler::win_sched,
+    crate::render::compositor::scheduler::win_sched::{self, Begin},
     crate::timeline::SlideTiming,
     windows::Win32::Graphics::DirectComposition::{
         IDCompositionDesktopDevice, IDCompositionRectangleClip, IDCompositionVisual2,
@@ -215,8 +215,11 @@ impl Glass {
         }
     }
 
-    pub fn set_radius(&self, radius_px: f32) -> Result<()> {
-        apply_clip_radii(&self.clip, radius_px)
+    /// Every motion needs a new clip, see [`Place`](super::place::Place).
+    pub fn renew(&mut self, device: &IDCompositionDesktopDevice, radius_px: f32) -> Result<()> {
+        self.clip = unsafe { device.CreateRectangleClip()? };
+        apply_clip_radii(&self.clip, radius_px)?;
+        unsafe { self.root.SetClip(&self.clip) }
     }
 
     /// Puts it behind a tile, given as left, top, right and bottom edge on the display.
@@ -246,12 +249,12 @@ impl Glass {
         (from, to): ([f32; 4], [f32; 4]),
         backing: Backing<'_>,
         timing: SlideTiming,
-        begin_qpc: i64,
+        begin: Begin,
     ) -> Result<()> {
         let start = backing.at(0.0);
         // DirectComposition shows the last static value until the curve begins.
         self.place(device, from, start)?;
-        let curve = |a, b| win_sched::create_curve_animation(device, timing, begin_qpc, a, b);
+        let curve = |a, b| win_sched::create_curve_animation(device, timing, begin, a, b);
         unsafe {
             if from[0] != to[0] {
                 self.clip.SetLeft(&curve(from[0], to[0])?)?;
@@ -266,10 +269,9 @@ impl Glass {
                 self.clip.SetBottom(&curve(from[3], to[3])?)?;
             }
             let effect = device.CreateEffectGroup()?;
-            let strength =
-                win_sched::create_animation_along(device, timing, begin_qpc, |progress| {
-                    backing.at(progress as f32)
-                })?;
+            let strength = win_sched::create_animation_along(device, timing, begin, |progress| {
+                backing.at(progress as f32)
+            })?;
             win_sched::animate_opacity(&effect, start, &strength)?;
             self.root.SetEffect(&effect)?;
         }

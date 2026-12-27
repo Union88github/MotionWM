@@ -340,7 +340,7 @@ impl Layout {
             },
             hangs: match shift.aside {
                 0 => parts.hangs,
-                _ => Some(below_list).filter(|_| parts.left > 0),
+                _ => (parts.left > 0).then_some(below_list),
             },
             ..parts
         }

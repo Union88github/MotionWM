@@ -2,9 +2,10 @@
 
 use super::content::{Cut, Moment, Together};
 use super::fitted::Margins;
+use super::place::{Axis, Glide};
 use super::*;
 use crate::render::compositor::edge_fill::FillSurfaces;
-use crate::render::compositor::validation::{Hold, Layout, Shift};
+use crate::render::compositor::validation::{Hold, Layout, Shift, shows_through};
 use std::time::Instant;
 
 /// A few frames. Two layouts of the same text on top of each other look blurred,
@@ -44,10 +45,20 @@ impl WindowNode {
         compute_source_content_scale(self.source_backing_dpi, self.target_dpi)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// What a tile lies on whose pictures cover all of it. Below an opaque one, the color
+    /// is never seen.
+    fn configure_covered_backdrop(&self, (max_w, max_h): (i32, i32)) -> Result<()> {
+        if self.is_opaque && self.see_through == (1.0, 1.0) {
+            return self.configure_backdrop_layer(false, false, 0, 0, max_w, max_h);
+        }
+        unsafe {
+            self.backdrop_scale.SetScaleX2(0.0)?;
+            self.backdrop_scale.SetScaleY2(0.0)
+        }
+    }
+
     fn configure_backdrop_layer(
         &self,
-        show_backdrop: bool,
         grow_x: bool,
         grow_y: bool,
         eff_src_w: i32,
@@ -56,11 +67,6 @@ impl WindowNode {
         max_h: i32,
     ) -> Result<()> {
         unsafe {
-            if !show_backdrop {
-                self.backdrop_scale.SetScaleX2(0.0)?;
-                self.backdrop_scale.SetScaleY2(0.0)?;
-                return Ok(());
-            }
             if grow_x && !grow_y && self.current_edge_bands.is_some() {
                 // Horizontal grow or column->row reshape: continue uniform horizontal bands
                 // (titlebar, editor canvas, status bar) aligned vertically with Layer 2.
@@ -138,6 +144,10 @@ impl WindowNode {
         // Keep the last visible live cut registered through a rapid reversal.
         if self.authoritative == AuthoritativeContent::LiveWindow || self.follows_window {
             self.detached_live = self.live.take();
+            self.shows_detached_live = true;
+        }
+        if std::mem::take(&mut self.has_moved) {
+            self.renew_places(device)?;
         }
         unsafe {
             self.source_layer.SetEffect(None)?;
@@ -173,6 +183,15 @@ impl WindowNode {
 
         if let Some(bg) = backdrop_bgra {
             self.set_backdrop_color(gpu, bg)?;
+        }
+        if self.backdrop_bgra[3] < u8::MAX {
+            let effect = unsafe { device.CreateEffectGroup()? };
+            unsafe {
+                effect.SetOpacity2(f32::from(self.backdrop_bgra[3]) / 255.0)?;
+                self.backdrop_visual.SetEffect(&effect)?;
+            }
+        } else {
+            unsafe { self.backdrop_visual.SetEffect(None)? };
         }
         if let Some(bands) = edge_bands {
             self.set_edge_bands(gpu, bands)?;
@@ -215,6 +234,7 @@ impl WindowNode {
             unsafe {
                 if let Some(last) = last {
                     self.live_slot.AddVisual(&last.visual, false, None)?;
+                    self.has_new_live = false;
                 }
                 self.live_slot.AddVisual(&live.visual, false, None)?;
             }
@@ -234,16 +254,17 @@ impl WindowNode {
             .is_none_or(|image| !image.covers(self.source_image_size(), (max_w, max_h)));
         // The bands continue a picture. A tile without one gets a single color.
         let continues = |grows: bool| grows && !self.is_bare();
+        if !plan.show_backdrop_bands || !uncovered {
+            return self.configure_covered_backdrop((max_w, max_h));
+        }
         self.configure_backdrop_layer(
-            plan.show_backdrop_bands && uncovered,
             continues(max_w > source_frame.width + 2),
             continues(max_h > source_frame.height + 2),
             source_frame.width,
             source_frame.height,
             max_w,
             max_h,
-        )?;
-        Ok(())
+        )
     }
 
     /// True once the tile has almost landed, where every change of its content is seen.
@@ -337,7 +358,9 @@ impl WindowNode {
     }
 
     fn margins_of(&self, size: (i32, i32), dpi: u32, cut: Option<&Cut>) -> Margins {
-        Margins::new(size, dpi, self.edge_bars.of(size)).around(cut, size)
+        Margins::new(size, dpi, self.edge_bars.of(size))
+            .see_through(shows_through(self.page_alpha))
+            .around(cut, size)
     }
 
     /// Learns how a page moves before it does, from an earlier picture of its next layout.
@@ -505,7 +528,7 @@ impl WindowNode {
             (w / sx, h / sy)
         };
         match self.motion {
-            Some(m) => image.animate(device, span(m.from), span(m.to), m.timing, m.begin_qpc),
+            Some(m) => image.animate(device, span(m.from), span(m.to), m.timing, m.begin),
             None => image.place(span(self.current_pose.rect)),
         }
     }
@@ -522,30 +545,10 @@ impl WindowNode {
         for (image, scale) in self.images() {
             self.follow_motion(device, image, scale)?;
         }
-        let rect = pose.rect;
-        let popin = matches!(self.shape, TileTransitionShape::PopIn);
-        let popout = matches!(self.shape, TileTransitionShape::PopOut);
+        let size = self.content_span(pose.rect);
+        self.place_group(device, area, (pose.rect, pose.rect), None)?;
+        self.frame.place(device, size)?;
         unsafe {
-            self.group.SetOffsetX2((rect.x - area.x) as f32)?;
-            self.group.SetOffsetY2((rect.y - area.y) as f32)?;
-            let (w, h) = self.content_span(rect);
-            self.clip.SetRight2(w - self.clip_inset)?;
-            self.clip.SetBottom2(h - self.clip_inset)?;
-            self.frame.place(device, (w, h))?;
-            if popin {
-                let sx = rect.width.max(1) as f32 / self.end_pose.rect.width.max(1) as f32;
-                let sy = rect.height.max(1) as f32 / self.end_pose.rect.height.max(1) as f32;
-                self.popin_scale.SetScaleX2(sx)?;
-                self.popin_scale.SetScaleY2(sy)?;
-            } else if popout {
-                let (sw, sh) = self.source_image_size();
-                let (sx, sy) = popout_scale_factors(rect, (sw, sh));
-                self.popin_scale.SetScaleX2(sx)?;
-                self.popin_scale.SetScaleY2(sy)?;
-            } else {
-                self.popin_scale.SetScaleX2(1.0)?;
-                self.popin_scale.SetScaleY2(1.0)?;
-            }
             let opacity = f32::from(pose.alpha) / 255.0 * self.see_through.0;
             if opacity >= 1.0 {
                 self.group.SetEffect(None)?;
@@ -563,6 +566,50 @@ impl WindowNode {
             self.source_scale.SetScaleY2(ssy)?;
         }
         self.place_glass(device, area, pose)
+    }
+
+    /// Pop-ins and pop-outs scale the whole group.
+    fn group_scale(&self, rect: Rect) -> (f32, f32) {
+        let share = |part: i32, whole: i32| part.max(1) as f32 / whole.max(1) as f32;
+        match self.shape {
+            TileTransitionShape::PopIn => {
+                let end = self.end_pose.rect;
+                (share(rect.width, end.width), share(rect.height, end.height))
+            }
+            TileTransitionShape::PopOut => popout_scale_factors(rect, self.source_image_size()),
+            _ => (1.0, 1.0),
+        }
+    }
+
+    /// Puts the tile and its clip where they are on the way `from` one place `to` another.
+    /// Without a `motion`, that is the end.
+    fn place_group(
+        &self,
+        device: &IDCompositionDesktopDevice,
+        area: Rect,
+        (from, to): (Rect, Rect),
+        motion: Option<(SlideTiming, Begin)>,
+    ) -> Result<()> {
+        let glide = |from: f32, to: f32| Glide::new(device, motion, (from, to));
+        let (scale0, scale1) = (self.group_scale(from), self.group_scale(to));
+        let x = glide((from.x - area.x) as f32, (to.x - area.x) as f32)?;
+        let y = glide((from.y - area.y) as f32, (to.y - area.y) as f32)?;
+        self.place.set(Axis::X, &x, &glide(scale0.0, scale1.0)?)?;
+        self.place.set(Axis::Y, &y, &glide(scale0.1, scale1.1)?)?;
+
+        let (size0, size1) = (self.content_span(from), self.content_span(to));
+        let edge = |from: f32, to: f32| glide(from - self.clip_inset, to - self.clip_inset);
+        let (right, bottom) = (edge(size0.0, size1.0)?, edge(size0.1, size1.1)?);
+        unsafe {
+            match &right.curve {
+                Some(curve) => self.clip.SetRight(curve)?,
+                None => self.clip.SetRight2(right.end)?,
+            }
+            match &bottom.curve {
+                Some(curve) => self.clip.SetBottom(curve),
+                None => self.clip.SetBottom2(bottom.end),
+            }
+        }
     }
 
     /// Its window was hidden and is there now, for example because the new layout has room
@@ -608,8 +655,8 @@ impl WindowNode {
         if self.glass.is_none() {
             self.glass = new_glass();
         }
-        if let Some(glass) = &self.glass {
-            glass.set_radius(self.clip_radius)?;
+        if let Some(glass) = &mut self.glass {
+            glass.renew(device, self.clip_radius)?;
         }
         self.place_glass(device, area, self.start_pose)
     }
@@ -703,8 +750,19 @@ impl WindowNode {
     pub fn replaces_live_window(&self) -> bool {
         let (from, to) = (self.source_frame, self.end_pose.rect);
         self.detached_live.is_some()
+            && self.shows_detached_live
             && self.authoritative != AuthoritativeContent::LiveWindow
             && (from.width, from.height) != (to.width, to.height)
+    }
+
+    /// Whether the tile is empty until DWM has its picture.
+    pub fn shows_new_live(&self) -> bool {
+        self.has_new_live && self.authoritative == AuthoritativeContent::LiveWindow
+    }
+
+    /// Windows shows what was committed last.
+    pub fn live_window_has_gone(&mut self) {
+        self.shows_detached_live = false;
     }
 
     /// Where the interrupted motion has brought the tile by now. The old tree stays on
@@ -737,98 +795,15 @@ impl WindowNode {
         from: Pose,
         to: Pose,
         timing: SlideTiming,
-        begin_qpc: i64,
+        begin: Begin,
     ) -> Result<()> {
-        let popin = matches!(self.shape, TileTransitionShape::PopIn);
-        let popout = matches!(self.shape, TileTransitionShape::PopOut);
+        let motion = Some((timing, begin));
+        self.has_moved = true;
+        self.place_group(device, area, (from.rect, to.rect), motion)?;
+        let (size0, size1) = (self.content_span(from.rect), self.content_span(to.rect));
+        self.frame.animate(device, size0, size1, timing, begin)?;
+        self.frame.fade(device, self.framed, motion)?;
         unsafe {
-            if from.rect.x != to.rect.x {
-                let ax = win_sched::create_curve_animation(
-                    device,
-                    timing,
-                    begin_qpc,
-                    (from.rect.x - area.x) as f32,
-                    (to.rect.x - area.x) as f32,
-                )?;
-                self.group.SetOffsetX(&ax)?;
-            } else {
-                self.group.SetOffsetX2((to.rect.x - area.x) as f32)?;
-            }
-
-            if from.rect.y != to.rect.y {
-                let ay = win_sched::create_curve_animation(
-                    device,
-                    timing,
-                    begin_qpc,
-                    (from.rect.y - area.y) as f32,
-                    (to.rect.y - area.y) as f32,
-                )?;
-                self.group.SetOffsetY(&ay)?;
-            } else {
-                self.group.SetOffsetY2((to.rect.y - area.y) as f32)?;
-            }
-
-            let (span0, span1) = (self.content_span(from.rect), self.content_span(to.rect));
-            self.frame
-                .animate(device, span0, span1, timing, begin_qpc)?;
-            self.frame
-                .fade(device, self.framed, Some((timing, begin_qpc)))?;
-            let cut = |a: f32, b: f32| {
-                let (a, b) = (a - self.clip_inset, b - self.clip_inset);
-                (a != b)
-                    .then(|| win_sched::create_curve_animation(device, timing, begin_qpc, a, b))
-                    .transpose()
-            };
-            match cut(span0.0, span1.0)? {
-                Some(right) => self.clip.SetRight(&right)?,
-                None => self.clip.SetRight2(span1.0 - self.clip_inset)?,
-            }
-            match cut(span0.1, span1.1)? {
-                Some(bottom) => self.clip.SetBottom(&bottom)?,
-                None => self.clip.SetBottom2(span1.1 - self.clip_inset)?,
-            }
-            if popin {
-                let sx0 = from.rect.width.max(1) as f32 / self.end_pose.rect.width.max(1) as f32;
-                let sy0 = from.rect.height.max(1) as f32 / self.end_pose.rect.height.max(1) as f32;
-                let sx1 = to.rect.width.max(1) as f32 / self.end_pose.rect.width.max(1) as f32;
-                let sy1 = to.rect.height.max(1) as f32 / self.end_pose.rect.height.max(1) as f32;
-                if (sx0 - sx1).abs() > 1e-4 {
-                    let asx =
-                        win_sched::create_curve_animation(device, timing, begin_qpc, sx0, sx1)?;
-                    self.popin_scale.SetScaleX(&asx)?;
-                } else {
-                    self.popin_scale.SetScaleX2(sx1)?;
-                }
-                if (sy0 - sy1).abs() > 1e-4 {
-                    let asy =
-                        win_sched::create_curve_animation(device, timing, begin_qpc, sy0, sy1)?;
-                    self.popin_scale.SetScaleY(&asy)?;
-                } else {
-                    self.popin_scale.SetScaleY2(sy1)?;
-                }
-            } else if popout {
-                let (sw, sh) = self.source_image_size();
-                let (sx0, sy0) = popout_scale_factors(from.rect, (sw, sh));
-                let (sx1, sy1) = popout_scale_factors(to.rect, (sw, sh));
-                if (sx0 - sx1).abs() > 1e-4 {
-                    let asx =
-                        win_sched::create_curve_animation(device, timing, begin_qpc, sx0, sx1)?;
-                    self.popin_scale.SetScaleX(&asx)?;
-                } else {
-                    self.popin_scale.SetScaleX2(sx1)?;
-                }
-                if (sy0 - sy1).abs() > 1e-4 {
-                    let asy =
-                        win_sched::create_curve_animation(device, timing, begin_qpc, sy0, sy1)?;
-                    self.popin_scale.SetScaleY(&asy)?;
-                } else {
-                    self.popin_scale.SetScaleY2(sy1)?;
-                }
-            } else {
-                self.popin_scale.SetScaleX2(1.0)?;
-                self.popin_scale.SetScaleY2(1.0)?;
-            }
-
             // Keep Layer 2 at strict 1:1 native scale on same-DPI resizes (or uniform
             // DPI compensation ONLY when `source_backing_dpi != target_dpi`) — NEVER
             // stretch application text, icons, or sidebars across growing axes!
@@ -840,7 +815,7 @@ impl WindowNode {
             let a1 = f32::from(to.alpha) / 255.0 * self.see_through.1;
             if (a0 - a1).abs() > 1e-4 {
                 let fx = device.CreateEffectGroup()?;
-                let aa = win_sched::create_curve_animation(device, timing, begin_qpc, a0, a1)?;
+                let aa = win_sched::create_curve_animation(device, timing, begin, a0, a1)?;
                 win_sched::animate_opacity(&fx, a0, &aa)?;
                 self.group.SetEffect(&fx)?;
                 self.group_fade = Some(fx);
@@ -858,19 +833,48 @@ impl WindowNode {
         if let Some(glass) = self.glass_below() {
             let edges = |pose: Pose| self.glass_edges(area, pose.rect);
             let backing = self.backing(from, to);
-            glass.animate(device, (edges(from), edges(to)), backing, timing, begin_qpc)?;
+            glass.animate(device, (edges(from), edges(to)), backing, timing, begin)?;
         }
         self.motion = Some(NodeMotion {
             from: from.rect,
             to: to.rect,
             timing,
-            begin_qpc,
+            begin,
         });
         for (image, scale) in self.images() {
             self.follow_motion(device, image, scale)?;
         }
 
         Ok(())
+    }
+
+    /// Moves a window together with the one of its app.
+    pub fn move_with(
+        &mut self,
+        leader: &Self,
+        device: &IDCompositionDesktopDevice,
+        area: Rect,
+    ) -> Result<()> {
+        let Some(NodeMotion { timing, begin, .. }) = leader.motion else {
+            return Ok(());
+        };
+        let (from, to) = (self.start_pose, self.end_pose);
+        self.commit_gpu_animations(device, area, from, to, timing, begin)
+    }
+
+    /// The first frame of its motion tells when that has begun.
+    pub(crate) fn has_begun(&mut self, start_ns: u64, begin_qpc: i64) {
+        if let Some(motion) = &mut self.motion {
+            // What dissolves in has come along with it.
+            self.blend_until_ns = self.blend_until_ns.map(|until_ns| {
+                let left_ns = until_ns.saturating_sub(motion.timing.start_ns);
+                start_ns.saturating_add(left_ns)
+            });
+            motion.timing.start_ns = start_ns;
+            motion.begin = Begin::At(begin_qpc);
+            let end_ns = start_ns.saturating_add(motion.timing.duration_ns);
+            self.sm.has_begun(start_ns, end_ns);
+        }
     }
 
     /// Shows a picture of the tile's new size, or keeps it until its moment has come:
@@ -950,12 +954,21 @@ impl WindowNode {
         Some(size)
     }
 
-    /// Keeps what the app has painted for a size that the tile only passes on its way. It
-    /// is newer than the picture on screen, unless that has the layout of the end already.
+    /// Whether to show what the app has painted for a size that the tile only passes on its
+    /// way. That is newer than the picture on screen, unless that has the layout of the end
+    /// already. But the tile can have turned around since then, and the app is late. So the
+    /// new one has to come closer to the end.
+    pub fn wants_passing_size(&self, size: (i32, i32)) -> bool {
+        let end = self.end_pose.rect;
+        let off = |(w, h): (i32, i32)| w.abs_diff(end.width) + h.abs_diff(end.height);
+        let shown = self.source_content_size;
+        self.authoritative == AuthoritativeContent::SourceSnapshot
+            && (size == shown || off(size) < off(shown))
+    }
+
+    /// Keeps such a picture until [`Self::show_passing_size`].
     pub fn offer_passing_size(&mut self, picture: Rc<Picture>, size: (i32, i32)) {
-        if self.authoritative == AuthoritativeContent::SourceSnapshot {
-            self.passing = Some((picture, size));
-        }
+        self.passing = Some((picture, size));
     }
 
     /// Shows that picture, once a shrinking tile is small enough for it. It lasts for a few
@@ -968,9 +981,7 @@ impl WindowNode {
         now_ns: u64,
     ) -> Option<(i32, i32)> {
         let &(_, (width, height)) = self.passing.as_ref()?;
-        if self.authoritative != AuthoritativeContent::SourceSnapshot
-            || self.applied_source_scale() != (1.0, 1.0)
-        {
+        if !self.wants_passing_size((width, height)) || self.applied_source_scale() != (1.0, 1.0) {
             self.passing = None;
             return None;
         }
@@ -1039,13 +1050,16 @@ impl WindowNode {
         now_ns: u64,
     ) -> Result<()> {
         // The app may have changed since its last picture.
-        let begin = win_sched::begin_qpc_at(device, origin, now_ns)?;
         let fade_ns = self.blend_ns(now_ns);
-        let fade_in = win_sched::opacity_ease(device, begin, fade_ns, (0.0, 1.0))?;
+        let fade = self.fade_from(device, origin, now_ns, fade_ns)?;
+        let fade_in = win_sched::opacity_ease(device, fade, (0.0, 1.0))?;
         unsafe {
             self.follow_slot.RemoveAllVisuals()?;
             self.follow_slot.SetEffect(&fade_in)?;
             self.follow_slot.AddVisual(&live.visual, false, None)?;
+        }
+        if shows_through(self.page_alpha) {
+            self.fade_below(device, fade)?;
         }
         if self.is_bare() {
             self.authoritative = AuthoritativeContent::LiveWindow;
@@ -1063,9 +1077,57 @@ impl WindowNode {
             return false;
         }
         let _ = unsafe { self.follow_slot.RemoveAllVisuals() };
+        if shows_through(self.page_alpha) {
+            let _ = unsafe { self.last_picture().SetEffect(None) };
+        }
         // DWM forgets a thumbnail at once, ahead of the commit that removes it.
         self.detached_live = self.live.take();
+        self.shows_detached_live = true;
         true
+    }
+
+    /// Takes away what one would see through the page that comes in: the last picture, and
+    /// the color of a new tile.
+    fn fade_below(&self, device: &IDCompositionDesktopDevice, fade: Fade) -> Result<()> {
+        let gone = |from| win_sched::opacity_below(device, fade, self.page_alpha, from);
+        unsafe {
+            self.last_picture().SetEffect(&gone(1.0)?)?;
+            if self.is_bare() && shows_through(self.page_alpha) {
+                let color = f32::from(self.backdrop_bgra[3]) / 255.0;
+                self.backdrop_visual.SetEffect(&gone(color)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The layer of the newest picture.
+    fn last_picture(&self) -> &IDCompositionVisual2 {
+        match self.validated_image {
+            Some(_) => &self.validated_layer,
+            None => &self.source_layer,
+        }
+    }
+
+    /// How something dissolves in from this time on. Something that comes along with the motion
+    /// keeps time with it: nobody knows yet when Windows begins that.
+    fn fade_from(
+        &self,
+        device: &IDCompositionDesktopDevice,
+        origin: Instant,
+        from_ns: u64,
+        duration_ns: u64,
+    ) -> Result<Fade> {
+        if let Some(NodeMotion { timing, begin, .. }) = self.motion
+            && let Begin::FirstFrame { .. } = begin
+        {
+            return Ok(Fade {
+                begin,
+                wait_ns: from_ns.saturating_sub(timing.start_ns),
+                duration_ns,
+            });
+        }
+        let begin_qpc = win_sched::begin_qpc_at(device, origin, from_ns)?;
+        Ok(Fade::at(begin_qpc, duration_ns))
     }
 
     /// How long something new takes to dissolve in.
@@ -1109,6 +1171,10 @@ impl WindowNode {
         let bare = self.is_bare();
         let covered = bare || self.source_image.is_some() || self.validated_image.is_some();
         let blend_ns = self.blend_ns(now_ns);
+        // A new window that shows itself already goes on with that above its first picture. It
+        // is always up to date, and the picture is there if it turns out to be incomplete.
+        self.unfollow_window();
+        let is_spare = self.follows_window && shows_through(self.page_alpha);
         unsafe {
             self.validated_layer.RemoveAllVisuals()?;
             if let Some(previous) = self.validated_image.take() {
@@ -1125,12 +1191,16 @@ impl WindowNode {
                 self.source_layer.AddVisual(&previous.root, false, None)?;
                 self.source_image = Some(previous);
             }
-            if covered {
-                let begin = win_sched::begin_qpc_at(device, origin, now_ns)?;
-                let fade_in = win_sched::opacity_ease(device, begin, blend_ns, (0.0, 1.0))?;
-                let gone = win_sched::opacity_step(device, begin, blend_ns, 1.0, 0.0)?;
+            if is_spare {
+                // Both would be seen at once.
+                let hidden = device.CreateEffectGroup()?;
+                hidden.SetOpacity2(0.0)?;
+                self.validated_layer.SetEffect(&hidden)?;
+            } else if covered {
+                let fade = self.fade_from(device, origin, now_ns, blend_ns)?;
+                let fade_in = win_sched::opacity_ease(device, fade, (0.0, 1.0))?;
                 self.validated_layer.SetEffect(&fade_in)?;
-                self.source_layer.SetEffect(&gone)?;
+                self.fade_below(device, fade)?;
                 self.blend_until_ns = Some(now_ns.saturating_add(blend_ns));
             } else {
                 self.validated_layer.SetEffect(None)?;
@@ -1139,9 +1209,6 @@ impl WindowNode {
             self.live_slot.RemoveAllVisuals()?;
             self.live_slot.SetEffect(None)?;
         }
-        // A new window that shows itself already goes on with that above its first picture. It
-        // is always up to date, and the picture is there if it turns out to be incomplete.
-        self.unfollow_window();
         self.passing = None;
         self.frame.set_shares(true)?;
         self.validated_image = Some(image);
@@ -1155,7 +1222,7 @@ impl WindowNode {
             // Its color stays below until the picture covers it.
             return Ok(());
         }
-        self.configure_backdrop_layer(false, false, false, 0, 0, 0, 0)
+        self.configure_covered_backdrop(reach)
     }
 
     /// Like [`Self::present_validated_gpu_surface`], but a cached picture never

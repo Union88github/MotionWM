@@ -162,6 +162,7 @@ impl StageLaunch {
             pid: node.pid,
             old_width: node.source_frame.width,
             old_height: node.source_frame.height,
+            painted: None,
             target_width: node.end_pose.rect.width,
             target_height: node.end_pose.rect.height,
             not_before_ns: plan.probe_not_before_ns,

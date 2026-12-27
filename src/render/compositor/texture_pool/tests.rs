@@ -167,14 +167,14 @@ fn never_evicts_actively_displayed_textures_and_prioritizes_visible_windows() {
     );
     // Active displayed ref prevents in-place overwrite
     assert!(
-        pool.find_reusable_mut(WindowId(1), 1000, 1000, sdr(168), 1, |p| {
+        pool.find_replaceable_mut(WindowId(1), (1000, 1000), sdr(168), 1, |_, p| {
             Rc::strong_count(p) == 1
         })
         .is_none()
     );
     drop(displayed);
     assert!(
-        pool.find_reusable_mut(WindowId(1), 1000, 1000, sdr(168), 1, |p| {
+        pool.find_replaceable_mut(WindowId(1), (1000, 1000), sdr(168), 1, |_, p| {
             Rc::strong_count(p) == 1
         })
         .is_some()
@@ -685,9 +685,11 @@ fn pinned_window_passes_global_preflight_and_rejected_upload_remains_presentable
             sdr(96),
             rect,
             rect,
-            &tex,
-            width as u32,
-            64,
+            Upload {
+                texture: &tex,
+                size: (width as u32, 64),
+                is_opaque: false,
+            },
             100,
             1,
             None,
@@ -716,12 +718,17 @@ fn pinned_window_passes_global_preflight_and_rejected_upload_remains_presentable
 
 #[cfg(windows)]
 #[test]
-fn stale_upload_leaves_free_surface_untouched_until_expire() {
+fn a_late_picture_does_not_come_back() {
     let (gpu, dcomp, tex) = upload_fixture();
     let rect = Rect::new(0, 0, 64, 64);
     let mut pool = GpuTexturePool::default();
     let window = WindowId(1);
     let upload = |pool: &mut GpuTexturePool| {
+        let upload = Upload {
+            texture: &tex,
+            size: (64, 64),
+            is_opaque: false,
+        };
         pool.upload_validated(
             &gpu,
             &dcomp,
@@ -732,9 +739,7 @@ fn stale_upload_leaves_free_surface_untouched_until_expire() {
             sdr(96),
             rect,
             rect,
-            &tex,
-            64,
-            64,
+            upload,
             100,
             1,
             None,
@@ -745,19 +750,13 @@ fn stale_upload_leaves_free_surface_untouched_until_expire() {
             0,
         )
     };
-    let first = upload(&mut pool).unwrap();
-    let weak = Rc::downgrade(&first);
-    drop(first);
+    let first = Rc::downgrade(&upload(&mut pool).unwrap());
+    assert_eq!(first.strong_count(), 1);
     assert_eq!(pool.remove_window(window), 1);
-    assert_eq!(weak.strong_count(), 1);
+    assert_eq!(first.strong_count(), 0);
     pool.advance_generation(window, 2);
     assert!(upload(&mut pool).is_err());
     assert_eq!(pool.stats().rejected_stale_gen, 1);
-    assert_eq!(weak.strong_count(), 1);
-    pool.expire();
-    assert_eq!(weak.strong_count(), 1);
-    pool.trim_idle();
-    assert_eq!(weak.strong_count(), 0);
 }
 
 #[cfg(windows)]
@@ -778,9 +777,11 @@ fn reused_surface_replaces_stale_density_on_measured_zero_but_preserves_unmeasur
             sdr(96),
             rect,
             rect,
-            &tex,
-            64,
-            64,
+            Upload {
+                texture: &tex,
+                size: (64, 64),
+                is_opaque: false,
+            },
             100,
             1,
             None,
@@ -805,9 +806,11 @@ fn reused_surface_replaces_stale_density_on_measured_zero_but_preserves_unmeasur
             sdr(96),
             rect,
             rect,
-            &tex,
-            64,
-            64,
+            Upload {
+                texture: &tex,
+                size: (64, 64),
+                is_opaque: false,
+            },
             200,
             2,
             None,
@@ -838,9 +841,11 @@ fn reused_surface_replaces_stale_density_on_measured_zero_but_preserves_unmeasur
             sdr(96),
             rect,
             rect,
-            &tex,
-            64,
-            64,
+            Upload {
+                texture: &tex,
+                size: (64, 64),
+                is_opaque: false,
+            },
             300,
             3,
             None,

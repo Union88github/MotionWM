@@ -5,6 +5,7 @@
 //! apps open once a day, so a small file keeps the colors.
 
 use super::*;
+use crate::render::compositor::validation::shows_through;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -18,6 +19,7 @@ const MOST_APPS: usize = 500;
 
 #[derive(Default)]
 pub(super) struct AppColors {
+    /// In BGRA. An app that one sees through has its alpha, and its color without that.
     first_looks: HashMap<u64, [u8; 4]>,
     /// The app of each window. Finding it out takes a moment.
     apps: HashMap<WindowId, u64>,
@@ -33,11 +35,8 @@ impl AppColors {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         for (app, color) in saved {
-            if let (Ok(app), Some([r, g, b])) = (
-                u64::from_str_radix(&app, 16),
-                crate::config::parse_hex_rgb(&color),
-            ) {
-                self.first_looks.entry(app).or_insert([b, g, r, 255]);
+            if let (Ok(app), Some(color)) = (u64::from_str_radix(&app, 16), parse_color(&color)) {
+                self.first_looks.entry(app).or_insert(color);
             }
         }
         self.file = Some(file.to_owned());
@@ -53,7 +52,7 @@ impl AppColors {
         let colors: BTreeMap<_, _> = self
             .first_looks
             .iter()
-            .map(|(app, [b, g, r, _])| (format!("{app:016x}"), format!("#{r:02x}{g:02x}{b:02x}")))
+            .map(|(app, &color)| (format!("{app:016x}"), color_text(color)))
             .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&colors) {
             // It may be the first file of MotionWM on this PC.
@@ -68,6 +67,7 @@ impl AppColors {
     /// answer for the next one of the same app, and any other color a stopgap.
     pub fn learn(&mut self, node: &WindowNode, bgra: [u8; 4], first_look: bool) {
         let app = self.app(node.window, node.hwnd, node.pid);
+        let bgra = own_color(bgra, node.page_alpha);
         let known = self.first_looks.get(&app).copied();
         if known.is_none() || first_look && known != Some(bgra) {
             if self.first_looks.len() >= MOST_APPS {
@@ -115,6 +115,34 @@ impl AppColors {
     }
 }
 
+/// The color of a page without its alpha. A capture has both multiplied.
+fn own_color([b, g, r, _]: [u8; 4], page_alpha: u8) -> [u8; 4] {
+    if !shows_through(page_alpha) {
+        return [b, g, r, 255];
+    }
+    let own = |c: u8| (u32::from(c) * 255 / u32::from(page_alpha.max(1))).min(255) as u8;
+    [own(b), own(g), own(r), page_alpha]
+}
+
+/// `#rrggbb`, and the alpha after it if one sees through the app.
+fn color_text([b, g, r, alpha]: [u8; 4]) -> String {
+    let color = format!("#{r:02x}{g:02x}{b:02x}");
+    match alpha {
+        255 => color,
+        _ => format!("{color}{alpha:02x}"),
+    }
+}
+
+fn parse_color(text: &str) -> Option<[u8; 4]> {
+    let (color, alpha) = text.split_at_checked(7)?;
+    let [r, g, b] = crate::config::parse_hex_rgb(color)?;
+    let alpha = match alpha {
+        "" => 255,
+        _ => u8::from_str_radix(alpha, 16).ok()?,
+    };
+    Some([b, g, r, alpha])
+}
+
 /// The user's setting for apps. Many of them never tell Windows that they are dark.
 fn prefers_dark_apps() -> bool {
     let (mut light, mut size) = (1u32, size_of::<u32>() as u32);
@@ -149,6 +177,16 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_tells_the_color_of_an_app_that_one_sees_through() {
+        let captured = [0x33, 0x20, 0x19, 255];
+        assert_eq!(own_color(captured, 255), captured);
+        let [b, g, r, alpha] = own_color(captured, 204);
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
+        assert!(near(b, 0x40) && near(g, 0x28) && near(r, 0x20) && alpha == 204);
+        assert_eq!(own_color([9, 9, 9, 255], 0), [255, 255, 255, 0]);
+    }
+
+    #[test]
     fn colors_outlive_the_session() {
         let folder = std::env::temp_dir().join(format!("motionwm-colors-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -157,15 +195,16 @@ mod tests {
         colors.keep_in(&file);
         colors.save();
         assert!(!folder.exists());
-        colors.first_looks.insert(7, [1, 2, 3, 255]);
+        let known = HashMap::from([(7, [1, 2, 3, 255]), (8, [0x40, 0x28, 0x20, 204])]);
+        colors.first_looks.clone_from(&known);
         colors.changed = true;
         colors.save();
         let mut next = AppColors::default();
         next.keep_in(&file);
-        assert_eq!(next.first_looks, HashMap::from([(7, [1, 2, 3, 255])]));
+        assert_eq!(next.first_looks, known);
         std::fs::write(&file, "half a fi").unwrap();
         next.keep_in(&file);
-        assert_eq!(next.first_looks.len(), 1);
+        assert_eq!(next.first_looks.len(), 2);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

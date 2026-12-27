@@ -42,6 +42,9 @@ hide_title_bars = false
 # Set enabled to false for instant placement everywhere, or set any duration
 # to 0 to disable that event. Durations are in milliseconds, up to 2000.
 enabled = true
+# Windows also jump to their places while "Animation effects" is off in the
+# settings of Windows (Accessibility, Visual effects). Set false to animate anyway.
+follow_windows = true
 # Renderer selection:
 # - "hybrid": persistent DirectComposition scene graph, GPU texture pool, and
 #   compute-shader frame validation (falls back cleanly to "legacy" if unavailable).
@@ -55,7 +58,7 @@ compositor_slides = true
 # transitions (bounded LRU, falls back cleanly to DWM stills when cold).
 gpu_surface_cache = true
 # Optional hybrid GPU compositor resource & validation tuning:
-# gpu_memory_budget_mb = 160
+# gpu_memory_budget_mb = 160 # Otherwise 1 % of the PC's memory, from 64 to 160.
 # max_cached_surfaces = 20
 # max_variants_per_window = 6
 # capture_retention_ms = 3000
@@ -77,6 +80,8 @@ small_adjustment_ms = 75
 # Swaps of tiles that keep their size. Leave it out to use the value below.
 swap_ms = 165
 reflow_or_swap_ms = 180
+# The border color when the focus moves to another window.
+border_ms = 250
 
 [input]
 # A lone Left Win tap opens Start. While the Wincast launcher runs, it gets this
@@ -84,6 +89,9 @@ reflow_or_swap_ms = 180
 bare_win_message = "Wincast_Toggle"
 route_launcher_to_cursor_monitor = true
 resize_step_percent = 2
+# Hold Left Win and drag from anywhere inside a window: the left mouse button moves it, the
+# right one resizes it.
+drag_with_win = true
 
 [bar_compat]
 # GlazeWM v3 compatible WebSocket IPC server for YASB, Caelestia, Zebar, and custom bars.
@@ -108,7 +116,7 @@ bind_addr = "127.0.0.1:6123"
 # exclude_title_regex = 'settings'
 # action = "float"
 # centered = false
-# topmost = true
+# topmost = true # Above all tiles, also when you click on one.
 
 [[rules]]
 name = "float-task-manager"

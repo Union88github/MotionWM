@@ -181,8 +181,8 @@ impl HybridCompositor {
         targets
     }
 
-    /// The app has painted a size that its tile only passes on its way. That is newer than
-    /// what the tile shows.
+    /// The app has painted a size that its tile only passes on its way. That can be better
+    /// than what the tile shows.
     pub(super) fn offer_passing_size(
         &mut self,
         window: WindowId,
@@ -196,17 +196,15 @@ impl HybridCompositor {
             .filter(|s| s.visible && s.scale == frame.capture_scale)
             .and_then(|s| s.nodes.get_mut(&window))
             .filter(|n| n.sm.is_active());
-        let Some(node) = node else {
+        let size = (frame.width as i32, frame.height as i32);
+        let Some(node) = node.filter(|n| n.wants_passing_size(size)) else {
             return;
         };
-        let size = (frame.width as i32, frame.height as i32);
         let picture = self.pool.create_provisional_surface(
             &self.dev.gpu,
             &self.dev.dcomp,
             Rect::new(0, 0, size.0, size.1),
-            &frame.texture,
-            frame.width,
-            frame.height,
+            frame.upload(),
         );
         let Ok(picture) = picture else {
             return;

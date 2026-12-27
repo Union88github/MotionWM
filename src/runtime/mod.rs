@@ -85,7 +85,9 @@ pub mod live {
     use crate::commands::ManagerCommand;
     use crate::compat_ws::{BarStateSnapshot, BarWindowMeta, CompatCommand, CompatWsServer};
     use crate::config::{MotionConfig, PreparedConfig};
-    use crate::controller::{Controller, ExternalWindowEvent, FocusPolicy, MotionIntent};
+    use crate::controller::{
+        Controller, ControllerError, ExternalWindowEvent, FocusPolicy, MotionIntent,
+    };
     use crate::displays::{DisplayInfo, inspect_displays};
     use crate::input::{InputAction, broadcast_wincast_toggle_cached, cursor_position};
     use crate::ipc::{
@@ -100,12 +102,13 @@ pub mod live {
     use crate::render::compositor::ActiveRenderer;
     use crate::render::compositor::scene::Occasion;
     use crate::rules::{RuleEngine, WindowIdentity, WindowRuleAction};
+    use crate::timeline::{MotionTimeline, TrackTarget, TransitionKind};
     use crate::win32::events::{
         NewWindowWatcher, SystemEvent, SystemEventWindow, WinEventWatcher, take_mouse_moved,
     };
     use crate::win32::hooks::KeyboardHookGuard;
     use crate::win32::launcher_border::LauncherBorder;
-    use crate::win32::{PlatformBackend, Win32Backend};
+    use crate::win32::{Band, PlatformBackend, Win32Backend};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::Threading::{
@@ -117,7 +120,10 @@ pub mod live {
         QS_ALLINPUT, WM_CLOSE, WM_NULL,
     };
 
+    mod edges;
     mod events;
+    mod floats;
+    mod grab;
     mod openings;
     mod reload;
     mod session;
@@ -127,6 +133,10 @@ pub mod live {
     pub use session::run_live_session;
     use session::*;
 
+    #[cfg(test)]
+    mod film;
+    #[cfg(test)]
+    mod test_session;
     #[cfg(test)]
     mod tests;
 
@@ -277,6 +287,12 @@ pub mod live {
         activity: Activity,
         pending_hides: PendingHides,
         openings: openings::Openings,
+        floats: floats::Floats,
+        edge_drag: Option<edges::EdgeDrag>,
+        /// The window that follows the mouse.
+        carried: Option<grab::Carried>,
+        /// For which state of the desktop the mouse knows its windows.
+        offered: (u64, usize),
         last_settle_poll: Instant,
         wincast_message: Option<(String, u32)>,
         pacer: CompositorPacer,
@@ -502,6 +518,9 @@ pub mod live {
             // Alt+Tab can reveal a shell-cloaked HWND before the workspace changes.
             // Ignore stale foreground handles during our own focus transition grace window.
             let foreground = self.controller.backend().foreground_hwnd();
+            if foreground != self.focus.last_foreground {
+                self.check_floats(now_ms);
+            }
             // Wincast may also be opened by its own shortcut or tray icon.
             if foreground != self.focus.last_foreground
                 && let Some(hwnd) = foreground
@@ -628,6 +647,7 @@ pub mod live {
             self.pointer_enabled()
                 && !self.controller.model().is_paused()
                 && self.controller.model().dragging_window().is_none()
+                && self.edge_drag.is_none()
                 && !self.renderer.is_visible()
                 && self.focus.launcher.is_none()
                 && (!self.config.layout.focus_follows_cursor || self.focus.pending.is_none())
@@ -743,6 +763,12 @@ pub mod live {
             })
     }
 
+    fn is_floating(model: &WorkspaceModel, window: WindowId) -> bool {
+        model
+            .window(window)
+            .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }))
+    }
+
     fn is_managed_window_fullscreen(
         controller: &Controller<Win32Backend>,
         hwnd: isize,
@@ -793,9 +819,12 @@ pub mod live {
             Some(WindowMode::NativeFullscreen { .. })
         ) {
             controller.backend_mut().restore_style(meta.fingerprint);
-            let _ = controller
-                .backend_mut()
-                .apply_decorations(meta.fingerprint, None, false);
+            let _ = controller.backend_mut().apply_decorations(
+                meta.fingerprint,
+                None,
+                Duration::ZERO,
+                false,
+            );
             return;
         }
         let appearance = &config.appearance;
@@ -805,19 +834,22 @@ pub mod live {
         } else {
             appearance.unfocused_opacity
         };
-        let floating = controller
-            .model()
-            .window(meta.window_id)
-            .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }));
+        let floating = is_floating(controller.model(), meta.window_id);
         if floating && let Some(flags) = meta.float_options {
             controller.model_mut().float_flags(meta.window_id, flags);
         }
-        let topmost = meta.float_options.filter(|_| floating).map(|(_, top)| top);
+        let band = if controller.model().is_on_top(meta.window_id) {
+            Band::Floating
+        } else if floating && meta.float_options.is_some() {
+            Band::Normal
+        } else {
+            Band::Own
+        };
         controller.backend_mut().apply_style(
             meta.fingerprint,
             appearance.hide_title_bars && !floating,
             opacity,
-            topmost,
+            band,
         );
         let color = if highlighted == Some(meta.window_id) {
             &config.appearance.focused_border_hex
@@ -827,6 +859,7 @@ pub mod live {
         let _ = controller.backend_mut().apply_decorations(
             meta.fingerprint,
             Some(color),
+            config.motion.border_fade(),
             config.appearance.rounded_corners,
         );
     }

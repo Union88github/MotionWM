@@ -78,6 +78,21 @@ impl Rect {
         self.y.saturating_add(self.height)
     }
 
+    /// Where it starts and ends along an axis.
+    pub(crate) const fn span(self, axis: SplitAxis) -> (i32, i32) {
+        match axis {
+            SplitAxis::Horizontal => (self.left(), self.right()),
+            SplitAxis::Vertical => (self.top(), self.bottom()),
+        }
+    }
+
+    /// Where one of its sides is.
+    pub(crate) const fn edge(self, side: Direction) -> i32 {
+        let (axis, at_end) = side.along();
+        let (start, end) = self.span(axis);
+        if at_end { end } else { start }
+    }
+
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.width <= 0 || self.height <= 0
@@ -171,6 +186,18 @@ pub enum Direction {
     Right,
     Up,
     Down,
+}
+
+impl Direction {
+    /// The axis that it follows, and whether it goes to the right or lower end of that.
+    pub(crate) const fn along(self) -> (SplitAxis, bool) {
+        match self {
+            Self::Left => (SplitAxis::Horizontal, false),
+            Self::Right => (SplitAxis::Horizontal, true),
+            Self::Up => (SplitAxis::Vertical, false),
+            Self::Down => (SplitAxis::Vertical, true),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]

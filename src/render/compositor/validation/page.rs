@@ -11,7 +11,7 @@
 //! A second set of rows at fixed distances from the lower edge does the same for pages that
 //! hang there, like chats (see `hang`).
 
-use crate::render::compositor::window_node::fitted::border_px;
+use std::ops::Range;
 use std::sync::Arc;
 
 mod across;
@@ -48,6 +48,8 @@ const EMPTY_SHARE: f32 = 0.93;
 /// Cells next to the old page that belong to the strip, whatever a side panel at the new
 /// edge shows.
 const SEAM: u32 = 4;
+/// An edge with less cells cannot tell where a page ends.
+const LEAST_END: usize = 8;
 /// In-between frames keep 89 to 100 % of the old page.
 const OLD_PAGE: f32 = 0.85;
 /// A page that was laid out again keeps at most 46 % where it was, unless most of it is
@@ -63,6 +65,8 @@ const SAME_LAYOUT: f32 = 0.95;
 /// narrow column that wraps again by nine in eight rows.
 const PART_CELLS: usize = 6;
 const PART_ROWS: usize = 3;
+/// So many cells reach further from an edge than a scroll bar or a status bar.
+const EDGE_CELLS: u32 = 2;
 
 /// How far up from the bottom edge a status bar or an input field starts, in logical pixels.
 const BAR_LOGICAL_PX: i32 = 48;
@@ -120,6 +124,15 @@ impl Cell {
     }
 }
 
+/// The window that a page map is made from, in physical pixels.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) struct Shape {
+    pub size: (u32, u32),
+    pub dpi: u32,
+    /// So much at the right and at the lower edge belongs to the frame of the window.
+    pub frame: (u32, u32),
+}
+
 /// The cell size in physical pixels, and the number of whole cells per axis.
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -130,9 +143,9 @@ pub(super) struct PageGrid {
 }
 
 impl PageGrid {
-    pub fn new((width, height): (u32, u32), dpi: u32) -> Self {
-        let height = Self::page_height(height, dpi);
-        let mut cell = (CELL_LOGICAL_PX * dpi.max(96) / 96).max(CELL_LOGICAL_PX);
+    pub fn new(window: &Shape) -> Self {
+        let (width, height) = (window.size.0, Self::page_height(window));
+        let mut cell = (CELL_LOGICAL_PX * window.dpi.max(96) / 96).max(CELL_LOGICAL_PX);
         while (width / cell) as usize * (height / cell) as usize > MAX_PAGE_CELLS {
             cell += 4;
         }
@@ -143,15 +156,15 @@ impl PageGrid {
         }
     }
 
-    /// The border of a window is no part of its page. It keeps its distance from the lower
+    /// The frame of a window is no part of its page. It keeps its distance from the lower
     /// edge even if nothing else does.
-    fn page_height(window: u32, dpi: u32) -> u32 {
-        window.saturating_sub(border_px(dpi) as u32)
+    fn page_height(window: &Shape) -> u32 {
+        window.size.1.saturating_sub(window.frame.1)
     }
 
     /// The line of pixels where the rows from below start, which is less than a cell.
-    pub fn first_low(self, window: u32, dpi: u32) -> u32 {
-        Self::page_height(window, dpi).saturating_sub(self.rows * self.cell)
+    pub fn first_low(self, window: &Shape) -> u32 {
+        Self::page_height(window).saturating_sub(self.rows * self.cell)
     }
 
     pub fn len(self) -> usize {
@@ -172,16 +185,18 @@ pub struct PageMap {
     dpi: u32,
     /// The size of the picture, which can end in the middle of a cell.
     size: (u32, u32),
+    frame: (u32, u32),
     /// First the cells of the rows from the top, then maybe those of the rows from below.
     cells: Arc<[Cell]>,
 }
 
 impl PageMap {
-    pub(super) fn new(grid: PageGrid, dpi: u32, size: (u32, u32), cells: &[u32]) -> Self {
+    pub(super) fn new(grid: PageGrid, window: Shape, cells: &[u32]) -> Self {
         Self {
             grid,
-            dpi,
-            size,
+            dpi: window.dpi,
+            size: window.size,
+            frame: window.frame,
             cells: cells.iter().map(|&c| Cell(c)).collect(),
         }
     }
@@ -192,6 +207,11 @@ impl PageMap {
 
     pub(in crate::render::compositor) fn size(&self) -> (i32, i32) {
         (self.size.0 as i32, self.size.1 as i32)
+    }
+
+    fn window(&self) -> Shape {
+        let (size, dpi, frame) = (self.size, self.dpi, self.frame);
+        Shape { size, dpi, frame }
     }
 
     pub(in crate::render::compositor) fn cell_px(&self) -> i32 {
@@ -247,7 +267,7 @@ impl PageMap {
                 }
             }
         }
-        (structured >= enough).then(|| same as f32 / structured as f32)
+        (structured >= enough).then_some(same as f32 / structured as f32)
     }
 
     /// Whether nothing is drawn below the toolbar yet.
@@ -261,7 +281,7 @@ impl PageMap {
     /// Whether this is the page of `other`, cut off or with room around it. The window
     /// had the size `old` when that page was laid out.
     fn has_page_of(&self, other: &Self, old: (i32, i32)) -> Option<bool> {
-        let enough = if self.strip(old) == Some(Strip::Empty) {
+        let enough = if matches!(self.strip(old), Some(Strip::Empty(_))) {
             CHANGED_PAGE
         } else {
             OLD_PAGE
@@ -355,6 +375,38 @@ impl PageMap {
         })
     }
 
+    /// Whether everything at the edge of the window has moved with it. The other window had the
+    /// same page, which starts at the pixel row `top`, and nearly the same size. Where a page
+    /// is plain up to its edge, there is nothing that could move.
+    fn has_moved_edge(&self, other: &Self, top: Option<i32>) -> bool {
+        // The cells before the frame of a window that is so large.
+        let whole = |size: u32, frame: u32| size.saturating_sub(frame) / self.grid.cell;
+        let before = |count: u32| count.saturating_sub(EDGE_CELLS)..count;
+        let [width, height] = [other.size.0, other.size.1];
+        let (cols, rows) = (whole(width, self.frame.0), whole(height, self.frame.1));
+        let common = (
+            whole(self.size.0.min(width), self.frame.0),
+            whole(self.size.1.min(height), self.frame.1),
+        );
+        let differs = |x: u32, y: u32| !self.at(x, y).equals(other.at(x, y));
+        let is_plain = |x: u32, y: u32, to: (u32, u32)| {
+            let cell = other.at(x, y);
+            cell.contrast() <= TOLERANCE && cell.equals(other.at(to.0, to.1))
+        };
+        let lines = self.first_row(top)..common.1;
+        let at_right = lines
+            .clone()
+            .filter(|&y| before(common.0).any(|x| differs(x, y)));
+        let has_right = lines.filter(|&y| !before(cols).all(|x| is_plain(x, y, (cols - 1, y))));
+        let below = (0..common.0).filter(|&x| before(common.1).any(|y| differs(x, y)));
+        let has_below =
+            (0..common.0).filter(|&x| !before(rows).all(|y| is_plain(x, y, (x, rows - 1))));
+        (self.size.0 == width || at_right.count() >= PART_ROWS || has_right.count() < PART_ROWS)
+            && (self.size.1 == height
+                || below.count() >= PART_ROWS
+                || has_below.count() < PART_ROWS)
+    }
+
     /// Whether this is another page than `other`, and not just one with a video in it.
     pub(in crate::render::compositor) fn is_other_page(&self, other: &Self) -> bool {
         let everywhere = (u32::MAX, u32::MAX);
@@ -383,27 +435,84 @@ impl PageMap {
         }
         let everywhere = (u32::MAX, u32::MAX);
         let seam = (old_cols + SEAM, old_rows + SEAM);
-        let empty = |outer| {
-            let (share, _) = self.color_shares((old_cols, old_rows), outer)?;
-            Some(share >= EMPTY_SHARE)
-        };
         // Chromium can fill the first part of the strip with the page's color and leave the
         // rest as it is.
-        let (_, both) = self.color_shares((old_cols, old_rows), everywhere)?;
-        Some(if empty(everywhere)? {
-            Strip::Empty
-        } else if empty(seam) == Some(true) {
+        let shares = self.color_shares((old_cols, old_rows), everywhere)?;
+        let seam = self.color_shares((old_cols, old_rows), seam);
+        Some(if shares.first >= EMPTY_SHARE {
+            Strip::Empty(shares.color)
+        } else if seam.is_some_and(|seam| seam.first >= EMPTY_SHARE) {
             Strip::EmptySeam
-        } else if both >= EMPTY_SHARE {
+        } else if shares.both >= EMPTY_SHARE {
             Strip::TwoColors
         } else {
             Strip::Painted
         })
     }
 
-    /// The share of the most common flat color between two rectangles from the top left, and
-    /// of the two most common ones together.
-    fn color_shares(&self, inner: (u32, u32), outer: (u32, u32)) -> Option<(f32, f32)> {
+    /// Whether the page ends where the window did before, and only a `color` is left there
+    /// that the page does not have. Chromium can be done with the layout before it has drawn
+    /// the new part, and shows the color behind the page until then.
+    fn ends_at(&self, old: (i32, i32), color: u8) -> bool {
+        // A photo in the middle can end here too. Then it has the same margin on both sides.
+        if self.has_margin(old, color) {
+            return false;
+        }
+        // The last two whole cells before each edge that has moved, all along the edge.
+        let end = |old: i32, now: u32, count: u32| {
+            let cells = (old.max(0) as u32).saturating_sub(self.border()) / self.grid.cell;
+            let cells = cells.min(count);
+            (cells, cells >= 2 && old + self.cell_px() <= now as i32)
+        };
+        let (cols, is_wider) = end(old.0, self.size.0, self.grid.cols);
+        let (rows, is_higher) = end(old.1, self.size.1, self.grid.rows);
+        let below = (1..cols).filter(|_| is_higher);
+        let below = below.map(|x| [1, 2].map(|up| self.at(x, rows - up)));
+        let right = (self.toolbar_rows()..rows).filter(|_| is_wider);
+        let right = right.map(|y| [1, 2].map(|left| self.at(cols - left, y)));
+        let ends: Vec<_> = below.chain(right).collect();
+        // What is behind a text is the darkest or the lightest part of it.
+        let has_color = |cell: &Cell| {
+            let mut ends = [cell.min(), cell.max()].into_iter();
+            ends.any(|end| end.abs_diff(color) <= TOLERANCE)
+        };
+        let is_empty = |cell: &Cell| cell.contrast() <= TOLERANCE && has_color(cell);
+        let is_other =
+            |cells: &&[Cell; 2]| !cells.iter().all(has_color) && !cells.iter().any(is_empty);
+        ends.len() >= LEAST_END && ends.iter().filter(is_other).count() * 4 >= ends.len() * 3
+    }
+
+    /// Whether a page that is wider or higher than `old` begins with a margin that is as large
+    /// as what is new, in this `color`.
+    fn has_margin(&self, old: (i32, i32), color: u8) -> bool {
+        let new = |old: i32, now: u32| (now as i32 - old).max(0) as u32 / self.grid.cell;
+        let (by_cols, by_rows) = (new(old.0, self.size.0), new(old.1, self.size.1));
+        let (cols, rows) = (
+            self.grid.cols.saturating_sub(1),
+            self.grid.rows.saturating_sub(1),
+        );
+        let top = self.toolbar_rows();
+        let is_empty = |columns: Range<u32>, lines: Range<u32>| {
+            let cells = lines.flat_map(|y| columns.clone().map(move |x| (x, y)));
+            let (mut all, mut empty) = (0usize, 0usize);
+            for cell in cells.map(|(x, y)| self.at(x, y)) {
+                all += 1;
+                let is_plain = cell.contrast() <= TOLERANCE;
+                empty += usize::from(is_plain && cell.mean().abs_diff(color) <= TOLERANCE);
+            }
+            all >= LEAST_END && empty as f32 >= all as f32 * EMPTY_SHARE
+        };
+        // It can reach a bit into the new part, and as far into this one.
+        let most = |new: u32| new.saturating_sub(EDGE_CELLS);
+        let left = || is_empty(1..most(by_cols).min(cols), top..rows);
+        let above = || is_empty(1..cols, top..most(by_rows).min(rows));
+        // What has not grown has no part in it.
+        (by_cols > 0 || by_rows > 0) && (by_cols == 0 || left()) && (by_rows == 0 || above())
+    }
+
+    /// How much of the part between two rectangles from the top left has the most common flat
+    /// color, and how much has one of the two most common ones.
+    fn color_shares(&self, inner: (u32, u32), outer: (u32, u32)) -> Option<Shares> {
         // The last cells can hold the border and what lies behind round corners.
         let cols = self.grid.cols.saturating_sub(1);
         let rows = self.grid.rows.saturating_sub(1).min(outer.1);
@@ -430,20 +539,32 @@ impl PageMap {
             let near = |at: usize| colors[at - 1..=at + 1].iter().sum::<usize>();
             let at = (1..255).max_by_key(|&at| near(at)).unwrap_or(1);
             let count = near(at);
+            let color = (at - 1..=at + 1).max_by_key(|&at| colors[at]);
             colors[at - 1..=at + 1].fill(0);
-            count
+            (count, color.unwrap_or(at) as u8)
         };
-        let first = take_most_common();
-        let both = first + take_most_common();
-        Some((first as f32 / total as f32, both as f32 / total as f32))
+        let (first, color) = take_most_common();
+        let both = first + take_most_common().0;
+        Some(Shares {
+            first: first as f32 / total as f32,
+            both: both as f32 / total as f32,
+            color,
+        })
     }
+}
+
+/// See [`PageMap::color_shares`].
+struct Shares {
+    first: f32,
+    both: f32,
+    color: u8,
 }
 
 /// The part of a window beyond its old size.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum Strip {
-    /// All of it has one flat color.
-    Empty,
+    /// All of it has this flat color.
+    Empty(u8),
     /// Only the part next to the old page has. A browser shows this while its side panel
     /// is already at the new edge, and a finished editor next to its minimap.
     EmptySeam,
@@ -495,6 +616,8 @@ pub(in crate::render::compositor) struct PageTracker {
     first: Option<PageMap>,
     /// The app was so quick that even the first frame shows its new page.
     first_is_new: bool,
+    /// There was a frame whose new part was still bare. It can have the new layout already.
+    saw_bare_part: bool,
     /// Where the page starts in the window, if that is known.
     top: Option<i32>,
 }
@@ -522,11 +645,24 @@ impl PageTracker {
             .map(|b| b.size)
     }
 
-    /// Whether this is the page that was seen at the size `old`.
-    pub fn shows_page_of(&self, page: &PageMap, old: (i32, i32)) -> bool {
-        self.before
-            .iter()
-            .any(|b| b.size == old && page.shows_words_of(&b.page, old))
+    /// The pages that were seen at the size `old` and look like this one.
+    fn pages_of(&self, page: &PageMap, old: (i32, i32)) -> impl Iterator<Item = &PageMap> {
+        let seen = self.before.iter().filter(move |b| b.size == old);
+        seen.map(|b| &b.page)
+            .filter(move |b| page.shows_words_of(b, old))
+    }
+
+    /// Judges a frame of a window whose size has changed by less than one cell. That cannot
+    /// change a layout, so the page is the one of before. But a scroll bar or a status bar
+    /// comes along with the edge, and Chromium cuts it off first. `None` for another page.
+    pub fn judge_small_step(&self, page: &PageMap, old: (i32, i32)) -> Option<PageState> {
+        let mut pages = self.pages_of(page, old).peekable();
+        pages.peek()?;
+        Some(if pages.all(|b| page.has_moved_edge(b, self.top)) {
+            PageState::Known
+        } else {
+            PageState::Unchanged
+        })
     }
 
     /// Whether this still is one of the pages from before, which the one that is `known`
@@ -577,12 +713,30 @@ impl PageTracker {
         }
         let first = self.first.get_or_insert_with(|| page.clone());
         match page.strip(old) {
-            Some(Strip::Empty) => PageState::Unfinished,
+            Some(Strip::Empty(_)) => PageState::Unfinished,
             // The page has reached the new area.
             Some(Strip::Painted) => PageState::New,
             _ if had_page && page.has_page_of(first, old).unwrap_or(true) => PageState::Unchanged,
             _ => PageState::New,
         }
+    }
+
+    /// Notes a frame whose new part is still bare, so it is not the page yet.
+    pub fn note_bare_part(&mut self, page: &PageMap) {
+        self.note_first(page, self.laid_out_for(page).is_some());
+        self.saw_bare_part = true;
+    }
+
+    fn note_first(&mut self, page: &PageMap, is_from_before: bool) {
+        if self.first.is_some() {
+            return;
+        }
+        let sees_other_page = |b: &EarlierPage| {
+            let share = page.page_share(&b.page, b.size);
+            b.is_current && share.is_some_and(|share| share < FIRST_IS_NEW)
+        };
+        self.first_is_new = !is_from_before && self.before.iter().any(sees_other_page);
+        self.first = Some(page.clone());
     }
 
     /// Judges a frame of a window that had the size `old` before.
@@ -592,23 +746,23 @@ impl PageTracker {
             return PageState::Known;
         }
         let laid_out_for = self.laid_out_for(page);
-        if self.first.is_none() {
-            let sees_other_page = |b: &EarlierPage| {
-                let share = page.page_share(&b.page, b.size);
-                b.is_current && share.is_some_and(|share| share < FIRST_IS_NEW)
-            };
-            self.first_is_new = laid_out_for.is_none() && self.before.iter().any(sees_other_page);
+        self.note_first(page, laid_out_for.is_some());
+        let strip = page.strip(laid_out_for.unwrap_or(old));
+        if matches!(strip, Some(Strip::Empty(color)) if page.ends_at(old, color)) {
+            return PageState::Unfinished;
         }
-        let first = self.first.get_or_insert_with(|| page.clone());
         if page.goes_on_behind(&self.before, old, self.top) {
             return PageState::New;
         }
-        let is_old = laid_out_for.is_some()
-            || (!self.first_is_new && page.has_page_of(first, old).unwrap_or(true));
-        match page.strip(laid_out_for.unwrap_or(old)) {
+        let is_first = |first| page.has_page_of(first, old).unwrap_or(true);
+        let is_first = !self.first_is_new && self.first.as_ref().is_none_or(is_first);
+        let is_old = laid_out_for.is_some() || is_first;
+        match strip {
             // The page has reached the new area.
             Some(Strip::Painted) => PageState::New,
-            Some(Strip::Empty) if is_old => PageState::Unfinished,
+            // Nobody knows whether the first one had the old layout or the new one.
+            _ if is_old && laid_out_for.is_none() && self.saw_bare_part => PageState::PartlyNew,
+            Some(Strip::Empty(_)) if is_old => PageState::Unfinished,
             None if is_old && self.is_partly_new(page) => PageState::PartlyNew,
             Some(Strip::EmptySeam | Strip::TwoColors) | None if is_old => PageState::Unchanged,
             _ => PageState::New,
@@ -619,8 +773,19 @@ impl PageTracker {
 #[cfg(test)]
 pub(in crate::render::compositor) mod tests {
     use super::*;
+    use crate::render::compositor::window_node::fitted::border_px;
 
     const EMPTY: (u8, u8) = (20, 20);
+
+    /// A window whose frame is just its border.
+    fn shape(size: (u32, u32), dpi: u32) -> Shape {
+        let border = border_px(dpi) as u32;
+        Shape {
+            size,
+            dpi,
+            frame: (border, border),
+        }
+    }
 
     /// A window of `cols` by `rows` cells, drawn from the darkest and brightest luma of
     /// every cell.
@@ -641,17 +806,21 @@ pub(in crate::render::compositor) mod tests {
                 u32::midpoint(lo.into(), hi.into()) | u32::from(lo) << 8 | u32::from(hi) << 16
             })
             .collect();
-        PageMap::new(grid, 96, (cols * 16, rows * 16), &cells)
+        PageMap::new(grid, shape((cols * 16, rows * 16), 96), &cells)
     }
 
     /// The map of a picture with the given luma, made like the shader does.
     pub(in crate::render::compositor) fn drawn(
-        (width, height): (u32, u32),
+        size: (u32, u32),
         dpi: u32,
         draw: impl Fn(u32, u32) -> u8,
     ) -> PageMap {
-        let grid = PageGrid::new((width, height), dpi);
-        let cell = grid.cell;
+        drawn_in(shape(size, dpi), draw)
+    }
+
+    pub(super) fn drawn_in(window: Shape, draw: impl Fn(u32, u32) -> u8) -> PageMap {
+        let grid = PageGrid::new(&window);
+        let (width, cell) = (window.size.0, grid.cell);
         // Nothing is outside of the picture.
         let luma = |x: u32, y: u32| if x < width { draw(x, y) } else { 0 };
         let corners = |top: u32| {
@@ -662,10 +831,10 @@ pub(in crate::render::compositor) mod tests {
             .map(|at| cell_from_top(&luma, cell, at))
             .collect();
         if grid.sets() > 1 {
-            let low = corners(grid.first_low(height, dpi));
+            let low = corners(grid.first_low(&window));
             cells.extend(low.map(|at| cell_from_below(&luma, cell, at)));
         }
-        PageMap::new(grid, dpi, (width, height), &cells)
+        PageMap::new(grid, window, &cells)
     }
 
     /// The columns of a cell that are sampled.
@@ -1093,6 +1262,197 @@ pub(in crate::render::compositor) mod tests {
         assert_eq!(tracker.judge(&finished, old), PageState::New);
     }
 
+    /// A photo behind the page grows with the window, so that all of it changes, and Chromium
+    /// draws the new part later.
+    #[test]
+    fn a_page_that_ends_where_the_window_did_is_not_done() {
+        // With text on it, and as high as the window. It is drawn up to a height.
+        let photo = |(w, h): (u32, u32), (right, low): (u32, u32), behind: u8| {
+            // Chromium leaves a pixel more to the frame at this scale.
+            let window = Shape {
+                size: (w, h),
+                dpi: 120,
+                frame: (2, 2),
+            };
+            drawn_in(window, move |x, y| {
+                if x.min(y) < 1 || x + 2 >= w || y + 2 >= h {
+                    return 192;
+                }
+                if x >= right || y >= low {
+                    return behind;
+                }
+                let is_text = y % 24 < 11 && x > 30 && x % 180 < 150 && (x * 7 + y * 3) % 5 < 2;
+                let sky = 44 - (y * 36 / h) as u8 + (x * 4 / w) as u8;
+                if is_text { 200 } else { sky }
+            })
+        };
+        let before = (680, 633);
+        for size in [(680, 810), (990, 633), (900, 900), (680, 760)] {
+            let judge = |now: PageMap| {
+                let old = (before.0 as i32, before.1 as i32);
+                let page = EarlierPage {
+                    is_current: true,
+                    ..seen(old, photo(before, before, 30))
+                };
+                let judge = |top: Option<i32>| {
+                    let tracker = PageTracker::new(vec![page.clone()], None);
+                    tracker.with_page_at(top).judge(&now, old)
+                };
+                // Whether there is room for the bars of a browser makes no difference.
+                let state = judge(None);
+                assert_eq!(judge(Some(0)), state, "{size:?}");
+                state
+            };
+            // The border of the window was no part of its page.
+            for drawn in [before, (before.0 - 2, before.1 - 2)] {
+                for behind in [30, 90, 255] {
+                    let state = judge(photo(size, drawn, behind));
+                    assert_eq!(state, PageState::Unfinished, "{size:?} {behind}");
+                }
+            }
+            assert_eq!(judge(photo(size, size, 30)), PageState::New, "{size:?}");
+        }
+    }
+
+    /// A step that is smaller than a cell leaves the page as it is, but Chromium cuts off what
+    /// is at the edges, or leaves it where it was, until it has drawn the new size.
+    #[test]
+    fn a_small_step_is_done_when_the_bars_at_the_edge_have_come_along() {
+        // Text with a scroll bar and a status bar, for a window of the size `own`.
+        let page = |own: (u32, u32), size: (u32, u32), has_bars: bool, text: u32| {
+            drawn(size, 120, move |x, y| {
+                let is_letter = (24..150).contains(&x) && (x * 7 + y * 3) % 5 < 2;
+                let is_text = y < text && y % 26 < 13 && is_letter;
+                match (x + 20 >= own.0, y + 36 >= own.1) {
+                    _ if x >= own.0 || y >= own.1 => 20,
+                    (_, true) if has_bars => 105,
+                    (true, _) if has_bars && (90..240).contains(&y) => 159,
+                    (true, _) if has_bars => 43,
+                    _ if is_text => 200,
+                    _ => 20,
+                }
+            })
+        };
+        let old = (425, 880);
+        let judge = |now: &PageMap, has_bars, text| {
+            let size = (old.0 as i32, old.1 as i32);
+            let before = seen(size, page(old, old, has_bars, text));
+            let tracker = PageTracker::new(vec![before], None).with_page_at(Some(0));
+            tracker.judge_small_step(now, size)
+        };
+        let sizes = [(410, 880), (408, 880), (441, 880), (425, 866), (425, 895)];
+        for size in sizes {
+            let state = judge(&page(size, size, true, 900), true, 900);
+            assert_eq!(state, Some(PageState::Known), "{size:?}");
+            let state = judge(&page(old, size, true, 900), true, 900);
+            assert_eq!(state, Some(PageState::Unchanged), "{size:?}");
+            // Without bars, nothing has to come along. It looks the same, done or not.
+            let state = judge(&page(size, size, false, 700), false, 700);
+            assert_eq!(state, Some(PageState::Known), "{size:?}");
+            // But a text that goes on below the edge looks like one of them.
+            let state = judge(&page(size, size, false, 900), false, 900);
+            let is_plain = size.1 == old.1;
+            assert_eq!(state == Some(PageState::Known), is_plain, "{size:?}");
+        }
+        let other = drawn((410, 880), 120, |x, y| {
+            ((x / 9 * 37 + y / 11 * 91) % 200) as u8
+        });
+        assert_eq!(judge(&other, true, 900), None);
+    }
+
+    /// The first frame can have a bare part and the new layout already. The same layout with
+    /// all of it drawn is no old page then.
+    #[test]
+    fn a_page_that_follows_a_bare_part_can_be_the_new_one() {
+        let old = (50 * 16, 40 * 16);
+        // So little is new that it only has the padding of the page.
+        let wider = |wraps_at: u32| page(53, 40, wraps_at);
+        let after = |before: &[EarlierPage], bare: u32, next: u32| {
+            let mut tracker = PageTracker::new(before.to_vec(), None);
+            tracker.note_bare_part(&wider(bare));
+            tracker.judge(&wider(next), old)
+        };
+        let known = seen(old, page(50, 40, 50));
+        for before in [&[][..], std::slice::from_ref(&known)] {
+            assert_eq!(after(before, 53, 53), PageState::PartlyNew);
+            assert_eq!(after(before, 50, 53), PageState::New);
+        }
+        assert_eq!(
+            after(std::slice::from_ref(&known), 50, 50),
+            PageState::Unchanged
+        );
+        // It was on screen right before, so everything else is new.
+        let current = EarlierPage {
+            is_current: true,
+            ..known
+        };
+        assert_eq!(
+            after(std::slice::from_ref(&current), 53, 53),
+            PageState::New
+        );
+        assert_eq!(after(&[current], 50, 50), PageState::Unchanged);
+    }
+
+    /// It can end where the window did before, and has the same margin on both sides.
+    #[test]
+    fn a_photo_in_the_middle_is_done_wherever_it_ends() {
+        let viewer = |(w, h): (u32, u32), photo: (u32, u32)| {
+            let (left, top) = ((w - photo.0) / 2, (h - photo.1) / 2);
+            drawn((w, h), 96, move |x, y| {
+                let is_photo =
+                    (left..left + photo.0).contains(&x) && (top..top + photo.1).contains(&y);
+                let detail = (x / 9 * 37 + y / 11 * 91) % 120;
+                if is_photo { 90 + detail as u8 } else { 24 }
+            })
+        };
+        for ends_at in (940..1060).step_by(4) {
+            let long = ends_at * 2 - 1500;
+            for is_wide in [true, false] {
+                let turned = |(a, b): (u32, u32)| if is_wide { (a, b) } else { (b, a) };
+                let (old, new) = (turned((1000, 700)), turned((1500, 700)));
+                let before = EarlierPage {
+                    is_current: true,
+                    ..seen(
+                        (old.0 as i32, old.1 as i32),
+                        viewer(old, turned((525, 700))),
+                    )
+                };
+                let size = before.size;
+                let mut tracker = PageTracker::new(vec![before], None);
+                let state = tracker.judge(&viewer(new, turned((long, 700))), size);
+                assert_eq!(state, PageState::New, "{ends_at} {is_wide}");
+            }
+        }
+    }
+
+    /// An empty part can belong to a page that is done: its text ends above it, or there is
+    /// a picture that has nothing to do with the size of the window.
+    #[test]
+    fn an_empty_part_in_the_color_of_the_page_is_done() {
+        let page = |(w, h): (u32, u32), picture: u32, text: u8| {
+            drawn((w, h), 120, move |x, y| {
+                let is_letter = y % 24 < 11 && x % 170 > 30 && (x * 7 + y * 3) % 5 < 2;
+                match (y < picture, y < 500 && is_letter) {
+                    (true, _) => 90 + (x * 40 / w) as u8,
+                    (_, true) => text,
+                    _ => 30,
+                }
+            })
+        };
+        let old = (680, 633);
+        for size in [(680, 810), (680, 1100)] {
+            for picture in [0, 200, 480, 560] {
+                let before = EarlierPage {
+                    is_current: true,
+                    ..seen(old, page((680, 633), 0, 200))
+                };
+                let mut tracker = PageTracker::new(vec![before], None);
+                let state = tracker.judge(&page(size, picture, 160), old);
+                assert_eq!(state, PageState::New, "{size:?} {picture}");
+            }
+        }
+    }
+
     #[test]
     fn a_window_that_changed_twice_can_still_show_the_older_page() {
         // From full width to half and back to three quarters before the app could paint.
@@ -1115,7 +1475,7 @@ pub(in crate::render::compositor) mod tests {
         assert_eq!(tracker.judge(&empty(100), old), PageState::Unfinished);
         assert_eq!(tracker.judge(&empty(100), old), PageState::Unfinished);
         assert!(!empty(100).is_same_layout(&empty(100)));
-        assert_eq!(empty(100).strip(old), Some(Strip::Empty));
+        assert_eq!(empty(100).strip(old), Some(Strip::Empty(EMPTY.0)));
         assert_eq!(empty(50).strip(old), None);
     }
 
@@ -1170,10 +1530,10 @@ pub(in crate::render::compositor) mod tests {
 
     #[test]
     fn large_windows_get_larger_cells() {
-        let grid = PageGrid::new((2880, 1800), 168);
+        let grid = PageGrid::new(&shape((2880, 1800), 168));
         assert_eq!((grid.cell, grid.cols, grid.rows), (28, 102, 64));
         for size in [(3840, 2160), (7680, 4320), (16_000, 9_000)] {
-            let grid = PageGrid::new(size, 96);
+            let grid = PageGrid::new(&shape(size, 96));
             assert!(grid.len() <= MAX_PAGE_CELLS, "{grid:?}");
         }
     }

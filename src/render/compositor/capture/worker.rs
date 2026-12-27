@@ -10,11 +10,11 @@ use crate::layout::WindowId;
 use crate::render::{
     compositor::validation::{GpuGridValidator, ResizeGridResult},
     d3d11::D3d11Context,
-    win_capture::{RoInitGuard, bounds_settled, fallback_bounds_ready},
+    win_capture::{Capture, Opening, RoInitGuard, bounds_settled, fallback_bounds_ready},
 };
 use crate::win32::Win32Backend;
-use std::collections::VecDeque;
-use std::sync::{Arc, atomic::Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, atomic::Ordering, mpsc::TryRecvError};
 use std::time::{Duration, Instant};
 use windows::Graphics::{DirectX::DirectXPixelFormat, SizeInt32};
 
@@ -40,17 +40,95 @@ pub(super) fn is_target_superseded(
 }
 
 pub(super) enum Tracker {
+    Opening(Arrival),
     Wgc(Box<WgcSession>),
     Fallback { ticks_remaining: Option<u8> },
 }
 
+/// A capture that has not started yet. Another command can come for its window until then.
+pub(super) struct Arrival {
+    capture: Opening,
+    submitted: Option<i64>,
+    /// See [`WgcSession::new`].
+    newer_than: Option<i64>,
+    is_for_another_size: bool,
+}
+
+impl Arrival {
+    fn new(
+        ctx: &CaptureContext,
+        target: &CaptureTarget,
+        submitted: Option<i64>,
+        shared: &Arc<CaptureShared>,
+    ) -> Self {
+        let shared = Arc::clone(shared);
+        let wake = move || {
+            let guard = shared.commands();
+            shared.frame_signal.store(true, Ordering::Release);
+            drop(guard);
+            shared.wake.notify_one();
+        };
+        let (size, format) = (target.new_size(), target.pixel_format());
+        Self {
+            capture: Capture::open(&ctx.device, target.hwnd, size, format, wake),
+            submitted,
+            newer_than: submitted.filter(|_| target.is_reversed_growth),
+            is_for_another_size: false,
+        }
+    }
+
+    fn retarget(self, target: &CaptureTarget, submitted: Option<i64>) -> Self {
+        Self {
+            submitted,
+            newer_than: submitted.filter(|_| !target.cache_only),
+            is_for_another_size: true,
+            ..self
+        }
+    }
+
+    /// `None` while it starts, and an error if it never will.
+    fn poll(
+        &self,
+        target: &CaptureTarget,
+        shared: &CaptureShared,
+    ) -> Option<Result<WgcSession, ()>> {
+        let mut capture = match self.capture.poll() {
+            Ok(capture) => capture,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => return Some(Err(())),
+        };
+        if self.is_for_another_size
+            && capture
+                .fit(target.new_size(), target.pixel_format())
+                .is_none()
+        {
+            return Some(Err(()));
+        }
+        Some(Ok(WgcSession::new(
+            capture,
+            target,
+            self.submitted,
+            self.newer_than,
+            shared,
+        )))
+    }
+}
+
 impl Tracker {
+    fn is_capture(&self) -> bool {
+        !matches!(self, Self::Fallback { .. })
+    }
+
     fn has_in_flight_readback(&self) -> bool {
         matches!(self, Self::Wgc(session) if session.in_flight.is_some())
     }
 
     fn has_frame_arrived_callback(&self) -> bool {
-        matches!(self, Self::Wgc(session) if session.frame_arrived_token.is_some())
+        match self {
+            Self::Opening(_) => true,
+            Self::Wgc(session) => session.capture.tells_of_pictures(),
+            Self::Fallback { .. } => false,
+        }
     }
 }
 
@@ -168,7 +246,7 @@ impl WarmPool {
         }
         session.pending_frame = None;
         session.paint = Default::default();
-        session.listening.store(false, Ordering::Release);
+        session.capture.listen(false);
         if target.cache_only {
             return;
         }
@@ -178,7 +256,7 @@ impl WarmPool {
         };
         self.sessions
             .retain(|(_, entry)| entry.target.window != target.window);
-        let bytes = frame_pool_bytes(session.pool_size, session.pool_format);
+        let bytes = frame_pool_bytes(session.capture.size, session.capture.format);
         if bytes > POOL_BYTE_LIMIT {
             // Allow a single oversized session (e.g. 4K HDR) so it still gets
             // warm reuse instead of cold-opening every transition, while
@@ -192,8 +270,8 @@ impl WarmPool {
             self.config.max_warm_sessions,
             bytes,
             |(_, entry)| match &entry.tracker {
-                Tracker::Wgc(s) => frame_pool_bytes(s.pool_size, s.pool_format),
-                Tracker::Fallback { .. } => 0,
+                Tracker::Wgc(s) => frame_pool_bytes(s.capture.size, s.capture.format),
+                _ => 0,
             },
         ) {
             return;
@@ -226,11 +304,7 @@ impl WarmPool {
         expired
     }
 
-    fn take(
-        &mut self,
-        previous: &mut Vec<ActiveEntry>,
-        target: &CaptureTarget,
-    ) -> Option<WgcSession> {
+    fn take(&mut self, previous: &mut Vec<ActiveEntry>, target: &CaptureTarget) -> Option<Tracker> {
         let same =
             |e: &ActiveEntry| e.target.window == target.window && e.target.hwnd == target.hwnd;
         let entry = if let Some(idx) = previous.iter().position(same) {
@@ -240,10 +314,7 @@ impl WarmPool {
             let idx = self.sessions.iter().position(|(_, e)| same(e))?;
             self.sessions.remove(idx)?.1
         };
-        match entry.tracker {
-            Tracker::Wgc(s) => Some(*s),
-            Tracker::Fallback { .. } => None,
-        }
+        Some(entry.tracker)
     }
 
     fn len(&self) -> usize {
@@ -278,6 +349,9 @@ enum CacheSource {
     Ready,
 }
 
+/// An app that has not painted for so long hangs, or its window looks unusual.
+const OWED_FOR: Duration = Duration::from_secs(3);
+
 pub(super) struct Worker<'a, F> {
     shared: Arc<CaptureShared>,
     origin: Instant,
@@ -288,6 +362,9 @@ pub(super) struct Worker<'a, F> {
     prev_session_count: usize,
     grid_buf: ResizeGridResult,
     warm: WarmPool,
+    /// What the apps have painted last that still have to paint for a command, and when that
+    /// came.
+    owed: HashMap<WindowId, ((i32, i32), Instant)>,
     pub(super) active: Vec<ActiveEntry>,
     capture_ctx: Option<CaptureContext>,
     capture_ctx_attempted: bool,
@@ -316,6 +393,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             prev_session_count: 0,
             grid_buf: ResizeGridResult::default(),
             warm: WarmPool::new(init_cfg),
+            owed: HashMap::new(),
             active: Vec::new(),
             capture_ctx,
             capture_ctx_attempted,
@@ -395,10 +473,10 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                     break;
                 }
                 let now_ns = self.origin.elapsed().as_nanos() as u64;
-                let step = match self.expire_entry(i, now_ns) {
-                    Some(step) => step,
-                    None => self.poll_entry(i, now_ns),
-                };
+                let step = self
+                    .receive(i)
+                    .or_else(|| self.expire_entry(i, now_ns))
+                    .unwrap_or_else(|| self.poll_entry(i, now_ns));
                 match step {
                     Step::Next => i += 1,
                     Step::Removed => {}
@@ -502,7 +580,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 && e.target.monitor_id == mon_id
                 && !matches!(e.phase, EntryPhase::PostHandoffWatch { .. })
         }) {
-            let keep_post_watch = matches!(self.active[idx].tracker, Tracker::Wgc(_)) && {
+            let keep_post_watch = self.active[idx].tracker.is_capture() && {
                 let is_multi = self
                     .shared
                     .profiler()
@@ -533,13 +611,14 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 entry.release(&mut self.capture_ctx);
             }
             self.active.clear();
+            self.owed.clear();
             self.warm = WarmPool::new(batch.config);
             if let Ok(mut frames) = self.shared.validated_frames.lock() {
                 frames.clear();
             }
         } else if batch.finish_active {
             for mut leftover in std::mem::take(&mut self.active) {
-                if !leftover.target.cache_only && matches!(leftover.tracker, Tracker::Wgc(_)) {
+                if !leftover.target.cache_only && leftover.tracker.is_capture() {
                     leftover.phase = leftover.phase.after_handoff(Instant::now());
                     self.active.push(leftover);
                 } else {
@@ -554,6 +633,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 }
             }
             self.active.retain(|e| e.target.window != w);
+            self.owed.remove(&w);
             self.warm.remove_window(w);
         }
         let some = !batch.replace_monitors.is_empty() || !batch.replace_windows.is_empty();
@@ -606,24 +686,80 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                     .profiler()
                     .set_client_engine_hint(target.pid, target.engine_hint);
             }
-            self.ensure_context();
-            let tracker = match self.capture_ctx.as_mut().and_then(|ctx| {
-                self.warm
-                    .take(&mut previous, &target)
-                    .and_then(|s| s.retarget(ctx, &target, submitted, &self.shared))
-                    .or_else(|| WgcSession::open(ctx, &target, submitted, &self.shared))
-            }) {
-                Some(session) => Tracker::Wgc(Box::new(session)),
-                None => Tracker::Fallback {
-                    ticks_remaining: None,
-                },
-            };
+            let target = self.owing(target);
+            let tracker =
+                self.capture(&mut previous, &target, submitted)
+                    .unwrap_or(Tracker::Fallback {
+                        ticks_remaining: None,
+                    });
             self.active.push(ActiveEntry::validating(target, tracker));
         }
 
         for entry in previous {
             self.park(entry);
         }
+    }
+
+    /// The next command can come before an app has painted for this one, and it does not have
+    /// to change the size of the window again. The new part stays empty until the app paints.
+    pub(super) fn owing(&mut self, target: CaptureTarget) -> CaptureTarget {
+        let (old, now) = ((target.old_width, target.old_height), Instant::now());
+        let owed = self.owed.get(&target.window);
+        let since = owed.filter(|(_, at)| now.duration_since(*at) < OWED_FOR);
+        let painted = since.map_or(old, |(size, _)| (size.0.min(old.0), size.1.min(old.1)));
+        self.owed.insert(target.window, (painted, now));
+        CaptureTarget {
+            painted: Some(painted),
+            ..target
+        }
+    }
+
+    /// Goes on with the capture that a window already has, or starts one.
+    fn capture(
+        &mut self,
+        previous: &mut Vec<ActiveEntry>,
+        target: &CaptureTarget,
+        submitted: Option<i64>,
+    ) -> Option<Tracker> {
+        self.ensure_context();
+        let ctx = self.capture_ctx.as_mut()?;
+        match self.warm.take(previous, target) {
+            Some(Tracker::Opening(arrival)) => {
+                return Some(Tracker::Opening(arrival.retarget(target, submitted)));
+            }
+            Some(Tracker::Wgc(session)) => {
+                if let Some(session) = session.retarget(ctx, target, submitted, &self.shared) {
+                    return Some(Tracker::Wgc(Box::new(session)));
+                }
+            }
+            Some(Tracker::Fallback { .. }) | None => {}
+        }
+        Some(Tracker::Opening(Arrival::new(
+            ctx,
+            target,
+            submitted,
+            &self.shared,
+        )))
+    }
+
+    /// Takes over a capture that has just started. `None` goes on with the entry as it is.
+    pub(super) fn receive(&mut self, i: usize) -> Option<Step> {
+        let entry = &mut self.active[i];
+        let Tracker::Opening(arrival) = &entry.tracker else {
+            return None;
+        };
+        entry.tracker = match arrival.poll(&entry.target, &self.shared)? {
+            Ok(session) => Tracker::Wgc(Box::new(session)),
+            Err(()) if entry.target.cache_only => {
+                self.active.swap_remove(i);
+                return Some(Step::Removed);
+            }
+            Err(()) => Tracker::Fallback {
+                ticks_remaining: None,
+            },
+        };
+        entry.started_at = Instant::now();
+        None
     }
 
     fn warm_targets(&mut self, warm_targets: Vec<CaptureTarget>) {
@@ -634,7 +770,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             if self.origin.elapsed().as_nanos() as u64 >= target.deadline_ns {
                 continue;
             }
-            if let Some(existing) = self.active.iter_mut().find(|entry| {
+            let is_same = |entry: &&mut ActiveEntry| {
                 entry.target.window == target.window
                     && entry.target.content_epoch == target.content_epoch
                     && entry.target.hwnd == target.hwnd
@@ -646,14 +782,27 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                         target.target_width,
                         target.target_height,
                     )
-            }) {
-                if let EntryPhase::PostHandoffWatch {
-                    refresh_cache_on_valid,
-                    ..
-                } = &mut existing.phase
-                {
-                    *refresh_cache_on_valid = true;
-                }
+            };
+            let mut is_awaited = false;
+            for existing in self.active.iter_mut().filter(is_same) {
+                is_awaited |= match &mut existing.phase {
+                    // The app had its time and has changed nothing, so nothing comes from
+                    // here. It goes on in case the app needs even longer.
+                    EntryPhase::PostHandoffWatch {
+                        confirmed_via_quiescence: true,
+                        ..
+                    } => false,
+                    EntryPhase::PostHandoffWatch {
+                        refresh_cache_on_valid,
+                        ..
+                    } => {
+                        *refresh_cache_on_valid = true;
+                        true
+                    }
+                    _ => true,
+                };
+            }
+            if is_awaited {
                 continue;
             }
             if self.active.iter().any(|entry| {
@@ -661,18 +810,23 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             }) {
                 continue;
             }
-            self.ensure_context();
-            if let Some(session) = self.capture_ctx.as_mut().and_then(|ctx| {
-                self.warm
-                    .take(&mut self.active, &target)
-                    .and_then(|s| s.retarget(ctx, &target, None, &self.shared))
-                    .or_else(|| WgcSession::open(ctx, &target, None, &self.shared))
-            }) {
-                self.active.push(ActiveEntry::validating(
-                    target,
-                    Tracker::Wgc(Box::new(session)),
-                ));
-            }
+            let target = self.owing(target);
+            self.look_at(target);
+        }
+    }
+
+    /// Takes a picture of a window at rest. Only a new capture gets one at once. An app that
+    /// changes nothing sends no frame to one that was there before.
+    fn look_at(&mut self, target: CaptureTarget) {
+        // One that is on its way for another size or an older page is of no use any more.
+        let is_old = |e: &ActiveEntry| e.target.window == target.window && e.target.cache_only;
+        while let Some(old) = self.active.iter().position(is_old) {
+            self.active.swap_remove(old).release(&mut self.capture_ctx);
+        }
+        self.ensure_context();
+        if let Some(ctx) = self.capture_ctx.as_mut() {
+            let fresh = Tracker::Opening(Arrival::new(ctx, &target, None, &self.shared));
+            self.active.push(ActiveEntry::validating(target, fresh));
         }
     }
 
@@ -689,19 +843,11 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             } if Instant::now() >= until => {
                 let expired = self.active.swap_remove(i);
                 if let Tracker::Wgc(mut s) = expired.tracker {
-                    // A static page may send no new frame after pool
-                    // recreation. Open a fresh idle capture for the
-                    // requested layout and validate it independently.
-                    if refresh_cache_on_valid
-                        && let Some(target) = expired.target.resting_after_reshape(now_ns)
-                        && let Some(ctx) = self.capture_ctx.as_mut()
-                        && let Some(session) = WgcSession::open(ctx, &target, None, &self.shared)
-                    {
-                        s.release_in_flight(&mut ctx.validator);
-                        self.active.push(ActiveEntry::validating(
-                            target,
-                            Tracker::Wgc(Box::new(session)),
-                        ));
+                    if refresh_cache_on_valid && let Some(target) = expired.target.resting(now_ns) {
+                        if let Some(ctx) = self.capture_ctx.as_mut() {
+                            s.release_in_flight(&mut ctx.validator);
+                        }
+                        self.look_at(target);
                         return Some(Step::Removed);
                     }
 
@@ -720,7 +866,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 self.park(done);
             }
             EntryPhase::Validating if now_ns >= target.deadline_ns => {
-                if !target.cache_only && matches!(self.active[i].tracker, Tracker::Wgc(_)) {
+                if !target.cache_only && self.active[i].tracker.is_capture() {
                     self.active[i].phase = phase.after_handoff(Instant::now());
                     return Some(Step::Next);
                 }
@@ -741,6 +887,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         let target = self.active[i].target;
         let elapsed_ms = self.active[i].started_at.elapsed().as_secs_f64() * 1e3;
         let result = match &mut self.active[i].tracker {
+            Tracker::Opening(_) => PollResult::Pending,
             Tracker::Wgc(session) => match self.capture_ctx.as_mut() {
                 Some(ctx) => session.poll(
                     ctx,
@@ -813,6 +960,8 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             PollResult::Revoked { frame_seq, reason } => match phase {
                 EntryPhase::MonitoringUntilHandoff { .. } => {
                     self.active[i].phase = EntryPhase::Validating;
+                    let painted = (target.grows_from(), Instant::now());
+                    self.owed.insert(target.window, painted);
                     if !target.cache_only && !self.is_over(&target) {
                         (self.on_event)(CaptureEvent::ReadinessRevoked {
                             generation: target.generation,
@@ -834,7 +983,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                             .profiler()
                             .record_post_handoff_failure(target.pid, target.category);
                     }
-                    if refresh_cache_on_valid && target.resting_after_reshape(now_ns).is_some() {
+                    if refresh_cache_on_valid && target.resting(now_ns).is_some() {
                         // An idle request may have joined this watch. Discard
                         // the bad image, then revalidate from scratch once
                         // the original watch expires. Never reuse the rejection.
@@ -891,6 +1040,11 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 // advance it to monitoring or parking without delivering readiness.
                 if self.is_over(&target) {
                     return Step::Superseded;
+                }
+                // After the longest wait, an app can still have shown nothing of the new size.
+                let shows_it = reason == HandoffReason::ValidatedFrame || frame.captured.is_some();
+                if shows_it {
+                    self.owed.remove(&target.window);
                 }
                 if reason == HandoffReason::ValidatedFrame
                     && let Some(page) = &frame.page
@@ -970,6 +1124,8 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             EntryPhase::Validating => {}
         }
         if !self.is_over(&target) {
+            let painted = ((target.target_width, target.target_height), Instant::now());
+            self.owed.insert(target.window, painted);
             if let Some(page) = frame.page {
                 // The next resize can come before the app is quiet.
                 self.shared.pages().remember(&target, page, false);

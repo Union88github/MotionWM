@@ -82,7 +82,26 @@ impl AuthoritativeMonitor {
         let h = self.tab_height(ws, tile.window);
         if tile.rect.height > 2 * h { h } else { 0 }
     }
+    /// The same tiles with the space of the tabs above them.
+    pub(super) fn with_tabs(&self, i: usize, tiles: &[TilePlacement]) -> Vec<TilePlacement> {
+        let ws = &self.workspaces[i];
+        let mut slots = tiles.to_vec();
+        for slot in &mut slots {
+            let h = self.tab_height(ws, slot.window);
+            // They got none if that would have left too little for the window.
+            if h > 0 && slot.rect.height > h {
+                slot.rect.y -= h;
+                slot.rect.height += h;
+            }
+        }
+        slots
+    }
     fn emit_slots(&self, index: usize, i: usize, out: &mut Vec<TilePlacement>) {
+        let (area, gap) = self.slot_area(i);
+        self.workspaces[i].emit_tiles(index, (i + 1) as u8, area, gap, out);
+    }
+    /// The area of all tiles on a workspace, and the gap between them.
+    pub(super) fn slot_area(&self, i: usize) -> (Rect, i32) {
         let ws = &self.workspaces[i];
         let profile = self.options.profile(i);
         let scale = |n| scale_logical_px(n, self.spec.dpi);
@@ -99,7 +118,7 @@ impl AuthoritativeMonitor {
         let gap = profile
             .and_then(|p| p.inner_logical_px)
             .map_or(self.inner_gap_px, scale);
-        ws.emit_tiles(index, (i + 1) as u8, area, gap, out);
+        (area, gap)
     }
 }
 

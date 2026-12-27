@@ -426,7 +426,7 @@ impl Pair<'_> {
             let other = (last(&old), last(&new));
             let share = (other.0 * 100 / widths.0, other.1 * 100 / widths.1);
             let is_like = other.0 == 0 || other.1 == 0 || is_near_by(share, NEAR_SHARE);
-            (sides, Some(other).filter(|_| is_like))
+            (sides, is_like.then_some(other))
         })
     }
 
@@ -561,7 +561,7 @@ impl PageMap {
             lines,
             ink: self.inks(low, &cols).rev().collect(),
             cell: self.cell_px(),
-            border: border_px(self.dpi),
+            border: self.frame.1 as i32,
         })
     }
 
@@ -577,7 +577,7 @@ impl PageMap {
         [
             top.skip((head as u32).div_ceil(self.grid.cell) as usize)
                 .collect(),
-            low.skip(index((own + 1 - border_px(self.dpi)) / cell + 1))
+            low.skip(index((own + 1 - self.frame.1 as i32) / cell + 1))
                 .collect(),
         ]
     }

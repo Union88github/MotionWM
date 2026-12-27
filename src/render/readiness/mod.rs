@@ -687,8 +687,11 @@ impl Drop for RedrawProbe {
         guard.targets.clear();
         drop(guard);
         self.shared.wake.notify_all();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        if let Some(worker) = self.worker.take() {
+            #[cfg(windows)]
+            win_capture::end_worker(worker);
+            #[cfg(not(windows))]
+            let _ = worker.join();
         }
     }
 }
@@ -785,8 +788,6 @@ fn run_probe_worker<F>(
     let mut sample_buf: Vec<[u8; 4]> = Vec::with_capacity(MAX_SAMPLE_POINTS);
 
     loop {
-        // Closing WGC can block on FrameArrived. Never release a session
-        // while holding the mutex that callback takes.
         warm.expire(Instant::now());
         let next_batch = {
             let mut guard = shared
@@ -849,8 +850,7 @@ fn run_probe_worker<F>(
                         .as_ref()
                         .and_then(|ctx| {
                             let reused = submitted.and_then(|time| {
-                                warm.take(&mut previous, &target)?
-                                    .retarget(ctx, &target, time)
+                                warm.take(&mut previous, &target)?.retarget(&target, time)
                             });
                             #[cfg(test)]
                             if reused.is_some() {
@@ -1012,26 +1012,17 @@ fn run_probe_worker<F>(
 mod wgc {
     use std::collections::VecDeque;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use windows::Foundation::TypedEventHandler;
-    use windows::Graphics::Capture::{
-        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
-    };
-    use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
-    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
         D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-    use windows::Win32::System::WinRT::Direct3D11::{
-        CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
-    };
-    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
     use windows::core::Interface;
 
     use super::{
@@ -1041,20 +1032,23 @@ mod wgc {
         samples_cover_exposed_region_bgra, samples_cover_with_interior,
     };
     use crate::layout::WindowId;
-    use crate::model::HandleFingerprint;
     use crate::render::d3d11::D3d11Context;
-    use crate::render::win_capture::{FrameGuard, frame_qpc_to_origin_ns, qpc_100ns};
+    use crate::render::win_capture::{
+        Capture, CaptureDevice, FrameGuard, frame_qpc_to_origin_ns, qpc_100ns,
+    };
     use crate::win32::{PlatformBackend, Win32Backend};
 
     const WARM_TTL: Duration = Duration::from_millis(8000);
     const WARM_CAPACITY: usize = 6;
+    /// Much longer than a capture ever takes to start.
+    const NEVER_STARTS: Duration = Duration::from_secs(1);
 
     #[derive(Default)]
     pub(super) struct SessionCache(VecDeque<(Instant, TrackedTarget)>);
 
     impl SessionCache {
         pub(super) fn park(&mut self, target: ProbeTarget, session: WgcTargetSession) {
-            session.listening.store(false, Ordering::Release);
+            session.capture.listen(false);
             // Replace any older parked session for the same window.
             self.0
                 .retain(|(_, entry)| entry.target.window != target.window);
@@ -1109,8 +1103,7 @@ mod wgc {
     pub(super) struct WgcContext {
         d3d11: D3d11Context,
         shared_with_compositor: bool,
-        winrt_device: IDirect3DDevice,
-        interop: IGraphicsCaptureItemInterop,
+        device: CaptureDevice,
         staging: ID3D11Texture2D,
     }
 
@@ -1121,12 +1114,7 @@ mod wgc {
                 Some(gpu) => gpu,
                 None => D3d11Context::new().ok()?,
             };
-            let inspectable =
-                unsafe { CreateDirect3D11DeviceFromDXGIDevice(d3d11.dxgi_device()) }.ok()?;
-            let winrt_device: IDirect3DDevice = inspectable.cast().ok()?;
-            let interop: IGraphicsCaptureItemInterop =
-                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                    .ok()?;
+            let device = CaptureDevice::new(d3d11.clone())?;
 
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: MAX_SAMPLE_POINTS as u32,
@@ -1155,8 +1143,7 @@ mod wgc {
             Some(Self {
                 d3d11,
                 shared_with_compositor,
-                winrt_device,
-                interop,
+                device,
                 staging,
             })
         }
@@ -1264,17 +1251,11 @@ mod wgc {
     }
 
     pub(super) struct WgcTargetSession {
-        item: GraphicsCaptureItem,
-        source: HandleFingerprint,
-        listening: Arc<AtomicBool>,
         submitted_100ns: Option<i64>,
         last_frame_qpc_100ns: Option<i64>,
         saw_transient_resize: bool,
         pending_confirm: Option<PendingConfirmation>,
-        pool: Direct3D11CaptureFramePool,
-        session: GraphicsCaptureSession,
-        frame_arrived_token: Option<i64>,
-        pool_size: SizeInt32,
+        capture: Capture,
         sample_points: Vec<(u32, u32)>,
         exposed_count: usize,
     }
@@ -1319,135 +1300,36 @@ mod wgc {
             submitted: Option<i64>,
             shared: &Arc<ProbeShared>,
         ) -> Option<Self> {
-            if target.hwnd == 0 || target.target_width <= 0 || target.target_height <= 0 {
-                return None;
-            }
-            let source = HandleFingerprint {
-                hwnd: target.hwnd,
-                pid: Win32Backend::current_pid(target.hwnd)?,
-            };
-
-            let item: GraphicsCaptureItem =
-                unsafe { ctx.interop.CreateForWindow(HWND(target.hwnd as *mut _)) }.ok()?;
-            let item_size = item.Size().ok()?;
-            if item_size.Width <= 0 || item_size.Height <= 0 {
-                return None;
-            }
-
-            let pool_size = SizeInt32 {
-                Width: item_size.Width.max(target.target_width),
-                Height: item_size.Height.max(target.target_height),
-            };
-
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &ctx.winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                pool_size,
-            )
-            .ok()?;
-
-            let wake_shared = Arc::clone(shared);
-            let listening = Arc::new(AtomicBool::new(true));
-            let enabled = Arc::clone(&listening);
-            let handler = TypedEventHandler::new(move |_sender, _args| {
-                if !enabled.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let _guard = wake_shared
+            let shared = Arc::clone(shared);
+            let wake = move || {
+                let guard = shared
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                wake_shared.frame_signal.store(true, Ordering::Release);
-                drop(_guard);
-                wake_shared.wake.notify_one();
-                Ok(())
-            });
-            let frame_arrived_token = pool.FrameArrived(&handler).ok();
-
-            let session = match pool.CreateCaptureSession(&item) {
-                Ok(session) => session,
-                Err(_) => {
-                    if let Some(token) = frame_arrived_token {
-                        let _ = pool.RemoveFrameArrived(token);
-                    }
-                    let _ = pool.Close();
-                    return None;
-                }
+                shared.frame_signal.store(true, Ordering::Release);
+                drop(guard);
+                shared.wake.notify_one();
             };
-
-            // Never start WGC capture if the yellow capture border cannot be suppressed.
-            if session.SetIsBorderRequired(false).is_err() {
-                let _ = session.Close();
-                if let Some(token) = frame_arrived_token {
-                    let _ = pool.RemoveFrameArrived(token);
-                }
-                let _ = pool.Close();
-                return None;
-            }
-            let _ = session.SetIsCursorCaptureEnabled(false);
-
-            if session.StartCapture().is_err() {
-                let _ = session.Close();
-                if let Some(token) = frame_arrived_token {
-                    let _ = pool.RemoveFrameArrived(token);
-                }
-                let _ = pool.Close();
-                return None;
-            }
-
+            let size = (target.target_width, target.target_height);
+            let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+            let capture =
+                Capture::open(&ctx.device, target.hwnd, size, format, wake).wait(NEVER_STARTS)?;
             let (sample_points, exposed_count) = build_sample_plan(target);
 
             Some(Self {
-                item,
-                source,
-                listening,
-                submitted_100ns: if target.defer_capture {
-                    submitted
-                } else {
-                    None
-                },
+                submitted_100ns: submitted.filter(|_| target.defer_capture),
                 last_frame_qpc_100ns: None,
                 saw_transient_resize: false,
                 pending_confirm: None,
-                pool,
-                session,
-                frame_arrived_token,
-                pool_size,
+                capture,
                 sample_points,
                 exposed_count,
             })
         }
 
-        pub(super) fn retarget(
-            mut self,
-            ctx: &WgcContext,
-            target: &ProbeTarget,
-            submitted: i64,
-        ) -> Option<Self> {
-            if !Win32Backend::new().is_window_valid(self.source) {
-                return None;
-            }
-            let size = self.item.Size().ok()?;
-            if size.Width <= 0 || size.Height <= 0 {
-                return None;
-            }
-            let width = target.target_width.max(size.Width);
-            let height = target.target_height.max(size.Height);
-            if width > self.pool_size.Width || height > self.pool_size.Height {
-                self.pool_size = SizeInt32 {
-                    Width: width,
-                    Height: height,
-                };
-                self.pool
-                    .Recreate(
-                        &ctx.winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
-                        self.pool_size,
-                    )
-                    .ok()?;
-            }
+        pub(super) fn retarget(mut self, target: &ProbeTarget, submitted: i64) -> Option<Self> {
+            let size = (target.target_width, target.target_height);
+            self.capture.fit(size, self.capture.format)?;
             let (sample_points, exposed_count) = build_sample_plan(target);
             self.sample_points = sample_points;
             self.exposed_count = exposed_count;
@@ -1455,7 +1337,7 @@ mod wgc {
             self.last_frame_qpc_100ns = None;
             self.saw_transient_resize = false;
             self.pending_confirm = None;
-            self.listening.store(true, Ordering::Release);
+            self.capture.listen(true);
             Some(self)
         }
 
@@ -1468,7 +1350,7 @@ mod wgc {
             sample_buf: &mut Vec<[u8; 4]>,
         ) -> PollOutcome {
             let mut latest: Option<FrameGuard> = None;
-            while let Ok(frame) = self.pool.TryGetNextFrame() {
+            while let Ok(frame) = self.capture.pool.TryGetNextFrame() {
                 // Inspect intermediate frames' ContentSize so a queued narrow
                 // resize followed immediately by a full frame still marks
                 // `saw_transient_resize` instead of being silently dropped.
@@ -1529,25 +1411,13 @@ mod wgc {
                 return PollOutcome::Pending;
             }
 
-            if content_size.Width > self.pool_size.Width
-                || content_size.Height > self.pool_size.Height
-            {
+            let (room, format) = (self.capture.size, self.capture.format);
+            if content_size.Width > room.Width || content_size.Height > room.Height {
                 let next_size = SizeInt32 {
-                    Width: content_size.Width.max(self.pool_size.Width),
-                    Height: content_size.Height.max(self.pool_size.Height),
+                    Width: content_size.Width.max(room.Width),
+                    Height: content_size.Height.max(room.Height),
                 };
-                if self
-                    .pool
-                    .Recreate(
-                        &ctx.winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
-                        next_size,
-                    )
-                    .is_ok()
-                {
-                    self.pool_size = next_size;
-                }
+                let _ = self.capture.replace_pool(next_size, format);
             }
 
             let grew =
@@ -1725,16 +1595,6 @@ mod wgc {
                 saw_transient: self.saw_transient_resize,
                 captured,
             }
-        }
-    }
-
-    impl Drop for WgcTargetSession {
-        fn drop(&mut self) {
-            let _ = self.session.Close();
-            if let Some(token) = self.frame_arrived_token.take() {
-                let _ = self.pool.RemoveFrameArrived(token);
-            }
-            let _ = self.pool.Close();
         }
     }
 

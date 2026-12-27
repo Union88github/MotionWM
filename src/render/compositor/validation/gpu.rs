@@ -18,35 +18,36 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
-use super::page::{MAX_PAGE_CELLS, PageGrid, PageMap};
-use super::sampling::{
-    compile_grid_cs_bytecode, compile_page_cs_bytecode, scrgb_to_bgra, summarize_2x2_to_cell,
+use super::page::{MAX_PAGE_CELLS, PageGrid, PageMap, STEP, Shape};
+use super::sampling::{scrgb_to_bgra, summarize_2x2_to_cell};
+use super::zones::{Before, LEAST_GROWTH_PX, Zone, zones};
+use super::{
+    EDGE_STRIPS, GRID_CELLS, GRID_DIM, PART_STRIPS, RESIZE_GRID_CELLS, ResizeGridResult,
+    STRIP_CELLS, STRIPS, TileCell,
 };
-use super::{GRID_CELLS, GRID_DIM, RESIZE_GRID_CELLS, ResizeGridResult, STRIP_CELLS, TileCell};
 use crate::render::d3d11::D3d11Context;
 
 const INITIAL_COMPUTE_SLOTS: usize = 4;
 const INITIAL_FALLBACK_SLOTS: usize = 2;
 const MAX_READBACK_SLOTS: usize = 16;
-const FLAG_RIGHT_STRIP: u32 = 1;
-const FLAG_BOTTOM_STRIP: u32 = 2;
-const FLAG_RIGHT_SEAM: u32 = 4;
-const FLAG_BOTTOM_SEAM: u32 = 8;
-const DEFAULT_MARGIN_PX: u32 = 4;
+/// Samples in a row and in a column of a cell.
+const SIDE: u32 = 6;
 
+const GRID_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid.cso"));
+const PAGE_FROM_TOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page_from_top.cso"));
+const PAGE_FROM_BELOW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page_from_below.cso"));
+
+/// The numbers for `grid.hlsl`.
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct GridParams {
-    valid_w: u32,
-    valid_h: u32,
-    old_w: u32,
-    old_h: u32,
-    margin_px: u32,
-    flags: u32,
+    zones: [Zone; 1 + STRIPS],
     scrgb_scale: f32,
-    pad1: u32,
+    side: u32,
+    pad: [u32; 2],
 }
 
+/// The numbers for `page.hlsl`.
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct PageParams {
@@ -54,8 +55,8 @@ struct PageParams {
     scrgb_scale: f32,
     top: u32,
     base: u32,
-    is_low: u32,
-    pad: u32,
+    step: i32,
+    four: u32,
 }
 
 const GRID_BYTES: usize = std::mem::size_of::<TileCell>() * RESIZE_GRID_CELLS;
@@ -63,7 +64,8 @@ const PAGE_BYTES: usize = std::mem::size_of::<u32>() * MAX_PAGE_CELLS;
 
 /// A second pass over the frame that writes a [`PageMap`].
 struct PagePass {
-    shader: ID3D11ComputeShader,
+    from_top: ID3D11ComputeShader,
+    from_below: ID3D11ComputeShader,
     cbuffer: ID3D11Buffer,
     cells: ID3D11Buffer,
     view: ID3D11UnorderedAccessView,
@@ -71,16 +73,32 @@ struct PagePass {
 
 struct ComputeReadbackSlot {
     buffer: ID3D11Buffer,
-    /// The page cells behind the grid, the display scale they were taken at, and the size
-    /// of the picture.
-    page: Option<(PageGrid, u32, (u32, u32))>,
+    /// The page cells behind the grid, and the window that they are made from.
+    page: Option<(PageGrid, Shape)>,
     hdr: bool,
     in_use: bool,
     version: u64,
-    has_right_strip: bool,
-    has_bottom_strip: bool,
-    has_right_seam: bool,
-    has_bottom_seam: bool,
+    growth: Growth,
+}
+
+/// How large a window was before, and how large its picture is.
+#[derive(Copy, Clone, Default)]
+struct Growth {
+    old: (u32, u32),
+    new: (u32, u32),
+    /// Which strips there are: right, bottom, right seam and bottom seam.
+    strips: [bool; 4],
+}
+
+impl Growth {
+    /// How many whole cells of the grid were there before, or all if it was less than one.
+    fn old_cells(&self) -> (usize, usize) {
+        let cells = |old: u32, new: u32| match old as usize * GRID_DIM / new.max(1) as usize {
+            0 => GRID_DIM,
+            cells => cells.min(GRID_DIM),
+        };
+        (cells(self.old.0, self.new.0), cells(self.old.1, self.new.1))
+    }
 }
 
 struct FallbackReadbackSlot {
@@ -89,10 +107,7 @@ struct FallbackReadbackSlot {
     scrgb_scale: f32,
     in_use: bool,
     version: u64,
-    has_right_strip: bool,
-    has_bottom_strip: bool,
-    has_right_seam: bool,
-    has_bottom_seam: bool,
+    growth: Growth,
 }
 
 /// Exclusively-owned, versioned asynchronous D3D11 compute-shader grid analyzer.
@@ -101,8 +116,8 @@ struct FallbackReadbackSlot {
 /// either read back or explicitly discarded via [`Self::discard_ticket`],
 /// guaranteeing concurrent windows can never overwrite each other's results.
 ///
-/// Falls back cleanly to per-slot batched staging readback textures if the
-/// system lacks `d3dcompiler_47.dll` or an incoming WGC texture lacks SRV bind.
+/// Falls back cleanly to per-slot batched staging readback textures if the graphics card
+/// has no compute shaders or an incoming WGC texture lacks SRV bind.
 pub struct GpuGridValidator {
     d3d11: D3d11Context,
     shader: Option<ID3D11ComputeShader>,
@@ -124,16 +139,95 @@ pub struct PendingGridTicket {
     pub is_compute: bool,
 }
 
-/// An 8-bit picture keeps such a window as it is. Its rounded corners may be transparent.
-/// This looks at samples, about 30 pixels apart in a maximized window. A smaller highlight
-/// can slip through and is as bright as white until the motion is over.
-fn fits_sdr(cells: &[TileCell; GRID_CELLS]) -> bool {
+/// Whether nothing shows through these columns and rows of a window, other than at its round
+/// corners. This looks at samples, about 30 pixels apart in a maximized window.
+fn is_opaque(cells: &[TileCell; GRID_CELLS], (cols, rows): (usize, usize)) -> bool {
     let at_edge = |i: usize| i == 0 || i == GRID_DIM - 1;
     let is_corner = |i: usize| at_edge(i % GRID_DIM) && at_edge(i / GRID_DIM);
-    cells
-        .iter()
-        .enumerate()
-        .all(|(i, c)| c.beyond_sdr_count() == 0 && (is_corner(i) || c.avg_bgra()[3] == 255))
+    let is_there = |i: usize| i % GRID_DIM < cols && i / GRID_DIM < rows;
+    let mut cells = cells.iter().enumerate().filter(|(i, _)| is_there(*i));
+    cells.all(|(i, c)| is_corner(i) || c.avg_bgra()[3] == 255)
+}
+
+/// The alpha of most cells. A title bar and the text on a transparent page have more.
+fn page_alpha(cells: &[TileCell; GRID_CELLS]) -> u8 {
+    let mut alphas = cells.map(|cell| cell.avg_bgra()[3]);
+    *alphas.select_nth_unstable(GRID_CELLS / 2).1
+}
+
+/// Whether the app has not drawn the last line of its page yet. Then that shows what lies
+/// below the page: the frame of the window, which has the color of its border, or nothing.
+/// `lines` holds this line, the border and the page beside it, always first at the right and
+/// then at the bottom. A window that something shines through tells nothing.
+fn has_open_edge(cells: &[TileCell; GRID_CELLS], lines: &[TileCell], growth: &Growth) -> bool {
+    let is_open = |axis: usize, by: u32| {
+        let kind = |kind: usize| &lines[(kind * 2 + axis) * STRIP_CELLS..][..STRIP_CELLS];
+        let [line, border, page] = [0, 1, 2].map(kind);
+        // A border has one color from end to end.
+        let has_border = border.iter().all(|c| c.is_flat() && near(*c, border[0], 4));
+        let is_bare = |i: usize| {
+            let is_frame = has_border && line[i].is_flat() && near(line[i], border[i], 4);
+            // Nothing else can tell about so little. Some apps never draw that line, though,
+            // and larger steps should not have to wait for them.
+            let is_tiny = by < LEAST_GROWTH_PX;
+            let is_black = line[i].non_black_count() == 0;
+            is_tiny && line[i].avg_bgra()[3] < 255
+                || (is_frame || is_tiny && is_black) && !near(line[i], page[i], 8)
+        };
+        by > 0 && (0..STRIP_CELLS).filter(|&i| is_bare(i)).count() * 2 > STRIP_CELLS
+    };
+    let by = |old: u32, new: u32| new.saturating_sub(old);
+    is_opaque(cells, growth.old_cells())
+        && (is_open(0, by(growth.old.0, growth.new.0))
+            || is_open(1, by(growth.old.1, growth.new.1)))
+}
+
+/// Whether the app has not drawn a small part by which its window has grown. Chromium can be
+/// done with the layout before that, and fills the part with one color. For every size that
+/// the window had, `parts` holds the new part, the page before it and the lines across the old
+/// edge, each at the right and at the bottom. The lines across the right edge lie below, so
+/// they come last.
+fn has_bare_part(cells: &[TileCell; GRID_CELLS], parts: &[TileCell], growth: &Growth) -> bool {
+    let has_bare = |kinds: &[TileCell]| {
+        let kind = |i: usize| &kinds[i * STRIP_CELLS..][..STRIP_CELLS];
+        [0, 1]
+            .iter()
+            .any(|i| is_bare(kind(*i), kind(i + 2), kind(5 - i)))
+    };
+    let (sizes, _) = parts.as_chunks::<{ STRIP_CELLS * PART_STRIPS }>();
+    is_opaque(cells, growth.old_cells()) && sizes.iter().any(|size| has_bare(size))
+}
+
+fn is_bare(part: &[TileCell], page: &[TileCell], across: &[TileCell]) -> bool {
+    let fill = part[0];
+    let has_color = |c: &TileCell| c.is_flat() && near(*c, fill, 4);
+    // A scroll bar shows where the page is.
+    if fill.avg_bgra()[3] < 255 || !part.iter().all(has_color) {
+        return false;
+    }
+    // The page has another color everywhere, unlike beside a margin. What is behind a text is
+    // the darkest or the lightest part of it.
+    let luma = fill.luma_range()[0];
+    let differs = |c: &&TileCell| c.luma_range().iter().all(|l| l.abs_diff(luma) > 4);
+    let is_other =
+        !page.iter().any(has_color) && page.iter().filter(differs).count() * 4 >= STRIP_CELLS * 3;
+    // Or a status bar or a side bar does not go on to the new corner. The page can have ended
+    // up to two pixels before the old edge.
+    let (bar, behind) = (&across[..STRIP_CELLS / 2 - 2], &across[STRIP_CELLS / 2..]);
+    let is_bar = |c: &TileCell| c.is_flat() && near(*c, bar[0], 4);
+    let ends = bar.iter().all(is_bar) && !near(bar[0], fill, 4) && behind.iter().all(has_color);
+    is_other || ends
+}
+
+fn near(a: TileCell, b: TileCell, by: u8) -> bool {
+    let (a, b) = (a.avg_bgra(), b.avg_bgra());
+    (0..3).all(|i| a[i].abs_diff(b[i]) <= by)
+}
+
+/// Whether an 8-bit picture has every color of a window. A highlight between the samples
+/// can slip through and is as bright as white until the motion is over.
+fn fits_sdr(cells: &[TileCell; GRID_CELLS]) -> bool {
+    cells.iter().all(|c| c.beyond_sdr_count() == 0)
 }
 
 fn constant_buffer(dev: &ID3D11Device, bytes: usize) -> Option<ID3D11Buffer> {
@@ -308,12 +402,9 @@ impl GpuGridValidator {
     }
 
     fn init_compute(&mut self) {
-        let Some(bytecode) = compile_grid_cs_bytecode() else {
-            return;
-        };
         let dev = self.d3d11.device();
         let mut cs = None;
-        if unsafe { dev.CreateComputeShader(bytecode, None, Some(&mut cs)) }.is_err() {
+        if unsafe { dev.CreateComputeShader(GRID_SHADER, None, Some(&mut cs)) }.is_err() {
             return;
         }
         let Some(cs) = cs else {
@@ -340,10 +431,7 @@ impl GpuGridValidator {
                 hdr: false,
                 in_use: false,
                 version: 0,
-                has_right_strip: false,
-                has_bottom_strip: false,
-                has_right_seam: false,
-                has_bottom_seam: false,
+                growth: Growth::default(),
             });
         }
 
@@ -357,12 +445,15 @@ impl GpuGridValidator {
 
     fn create_page_pass(&self) -> Option<PagePass> {
         let dev = self.d3d11.device();
-        let mut shader = None;
-        unsafe { dev.CreateComputeShader(compile_page_cs_bytecode()?, None, Some(&mut shader)) }
-            .ok()?;
+        let shader = |code: &[u8]| {
+            let mut shader = None;
+            unsafe { dev.CreateComputeShader(code, None, Some(&mut shader)) }.ok()?;
+            shader
+        };
         let (cells, view) = cells_buffer(dev, 4, MAX_PAGE_CELLS as u32)?;
         Some(PagePass {
-            shader: shader?,
+            from_top: shader(PAGE_FROM_TOP)?,
+            from_below: shader(PAGE_FROM_BELOW)?,
             cbuffer: constant_buffer(dev, std::mem::size_of::<PageParams>())?,
             cells,
             view,
@@ -379,22 +470,13 @@ impl GpuGridValidator {
                     scrgb_scale: 0.0,
                     in_use: false,
                     version: 0,
-                    has_right_strip: false,
-                    has_bottom_strip: false,
-                    has_right_seam: false,
-                    has_bottom_seam: false,
+                    growth: Growth::default(),
                 });
             }
         }
     }
 
-    fn acquire_compute_slot(
-        &mut self,
-        has_right_strip: bool,
-        has_bottom_strip: bool,
-        has_right_seam: bool,
-        has_bottom_seam: bool,
-    ) -> Option<(usize, u64)> {
+    fn acquire_compute_slot(&mut self, growth: Growth) -> Option<(usize, u64)> {
         let idx = if let Some(free) = self.compute_slots.iter().position(|s| !s.in_use) {
             free
         } else if self.compute_slots.len() < MAX_READBACK_SLOTS {
@@ -406,10 +488,7 @@ impl GpuGridValidator {
                 hdr: false,
                 in_use: false,
                 version: 0,
-                has_right_strip: false,
-                has_bottom_strip: false,
-                has_right_seam: false,
-                has_bottom_seam: false,
+                growth: Growth::default(),
             });
             idx
         } else {
@@ -419,10 +498,7 @@ impl GpuGridValidator {
         let slot = &mut self.compute_slots[idx];
         slot.in_use = true;
         slot.version = version;
-        slot.has_right_strip = has_right_strip;
-        slot.has_bottom_strip = has_bottom_strip;
-        slot.has_right_seam = has_right_seam;
-        slot.has_bottom_seam = has_bottom_seam;
+        slot.growth = growth;
         Some((idx, version))
     }
 
@@ -430,10 +506,7 @@ impl GpuGridValidator {
         &mut self,
         format: DXGI_FORMAT,
         scrgb_scale: f32,
-        has_right_strip: bool,
-        has_bottom_strip: bool,
-        has_right_seam: bool,
-        has_bottom_seam: bool,
+        growth: Growth,
     ) -> Option<(usize, u64)> {
         let idx = if let Some(free) = self
             .fallback_slots
@@ -450,10 +523,7 @@ impl GpuGridValidator {
                 scrgb_scale,
                 in_use: false,
                 version: 0,
-                has_right_strip: false,
-                has_bottom_strip: false,
-                has_right_seam: false,
-                has_bottom_seam: false,
+                growth: Growth::default(),
             });
             idx
         } else {
@@ -467,10 +537,7 @@ impl GpuGridValidator {
         slot.in_use = true;
         slot.version = version;
         slot.scrgb_scale = scrgb_scale;
-        slot.has_right_strip = has_right_strip;
-        slot.has_bottom_strip = has_bottom_strip;
-        slot.has_right_seam = has_right_seam;
-        slot.has_bottom_seam = has_bottom_seam;
+        slot.growth = growth;
         Some((idx, version))
     }
 
@@ -514,16 +581,19 @@ impl GpuGridValidator {
         valid_w: u32,
         valid_h: u32,
     ) -> Option<PendingGridTicket> {
-        self.dispatch_frame(texture, (old_w, old_h), (valid_w, valid_h), 1000, None)
+        let (old, new) = ((old_w, old_h), (valid_w, valid_h));
+        self.dispatch_frame(texture, old, new, 1000, (1, 1), None)
     }
 
+    /// So many pixels at the right and the bottom edge belong to the `frame` of the window.
     /// With a `page_dpi`, the result also holds a [`PageMap`].
     pub(crate) fn dispatch_frame(
         &mut self,
         texture: &ID3D11Texture2D,
-        (old_w, old_h): (u32, u32),
+        before: impl Into<Before>,
         (valid_w, valid_h): (u32, u32),
         sdr_white_level: u32,
+        frame: (u32, u32),
         page_dpi: Option<u32>,
     ) -> Option<PendingGridTicket> {
         if valid_w == 0 || valid_h == 0 {
@@ -541,18 +611,19 @@ impl GpuGridValidator {
         if vw == 0 || vh == 0 {
             return None;
         }
-        let ow = old_w.min(vw);
-        let oh = old_h.min(vh);
-        let dw = vw.saturating_sub(ow);
-        let dh = vh.saturating_sub(oh);
-        let has_right_strip = dw > 2;
-        let has_bottom_strip = dh > 2;
-        let has_right_seam = dw > 300;
-        let has_bottom_seam = dh > 300;
-        let flags = (u32::from(has_right_strip) * FLAG_RIGHT_STRIP)
-            | (u32::from(has_bottom_strip) * FLAG_BOTTOM_STRIP)
-            | (u32::from(has_right_seam) * FLAG_RIGHT_SEAM)
-            | (u32::from(has_bottom_seam) * FLAG_BOTTOM_SEAM);
+        let (before, new) = (before.into(), (vw, vh));
+        let inside = |(w, h): (u32, u32)| (w.min(vw), h.min(vh));
+        let before = Before {
+            painted: inside(before.painted),
+            last: inside(before.last),
+        };
+        let old = before.painted;
+        let zones = zones(before, new, frame, page_dpi);
+        let growth = Growth {
+            old,
+            new,
+            strips: [1, 2, 3, 4].map(|i| zones[i].exists()),
+        };
         let can_bind_srv = (tex_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
 
         if can_bind_srv
@@ -582,21 +653,12 @@ impl GpuGridValidator {
             .is_ok()
                 && let Some(srv) = srv
             {
-                let (slot_idx, version) = self.acquire_compute_slot(
-                    has_right_strip,
-                    has_bottom_strip,
-                    has_right_seam,
-                    has_bottom_seam,
-                )?;
+                let (slot_idx, version) = self.acquire_compute_slot(growth)?;
                 let params = GridParams {
-                    valid_w: vw,
-                    valid_h: vh,
-                    old_w: ow,
-                    old_h: oh,
-                    margin_px: DEFAULT_MARGIN_PX,
-                    flags,
+                    zones,
                     scrgb_scale,
-                    pad1: 0,
+                    side: SIDE,
+                    pad: [0; 2],
                 };
                 let cs = self.shader.as_ref().unwrap();
                 let cb = self.cbuffer.as_ref().unwrap();
@@ -604,11 +666,15 @@ impl GpuGridValidator {
                 let uav = self.uav.as_ref().unwrap();
                 let page = page_dpi
                     .zip(self.page_pass.as_ref())
-                    .map(|(dpi, pass)| (PageGrid::new((vw, vh), dpi), dpi, pass))
+                    .map(|(dpi, pass)| {
+                        let size = (vw, vh);
+                        let window = Shape { size, dpi, frame };
+                        (PageGrid::new(&window), window, pass)
+                    })
                     .filter(|(grid, _, _)| grid.len() > 0);
                 self.compute_slots[slot_idx].hdr = scrgb_scale > 0.0;
                 self.compute_slots[slot_idx].page =
-                    page.as_ref().map(|&(grid, dpi, _)| (grid, dpi, (vw, vh)));
+                    page.as_ref().map(|&(grid, window, _)| (grid, window));
                 let staging_buf = &self.compute_slots[slot_idx].buffer;
                 let mapped_ok = {
                     let _guard = self.d3d11.lock_context();
@@ -620,29 +686,29 @@ impl GpuGridValidator {
                             ctx.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                             ctx.CSSetShaderResources(0, Some(&[Some(srv)]));
                             ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
-                            ctx.Dispatch(1, 1, 1);
+                            ctx.Dispatch(1, ((GRID_DIM + STRIPS) / 2) as u32, 1);
                         }
-                        if written && let Some((grid, dpi, pass)) = page {
+                        if written && let Some((grid, window, pass)) = page {
                             let from_top = PageParams {
                                 grid,
                                 scrgb_scale,
                                 top: 0,
                                 base: 0,
-                                is_low: 0,
-                                pad: 0,
+                                step: i32::from(STEP),
+                                four: 4,
                             };
                             let from_below = PageParams {
-                                top: grid.first_low(vh, dpi),
+                                top: grid.first_low(&window),
                                 base: grid.len() as u32,
-                                is_low: 1,
                                 ..from_top
                             };
-                            ctx.CSSetShader(&pass.shader, None);
                             ctx.CSSetConstantBuffers(0, Some(&[Some(pass.cbuffer.clone())]));
                             let view = Some(pass.view.clone());
                             ctx.CSSetUnorderedAccessViews(0, 1, Some(&view), None);
-                            for params in [from_top, from_below].iter().take(grid.sets()) {
+                            let sets = [(&pass.from_top, from_top), (&pass.from_below, from_below)];
+                            for (shader, params) in sets.iter().take(grid.sets()) {
                                 written &= write_params(ctx, &pass.cbuffer, params);
+                                ctx.CSSetShader(*shader, None);
                                 ctx.Dispatch(grid.cols.div_ceil(8), grid.rows.div_ceil(8), 1);
                             }
                         }
@@ -678,14 +744,8 @@ impl GpuGridValidator {
 
         // Fallback: copy 32x32 subsampled full grid + optional 32x2 outer-edge and seam strips
         // into an exclusively reserved staging texture.
-        let (slot_idx, version) = self.acquire_fallback_slot(
-            tex_desc.Format,
-            scrgb_scale,
-            has_right_strip,
-            has_bottom_strip,
-            has_right_seam,
-            has_bottom_seam,
-        )?;
+        let (slot_idx, version) =
+            self.acquire_fallback_slot(tex_desc.Format, scrgb_scale, growth)?;
         let staging = &self.fallback_slots[slot_idx].texture;
         let max_x = vw.saturating_sub(1);
         let max_y = vh.saturating_sub(1);
@@ -727,109 +787,13 @@ impl GpuGridValidator {
                 }
             }
         }
-        let copy_vertical_strip = |dst_row: u32, sx0: u32, sx1: u32| {
-            let clamp_rx1 = sx1.saturating_sub(1).max(sx0);
-            let y_pad = if vh >= 64 {
-                vh / 16
-            } else {
-                DEFAULT_MARGIN_PX.min(vh / 4)
-            };
-            let y_span = vh.saturating_sub(y_pad * 2).max(1);
-            let c_min_y = y_pad.min(max_y);
-            let c_max_y = max_y.saturating_sub(y_pad).max(c_min_y);
-            for cell in 0..STRIP_CELLS {
-                let sy0 = y_pad + ((cell as u32) * y_span) / STRIP_CELLS as u32;
-                let sy1 = (y_pad + (((cell + 1) as u32) * y_span) / STRIP_CELLS as u32)
-                    .max((sy0 + 1).min(vh));
-                for dy in 0..2u32 {
-                    let py = (sy0 + ((dy * 2 + 1) * sy1.saturating_sub(sy0)) / 4)
-                        .clamp(c_min_y, c_max_y);
-                    for dx in 0..2u32 {
-                        let px = (sx0 + ((dx * 2 + 1) * sx1.saturating_sub(sx0)) / 4)
-                            .clamp(sx0, clamp_rx1);
-                        copy_px((cell as u32) * 2 + dx, dst_row + dy, px, py);
-                    }
+        for (i, zone) in zones[1..=4].iter().enumerate().filter(|(_, z)| z.exists()) {
+            for cell in 0..STRIP_CELLS as u32 {
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (x, y) = zone.strip_sample(i % 2 == 0, cell, (dx, dy));
+                    copy_px(cell * 2 + dx, ((GRID_DIM + i) * 2) as u32 + dy, x, y);
                 }
             }
-        };
-        let copy_horizontal_strip = |dst_row: u32, sy0: u32, sy1: u32| {
-            let clamp_by1 = sy1.saturating_sub(1).max(sy0);
-            let x_pad = if vw >= 64 {
-                vw / 16
-            } else {
-                DEFAULT_MARGIN_PX.min(vw / 4)
-            };
-            let x_span = vw.saturating_sub(x_pad * 2).max(1);
-            let c_min_x = x_pad.min(max_x);
-            let c_max_x = max_x.saturating_sub(x_pad).max(c_min_x);
-            for cell in 0..STRIP_CELLS {
-                let sx0 = x_pad + ((cell as u32) * x_span) / STRIP_CELLS as u32;
-                let sx1 = (x_pad + (((cell + 1) as u32) * x_span) / STRIP_CELLS as u32)
-                    .max((sx0 + 1).min(vw));
-                for dy in 0..2u32 {
-                    let py =
-                        (sy0 + ((dy * 2 + 1) * sy1.saturating_sub(sy0)) / 4).clamp(sy0, clamp_by1);
-                    for dx in 0..2u32 {
-                        let px = (sx0 + ((dx * 2 + 1) * sx1.saturating_sub(sx0)) / 4)
-                            .clamp(c_min_x, c_max_x);
-                        copy_px((cell as u32) * 2 + dx, dst_row + dy, px, py);
-                    }
-                }
-            }
-        };
-        if has_right_strip {
-            let (sx0, sx1) = if dw > 300 {
-                let right_inset = DEFAULT_MARGIN_PX.max(8).min(dw / 8);
-                let rx1 = vw.saturating_sub(right_inset);
-                let outer_w = (dw / 5).clamp(1, 160);
-                let sx0 = ow.max(rx1.saturating_sub(outer_w)).min(max_x);
-                (sx0, rx1.max(sx0 + 1).min(vw))
-            } else {
-                let right_inset = if dw > 180 {
-                    DEFAULT_MARGIN_PX.max(dw / 16).min(16)
-                } else {
-                    DEFAULT_MARGIN_PX.min(dw / 4)
-                };
-                let sx0 = ow.min(max_x);
-                (sx0, vw.saturating_sub(right_inset).max(sx0 + 1).min(vw))
-            };
-            copy_vertical_strip((GRID_DIM * 2) as u32, sx0, sx1);
-        }
-        if has_bottom_strip {
-            let (sy0, sy1) = if dh > 300 {
-                let bot_inset = DEFAULT_MARGIN_PX.max(8).min(dh / 8);
-                let by1 = vh.saturating_sub(bot_inset);
-                let outer_h = (dh / 5).clamp(1, 160);
-                let sy0 = oh.max(by1.saturating_sub(outer_h)).min(max_y);
-                (sy0, by1.max(sy0 + 1).min(vh))
-            } else {
-                let bot_inset = if dh > 180 {
-                    DEFAULT_MARGIN_PX.max(dh / 16).min(16)
-                } else {
-                    DEFAULT_MARGIN_PX.min(dh / 4)
-                };
-                let sy0 = oh.min(max_y);
-                (sy0, vh.saturating_sub(bot_inset).max(sy0 + 1).min(vh))
-            };
-            copy_horizontal_strip((GRID_DIM * 2 + 2) as u32, sy0, sy1);
-        }
-        if has_right_seam {
-            let seam_pad = 8u32.min(dw / 8);
-            let right_inset = DEFAULT_MARGIN_PX.max(8).min(dw / 8);
-            let seam_w = (dw / 4).clamp(1, 200);
-            let sx0 = (ow + seam_pad).min(max_x);
-            let limit_x = vw.saturating_sub(right_inset);
-            let sx1 = (sx0 + seam_w).min(limit_x.max(sx0 + 1)).min(vw);
-            copy_vertical_strip((GRID_DIM * 2 + 4) as u32, sx0, sx1);
-        }
-        if has_bottom_seam {
-            let seam_pad = 8u32.min(dh / 8);
-            let bot_inset = DEFAULT_MARGIN_PX.max(8).min(dh / 8);
-            let seam_h = (dh / 4).clamp(1, 200);
-            let sy0 = (oh + seam_pad).min(max_y);
-            let limit_y = vh.saturating_sub(bot_inset);
-            let sy1 = (sy0 + seam_h).min(limit_y.max(sy0 + 1)).min(vh);
-            copy_horizontal_strip((GRID_DIM * 2 + 6) as u32, sy0, sy1);
         }
         Some(PendingGridTicket {
             slot: slot_idx,
@@ -887,29 +851,27 @@ impl GpuGridValidator {
                             RESIZE_GRID_CELLS,
                         )
                     };
-                    out.full.copy_from_slice(&slice[..GRID_CELLS]);
-                    out.right_strip
-                        .copy_from_slice(&slice[GRID_CELLS..GRID_CELLS + STRIP_CELLS]);
-                    out.bottom_strip.copy_from_slice(
-                        &slice[GRID_CELLS + STRIP_CELLS..GRID_CELLS + STRIP_CELLS * 2],
-                    );
-                    out.right_seam_strip.copy_from_slice(
-                        &slice[GRID_CELLS + STRIP_CELLS * 2..GRID_CELLS + STRIP_CELLS * 3],
-                    );
-                    out.bottom_seam_strip
-                        .copy_from_slice(&slice[GRID_CELLS + STRIP_CELLS * 3..RESIZE_GRID_CELLS]);
-                    out.has_right_strip = slot.has_right_strip;
-                    out.has_bottom_strip = slot.has_bottom_strip;
-                    out.has_right_seam = slot.has_right_seam;
-                    out.has_bottom_seam = slot.has_bottom_seam;
-                    out.page = slot.page.map(|(grid, dpi, size)| {
+                    let (full, strips) = slice.split_at(GRID_CELLS);
+                    out.full.copy_from_slice(full);
+                    let (areas, lines) = strips.split_at(STRIP_CELLS * 4);
+                    let (lines, parts) = lines.split_at(STRIP_CELLS * (EDGE_STRIPS - 4));
+                    let (areas, _) = areas.as_chunks::<STRIP_CELLS>();
+                    for (to, from) in out.strips_mut().into_iter().zip(areas) {
+                        to.copy_from_slice(from);
+                    }
+                    out.set_strips(slot.growth.strips);
+                    out.page = slot.page.map(|(grid, window)| {
                         let first = unsafe { mapped.pData.cast::<u8>().add(GRID_BYTES) };
                         let count = grid.len() * grid.sets();
                         let cells =
                             unsafe { std::slice::from_raw_parts(first.cast::<u32>(), count) };
-                        PageMap::new(grid, dpi, size, cells)
+                        PageMap::new(grid, window, cells)
                     });
-                    out.fits_sdr = slot.hdr && fits_sdr(&out.full);
+                    out.is_opaque = is_opaque(&out.full, (GRID_DIM, GRID_DIM));
+                    out.page_alpha = page_alpha(&out.full);
+                    out.fits_sdr = slot.hdr && out.is_opaque && fits_sdr(&out.full);
+                    out.has_open_edge = has_open_edge(&out.full, lines, &slot.growth);
+                    out.has_bare_part = has_bare_part(&out.full, parts, &slot.growth);
                     unsafe { ctx.Unmap(&slot.buffer, 0) };
                     slot.in_use = false;
                     Ok(true)
@@ -953,40 +915,20 @@ impl GpuGridValidator {
                             out.full[ty * GRID_DIM + tx] = read_2x2(tx, ty * 2);
                         }
                     }
-                    if slot.has_right_strip {
-                        for cell in 0..STRIP_CELLS {
-                            out.right_strip[cell] = read_2x2(cell, GRID_DIM * 2);
+                    for (i, strip) in out.strips_mut().into_iter().enumerate() {
+                        for (cell, to) in strip.iter_mut().enumerate() {
+                            *to = if slot.growth.strips[i] {
+                                read_2x2(cell, (GRID_DIM + i) * 2)
+                            } else {
+                                TileCell::default()
+                            };
                         }
-                    } else {
-                        out.right_strip = [TileCell::default(); STRIP_CELLS];
                     }
-                    if slot.has_bottom_strip {
-                        for cell in 0..STRIP_CELLS {
-                            out.bottom_strip[cell] = read_2x2(cell, GRID_DIM * 2 + 2);
-                        }
-                    } else {
-                        out.bottom_strip = [TileCell::default(); STRIP_CELLS];
-                    }
-                    if slot.has_right_seam {
-                        for cell in 0..STRIP_CELLS {
-                            out.right_seam_strip[cell] = read_2x2(cell, GRID_DIM * 2 + 4);
-                        }
-                    } else {
-                        out.right_seam_strip = [TileCell::default(); STRIP_CELLS];
-                    }
-                    if slot.has_bottom_seam {
-                        for cell in 0..STRIP_CELLS {
-                            out.bottom_seam_strip[cell] = read_2x2(cell, GRID_DIM * 2 + 6);
-                        }
-                    } else {
-                        out.bottom_seam_strip = [TileCell::default(); STRIP_CELLS];
-                    }
-                    out.has_right_strip = slot.has_right_strip;
-                    out.has_bottom_strip = slot.has_bottom_strip;
-                    out.has_right_seam = slot.has_right_seam;
-                    out.has_bottom_seam = slot.has_bottom_seam;
+                    out.set_strips(slot.growth.strips);
                     out.page = None;
-                    out.fits_sdr = false;
+                    (out.fits_sdr, out.is_opaque) = (false, false);
+                    out.page_alpha = page_alpha(&out.full);
+                    (out.has_open_edge, out.has_bare_part) = (false, false);
                     unsafe { ctx.Unmap(&slot.texture, 0) };
                     slot.in_use = false;
                     Ok(true)

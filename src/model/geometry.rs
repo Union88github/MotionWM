@@ -331,7 +331,7 @@ impl WorkspaceModel {
     }
 }
 
-fn grid_columns(count: usize) -> usize {
+pub(super) fn grid_columns(count: usize) -> usize {
     let root = count.isqrt();
     root + usize::from(root * root < count)
 }

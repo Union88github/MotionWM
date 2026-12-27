@@ -31,6 +31,7 @@ sealed class MotionWMTray : ApplicationContext
     readonly MenuItem tiling = new MenuItem();
     readonly MenuItem pause = new MenuItem("Pause / Resume");
     readonly MenuItem reload = new MenuItem("Reload config");
+    readonly System.Windows.Forms.Timer rest = new System.Windows.Forms.Timer { Interval = 10000 };
     WincastShortcut shortcut;
     RegisteredWaitHandle resume, leave;
     Task session;
@@ -95,8 +96,22 @@ sealed class MotionWMTray : ApplicationContext
         catch (Exception) { /* Priority is a performance hint, never a startup failure. */ }
     }
 
+    [DllImport("kernel32.dll")]
+    static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr least, IntPtr most);
+
+    // An icon at rest needs next to nothing. The other 30 MB are left over from the start of
+    // .NET or from the menu, so other programs can have them.
+    void GiveMemoryBack()
+    {
+        rest.Stop();
+        GC.Collect();
+        using (var self = Process.GetCurrentProcess())
+            SetProcessWorkingSetSize(self.Handle, new IntPtr(-1), new IntPtr(-1));
+    }
+
     MotionWMTray(EventWaitHandle start, EventWaitHandle exit)
     {
+        rest.Tick += delegate { GiveMemoryBack(); };
         tiling.Click += delegate { if (session == null) StartSession(); else StopSession(false); };
         pause.Click += delegate { Command("pause"); };
         reload.Click += delegate { Command("reload"); };
@@ -111,7 +126,11 @@ sealed class MotionWMTray : ApplicationContext
         menu.MenuItems.Add("Edit config", EditConfig);
         menu.MenuItems.Add("-");
         var startup = menu.MenuItems.Add("Start with Windows", ToggleStartup);
-        menu.Popup += delegate { startup.Checked = File.Exists(StartupLink) || IsStartupTaskEnabled(); };
+        menu.Popup += delegate
+        {
+            startup.Checked = File.Exists(StartupLink) || IsStartupTaskEnabled();
+            rest.Start();
+        };
         menu.MenuItems.Add("Exit", delegate { StopSession(true); });
 
         tray.Text = "MotionWM";
@@ -145,6 +164,7 @@ sealed class MotionWMTray : ApplicationContext
         tiling.Text = "Stop tiling";
         tray.Text = "MotionWM";
         pause.Enabled = reload.Enabled = true;
+        rest.Start();
         session = RunEngine("session --opt-in --config \"" + Config + "\"");
         string failure = null;
         try
@@ -440,6 +460,7 @@ sealed class MotionWMTray : ApplicationContext
             if (resume != null) resume.Unregister(null);
             if (leave != null) leave.Unregister(null);
             if (shortcut != null) shortcut.Dispose();
+            rest.Dispose();
             tray.Dispose();
             menu.Dispose();
         }

@@ -1,4 +1,4 @@
-use super::launch::{MAX_START_LEAD_NS, attach_cloaked_live_thumbnail};
+use super::launch::attach_cloaked_live_thumbnail;
 use super::planning::{ResizeKind, StageLaunch};
 use super::*;
 
@@ -18,29 +18,19 @@ impl HybridCompositor {
         }) else {
             return;
         };
-        let goes_on = !timeline.is_fresh_start() || self.interrupts;
-        if goes_on {
+        let hz = self.stages[at].refresh_hz;
+        let is_fresh = timeline.is_fresh_start() && !self.interrupts;
+        if is_fresh {
+            self.start_when_seen(timeline, hz);
+        } else {
             self.continue_from_screen(timeline);
         }
+        let begun = timeline.compositor_timing(hz).and_then(|timing| {
+            let begin = self.begin_of(timing, is_fresh.then_some(hz))?;
+            Some((timing, begin))
+        });
         let stage = &mut self.stages[at];
-        // Like every other motion, a slide starts with the first frame the user can see.
-        // Otherwise it would begin in the middle of the way.
-        if !goes_on {
-            let refresh_ns = stage
-                .refresh_hz
-                .filter(|&hz| hz > 1)
-                .map_or(0, |hz| 1_000_000_000 / u64::from(hz));
-            let lead_ns = refresh_ns.min(MAX_START_LEAD_NS);
-            let now_ns = self.origin.elapsed().as_nanos() as u64;
-            let shown_ns = self.stage_shown_ns.saturating_add(lead_ns);
-            timeline.start_when_visible(shown_ns.max(now_ns.saturating_add(lead_ns / 2)));
-        }
-        let Some(timing) = timeline.compositor_timing(stage.refresh_hz) else {
-            stage.static_fallback = true;
-            return;
-        };
-        let Ok(begin_qpc) = win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, timing.start_ns)
-        else {
+        let Some((timing, begin)) = begun else {
             stage.static_fallback = true;
             return;
         };
@@ -53,7 +43,7 @@ impl HybridCompositor {
                     node.start_pose,
                     node.end_pose,
                     timing,
-                    begin_qpc,
+                    begin,
                 )
                 .is_ok()
             {
@@ -66,10 +56,11 @@ impl HybridCompositor {
                 stage.static_fallback = true;
             }
         }
-        if unsafe { self.dev.dcomp.Commit() }.is_ok() {
+        stage.static_fallback |= stage.move_others(&self.dev.dcomp).is_err();
+        if self.commit_start(timeline.generation(), begin).is_ok() {
             timeline.commit_slide_timing(timing);
         } else {
-            stage.static_fallback = true;
+            self.stages[at].static_fallback = true;
         }
     }
 
@@ -79,12 +70,13 @@ impl HybridCompositor {
     pub fn after_placement_workspace(
         &mut self,
         workspace_area: Rect,
-        timeline: &MotionTimeline,
+        timeline: &mut MotionTimeline,
         hwnd_by_window: &HashMap<WindowId, isize>,
         hidden_windows: &[WindowId],
         adaptive_extra_fn: impl Fn(u32, TransitionCategory, ClientEngineHint, u64) -> u64,
     ) -> Vec<CaptureTarget> {
         let now_ns = self.origin.elapsed().as_nanos() as u64;
+        self.learn_start(timeline, true);
         let Some(stage) = self.stages.iter_mut().find(|s| {
             s.visible && s.is_workspace_slide && s.area == workspace_area && s.has_active_nodes()
         }) else {

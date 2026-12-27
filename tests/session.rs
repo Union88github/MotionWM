@@ -60,7 +60,7 @@ fn renderer_mode_selection_validation_and_backward_compatibility() {
         RendererMode::Hybrid
     );
     assert!(explicit_hybrid.motion.uses_compositor_slides());
-    assert_eq!(explicit_hybrid.motion.gpu_memory_budget_mb, 256);
+    assert_eq!(explicit_hybrid.motion.gpu_memory_budget_mb, Some(256));
     assert!(explicit_hybrid.motion.diagnostics);
 
     // Explicit native or enabled=false -> native with compositor slides disabled
@@ -82,6 +82,9 @@ fn renderer_mode_selection_validation_and_backward_compatibility() {
         "max_variants_per_window = 0",
         "max_variants_per_window = 9",
         "capture_retention_ms = 60001",
+        "border_ms = 2001",
+        // Only Windows knows that.
+        "windows_stands_still = true",
     ] {
         assert!(
             MotionConfig::from_toml_str(&format!("[motion]\n{bad}")).is_err(),

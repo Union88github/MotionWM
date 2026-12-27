@@ -6,6 +6,8 @@ Use Left Win for MotionWM. Right Win remains available to Windows. Workspaces ar
 
 With Chrome and T3 on workspace 1, focus T3 and press **Win + Alt + 2**. Chrome fills workspace 1 and keeps focus. Press **Win + 2** to visit T3, then **Win + Backspace** to go back. Each monitor remembers its own previous workspace. **Win + Shift + 2** still moves and follows.
 
+You can also carry a window there: hold **Left Win** and the left mouse button on it, then press the number.
+
 ## Use the whole display
 
 **Alt + Shift + F** lets the focused app fill the display, and puts it back into its own tile. Its place and size in the layout stay reserved. A window that opens or moves there with the focus ends the fullscreen, so you see both. A dialog that opens stays above the app instead. A window you send there in the background waits behind it.
@@ -80,6 +82,8 @@ action = "float"
 centered = false
 topmost = true
 ```
+
+A floating window stays above all tiles, also when you click on one of them. That is the default for windows that you float with a shortcut as well. With `topmost = false`, a tile that you click on comes to the front.
 
 ## Launch and chain commands
 

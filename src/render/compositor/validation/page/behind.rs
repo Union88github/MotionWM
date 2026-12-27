@@ -9,7 +9,6 @@
 //! without bars of a browser has nothing like that, so anything at all there is proof.
 
 use super::{BORDER_LOGICAL_PX, EarlierPage, PARTS, PageMap, STRUCTURE};
-use crate::render::compositor::window_node::fitted::border_px;
 use std::ops::Range;
 
 /// How many cells behind the old edge count.
@@ -86,10 +85,9 @@ impl PageMap {
 
     /// How many of the cells that lie completely behind these edges have something in them.
     fn drawn_behind(&self, edge: (i32, i32), top: u32) -> usize {
-        let (border, cell) = (border_px(self.dpi), self.cell_px());
-        let size = self.size();
-        let behind = |edge: i32, now: i32| {
-            move |at: i32| at >= edge + ROUNDING_PX && at + cell <= now - border
+        let (size, cell) = (self.size(), self.cell_px());
+        let behind = |edge: i32, now: i32, frame: u32| {
+            move |at: i32| at >= edge + ROUNDING_PX && at + cell <= now - frame as i32
         };
         // The outermost cells can hold the border and what lies behind round corners.
         let inside = |count: u32| 1..count.saturating_sub(1);
@@ -97,11 +95,11 @@ impl PageMap {
             inside(self.grid.cols),
             top..self.grid.rows.saturating_sub(1),
         );
-        let is_right = behind(edge.0, size.0);
+        let is_right = behind(edge.0, size.0, self.frame.0);
         let right = (0..self.grid.cols)
             .filter(|&x| is_right(x as i32 * cell))
             .map(|x| rows.clone().filter(|&y| self.is_ink(x, y)).count());
-        let is_below = behind(edge.1, size.1);
+        let is_below = behind(edge.1, size.1, self.frame.1);
         let below = (0..self.grid.rows)
             .filter(|&y| is_below(y as i32 * cell))
             .map(|y| cols.clone().filter(|&x| self.is_ink(x, y)).count());
@@ -130,7 +128,7 @@ impl PageMap {
         first..end.min(first + REACH)
     }
 
-    fn border(&self) -> u32 {
+    pub(super) fn border(&self) -> u32 {
         BORDER_LOGICAL_PX as u32 * self.dpi.max(96) / 96
     }
 
@@ -169,8 +167,8 @@ impl PageMap {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::drawn;
-    use super::super::{EarlierPage, PageMap, PageState, PageTracker};
+    use super::super::tests::{drawn, drawn_in};
+    use super::super::{EarlierPage, PageMap, PageState, PageTracker, Shape};
 
     /// An editor at 175 %: some of its lines end early, and the edge cuts the others off.
     /// The app has painted it up to `painted`.
@@ -219,6 +217,28 @@ mod tests {
             for behind in [22, 0, 60] {
                 let state = state(editor(size, old, behind));
                 assert_ne!(state, PageState::New, "{by} {behind}");
+            }
+        }
+    }
+
+    /// At 125 %, Chromium leaves a pixel more to the frame than its border has.
+    #[test]
+    fn the_frame_of_the_window_proves_nothing() {
+        let frame = |size: (u32, u32), frame: u32| {
+            let window = Shape {
+                size,
+                dpi: 120,
+                frame: (frame, frame),
+            };
+            drawn_in(window, |x, y| {
+                let is_frame = x.min(y) < 1 || x + frame >= size.0 || y + frame >= size.1;
+                if is_frame { 192 } else { 22 }
+            })
+        };
+        for wide in [1, 2] {
+            for size in [(680, 810), (680, 700), (990, 633), (900, 900)] {
+                let page = frame(size, wide);
+                assert_eq!(page.drawn_behind((680, 633), 1), 0, "{size:?} {wide}");
             }
         }
     }
@@ -353,9 +373,11 @@ mod tests {
         };
         let tracker = |old| PageTracker::new(vec![before(old)], None).with_page_at(Some(0));
         // Less than a cell more. Such a change needs no new layout.
-        assert!(tracker(180).shows_page_of(&terminal(197, 197, 200), (700, 180)));
-        assert!(!tracker(180).shows_page_of(&terminal(197, 197, 14), (700, 180)));
-        assert!(!tracker(180).shows_page_of(&terminal(197, 197, 90), (700, 180)));
+        let shows_it = |ink| {
+            let page = terminal(197, 197, ink);
+            tracker(180).judge_small_step(&page, (700, 180)).is_some()
+        };
+        assert_eq!([200, 14, 90].map(shows_it), [true, false, false]);
         // One line more.
         let state = |painted| tracker(180).judge(&terminal(222, painted, 200), (700, 180));
         assert_eq!(state(222), PageState::New);

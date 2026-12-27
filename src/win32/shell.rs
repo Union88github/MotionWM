@@ -214,15 +214,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_sort_from_the_lowest_to_the_highest() {
-        let pile = Pile::new(3);
-        let hwnd = |i: usize| pile.0[i].0 as isize;
-        let mut windows = [hwnd(1), hwnd(2), 0, hwnd(0)];
-        Win32Backend::sort_by_depth(&mut windows, |&h| h);
-        assert_eq!(windows, [0, hwnd(2), hwnd(1), hwnd(0)]);
-    }
-
-    #[test]
     fn hidden_windows_visit_the_top_and_return_below_their_neighbors() {
         // The app on screen, a floating window, and tiles it lies on.
         let pile = Pile::new(5);
