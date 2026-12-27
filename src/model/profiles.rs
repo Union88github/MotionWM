@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{MotionConfig, WorkspaceProfile};
+use crate::config::{LayoutSection, LayoutStyle, MotionConfig, WorkspaceProfile};
 use crate::layout::scale_logical_px;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -10,16 +10,13 @@ pub(super) struct LayoutPreset {
     tree: DwindleTree,
 }
 
-pub(super) const fn two() -> usize {
-    2
-}
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct MonitorOptions {
     profiles: Vec<WorkspaceProfile>,
-    columns: Option<usize>,
-    smart_gaps: bool,
+    layout: LayoutSection,
     tabs: bool,
+    /// So many workspaces stay, also while they are empty: something refers to their numbers.
+    pub(super) fixed_workspaces: usize,
 }
 
 impl MonitorOptions {
@@ -29,32 +26,38 @@ impl MonitorOptions {
             .filter(|p| usize::from(p.workspace) == i + 1)
             .max_by_key(|p| p.monitor.is_some())
     }
-    pub(super) fn columns(&self, i: usize) -> usize {
-        self.profile(i)
-            .and_then(|p| p.scrolling_columns)
-            .or(self.columns)
-            .unwrap_or(2)
-    }
-}
 
-impl AuthoritativeWorkspace {
-    // Move the viewport only when focus crosses its edge. No offscreen HWND
-    // is placed on a neighboring display.
-    pub(super) fn viewport(&self) -> std::ops::Range<usize> {
-        let len = self.equal_tiles.len();
-        if self.mode != LayoutMode::Scrolling {
-            return 0..len;
+    pub(super) fn is_niri(&self) -> bool {
+        self.layout.style == LayoutStyle::Niri
+    }
+
+    /// The axis of the strips on a display, unless a workspace has another one.
+    pub(super) fn axis(&self, spec: &MonitorSpec) -> SplitAxis {
+        self.layout.scrolling_direction.axis(spec.monitor_rect)
+    }
+
+    /// How the strip of a workspace behaves on a display like this.
+    pub(super) fn strip(&self, i: usize, spec: &MonitorSpec) -> StripOptions {
+        let profile = self.profile(i);
+        let columns = profile.and_then(|p| p.scrolling_columns);
+        let columns = columns.unwrap_or(self.layout.scrolling_columns).clamp(1, 8);
+        let direction = profile.and_then(|p| p.scrolling_direction);
+        StripOptions {
+            axis: direction.map_or_else(|| self.axis(spec), |d| d.axis(spec.monitor_rect)),
+            share: strip::WHOLE / columns as u16,
+            fills_alone: !self.is_niri(),
+            centers: self.layout.center_focused_column,
+            holds: false,
         }
-        let count = self.scrolling_columns.clamp(1, 8).min(len);
-        let mut start = self.scroll_start.min(len - count);
-        if let Some(index) = self
-            .equal_tiles
+    }
+
+    /// The widths that a column can take one after the other.
+    pub(super) fn widths(&self) -> Vec<u16> {
+        self.layout
+            .column_widths
             .iter()
-            .position(|t| Some(t.id) == self.focused_window)
-        {
-            start = start.clamp((index + 1).saturating_sub(count), index);
-        }
-        start..start + count
+            .map(|w| w.share())
+            .collect()
     }
 }
 
@@ -66,9 +69,16 @@ impl AuthoritativeMonitor {
             0
         }
     }
-    pub(super) fn emit(&self, index: usize, i: usize, out: &mut Vec<TilePlacement>) {
+    /// The places of all tiles on a workspace. On a strip, some lie outside of the display.
+    pub(super) fn emit(
+        &self,
+        windows: &Windows,
+        index: usize,
+        i: usize,
+        out: &mut Vec<TilePlacement>,
+    ) {
         let start = out.len();
-        self.emit_slots(index, i, out);
+        self.emit_slots(windows, index, i, out);
         let ws = &self.workspaces[i];
         if self.options.tabs && !ws.stacks.is_empty() {
             for tile in &mut out[start..] {
@@ -96,9 +106,9 @@ impl AuthoritativeMonitor {
         }
         slots
     }
-    fn emit_slots(&self, index: usize, i: usize, out: &mut Vec<TilePlacement>) {
+    fn emit_slots(&self, windows: &Windows, index: usize, i: usize, out: &mut Vec<TilePlacement>) {
         let (area, gap) = self.slot_area(i);
-        self.workspaces[i].emit_tiles(index, (i + 1) as u8, area, gap, out);
+        self.workspaces[i].emit_tiles(windows, (index, i), area, gap, out);
     }
     /// The area of all tiles on a workspace, and the gap between them.
     pub(super) fn slot_area(&self, i: usize) -> (Rect, i32) {
@@ -107,8 +117,8 @@ impl AuthoritativeMonitor {
         let scale = |n| scale_logical_px(n, self.spec.dpi);
         let smart = profile
             .and_then(|p| p.smart_gaps)
-            .unwrap_or(self.options.smart_gaps);
-        let area = if smart && ws.viewport().len() == 1 {
+            .unwrap_or(self.options.layout.smart_gaps);
+        let area = if smart && ws.fills_display() {
             self.spec.work_rect
         } else if let Some(n) = profile.and_then(|p| p.outer_logical_px) {
             self.spec.work_rect.inset(scale(n))
@@ -123,6 +133,33 @@ impl AuthoritativeMonitor {
 }
 
 impl WorkspaceModel {
+    /// Takes a new configuration. Workspaces that it gives another layout than the `previous`
+    /// one get that, also if the user has chosen one for them meanwhile.
+    pub fn follow_config(
+        &mut self,
+        previous: Option<&LayoutSection>,
+        config: &MotionConfig,
+        tabs: bool,
+    ) {
+        let layout = &config.layout;
+        let stay = if layout.persistent_empty_workspaces {
+            layout.local_workspaces_per_monitor
+        } else {
+            1
+        };
+        let most = layout.max_workspaces_per_monitor;
+        self.configure_workspaces(stay, most, layout.common_mode(), &layout.modes());
+        for monitor in 0..self.monitor_count() {
+            for number in 1..=self.open_workspace_count(monitor) as u8 {
+                let mode = layout.mode_for_workspace(number);
+                if previous.is_none_or(|old| old.mode_for_workspace(number) != mode) {
+                    self.reset_layout(monitor, number);
+                }
+            }
+        }
+        self.configure_profiles(config, tabs);
+    }
+
     pub fn configure_profiles(&mut self, cfg: &MotionConfig, tabs: bool) {
         for (index, mon) in self.monitors.iter_mut().enumerate() {
             let old_options = std::mem::take(&mut mon.options);
@@ -133,9 +170,9 @@ impl WorkspaceModel {
                     .filter(|p| p.monitor.is_none_or(|m| m == index))
                     .cloned()
                     .collect(),
-                columns: Some(cfg.layout.scrolling_columns),
-                smart_gaps: cfg.layout.smart_gaps,
+                layout: cfg.layout.clone(),
                 tabs,
+                fixed_workspaces: cfg.fixed_workspaces(index),
             };
             mon.spec.inner_gap_logical_px = cfg.gaps.inner_logical_px;
             mon.spec.outer_gap_logical_px = cfg.gaps.outer_logical_px;
@@ -144,13 +181,15 @@ impl WorkspaceModel {
             for i in 0..mon.workspaces.len() {
                 let mode = mon.default_mode_for(i);
                 let ws = &mut mon.workspaces[i];
-                ws.scrolling_columns = mon.options.columns(i);
                 if mon.options.profile(i).and_then(|p| p.mode).is_some()
                     || old_options.profile(i).and_then(|p| p.mode).is_some()
                 {
                     ws.apply_default(mode);
                 }
             }
+        }
+        for index in 0..self.monitors.len() {
+            self.collapse_trailing_empty(index);
         }
         self.configure_auto_layouts(&cfg.auto_layouts);
     }
@@ -178,37 +217,11 @@ impl WorkspaceModel {
             return 0;
         }
         let mut tiles = Vec::new();
-        mon.emit_slots(w.monitor, i, &mut tiles);
+        mon.emit_slots(&self.windows, w.monitor, i, &mut tiles);
         tiles
             .iter()
             .find(|t| t.window == id)
             .map_or(0, |tile| mon.reserved_tab_height(&mon.workspaces[i], tile))
-    }
-
-    pub(crate) fn scroll_step(&self, direction: Direction) -> Option<(usize, i32)> {
-        let (i, j, _) = self.scroll_neighbor(direction)?;
-        let m = &self.monitors[self.focused_monitor];
-        let ws = &m.workspaces[m.active_workspace];
-        if ws.viewport().contains(&j) || !ws.floating.is_empty() {
-            return None;
-        }
-        Some((self.focused_monitor, if i < j { 1 } else { -1 }))
-    }
-
-    pub(super) fn scroll_neighbor(&self, dir: Direction) -> Option<(usize, usize, WindowId)> {
-        let m = &self.monitors[self.focused_monitor];
-        let w = &m.workspaces[m.active_workspace];
-        if w.mode != LayoutMode::Scrolling || w.fullscreen.is_some() {
-            return None;
-        }
-        let id = w.focused_window?;
-        let i = w.equal_tiles.iter().position(|t| t.id == id)?;
-        let j = match dir {
-            Direction::Left => i.checked_sub(1)?,
-            Direction::Right => i + 1,
-            _ => return None,
-        };
-        Some((i, j, w.equal_tiles.get(j)?.id))
     }
 
     pub fn save_layout(&mut self) {
@@ -240,7 +253,11 @@ impl WorkspaceModel {
             {
                 ws.dwindle = tree;
                 for (new, old) in ws.equal_tiles.iter_mut().zip(&p.tiles) {
-                    new.weight = old.weight.max(MIN_TILE_WEIGHT);
+                    *new = EqualTile {
+                        id: new.id,
+                        weight: old.weight.max(MIN_TILE_WEIGHT),
+                        ..*old
+                    };
                 }
             }
         }
@@ -290,9 +307,7 @@ impl WorkspaceModel {
         std::mem::swap(&mut left.workspaces[a], &mut right.workspaces[b]);
         for (monitor, slot) in [(left, a), (right, b)] {
             let mode = monitor.default_mode_for(slot);
-            let ws = &mut monitor.workspaces[slot];
-            ws.scrolling_columns = monitor.options.columns(slot);
-            ws.apply_default(mode);
+            monitor.workspaces[slot].apply_default(mode);
         }
         self.focused_monitor = dest;
         Ok(())
@@ -300,18 +315,30 @@ impl WorkspaceModel {
 }
 
 impl WorkspaceModel {
+    /// Gives apps the space that they need at least, also within the columns of a strip.
+    pub(super) fn fit_native_minima(
+        &self,
+        tiles: &mut [TilePlacement],
+        ws: &AuthoritativeWorkspace,
+    ) {
+        match ws.mode {
+            LayoutMode::EqualColumns => self.fit_row(tiles, false),
+            LayoutMode::Rows => self.fit_row(tiles, true),
+            LayoutMode::Scrolling if tiles.len() == ws.equal_tiles.len() => {
+                for column in ws.columns() {
+                    self.fit_row(&mut tiles[column], ws.axis() == SplitAxis::Horizontal);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Redistribute only the missing pixels. Keep the stored proportions for
     // when a larger display can accommodate them without a constraint.
-    pub(super) fn fit_native_minima(&self, tiles: &mut [TilePlacement], mode: LayoutMode) {
-        if tiles.len() < 2
-            || !matches!(
-                mode,
-                LayoutMode::EqualColumns | LayoutMode::Scrolling | LayoutMode::Rows
-            )
-        {
+    fn fit_row(&self, tiles: &mut [TilePlacement], rows: bool) {
+        if tiles.len() < 2 {
             return;
         }
-        let rows = mode == LayoutMode::Rows;
         let length = |t: &TilePlacement| if rows { t.rect.height } else { t.rect.width };
         let min = |t: &TilePlacement| {
             self.windows

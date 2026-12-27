@@ -5,14 +5,18 @@ mod hidden;
 mod late;
 mod pace;
 mod policy;
+mod strips;
 mod visibility;
 pub(crate) use policy::{FocusPolicy, MotionIntent};
+use strips::slide_offset;
 
 use crate::commands::{CommandDispatcher, DraggedEdges, ManagerCommand};
 use crate::config::MotionSection;
 use crate::lab::{LifecycleAction, PreviewLifecycle};
 use crate::layout::{Direction, Rect, TilePlacement, Visibility, WindowId};
-use crate::model::{HandleFingerprint, ModelError, ModelTransition, WindowMode, WorkspaceModel};
+use crate::model::{
+    HandleFingerprint, ModelError, ModelTransition, WindowMode, WorkspaceModel, diff_visibility,
+};
 use crate::recovery::{RecoveryJournal, RecoveryReport};
 use crate::timeline::{MotionTimeline, Pose, TrackTarget, TransitionKind};
 use crate::win32::{PlatformBackend, PlatformError};
@@ -423,11 +427,7 @@ impl<B: PlatformBackend> Controller<B> {
         now_ns: u64,
         prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
     ) -> Result<ModelTransition, ControllerError> {
-        let MotionIntent {
-            command,
-            scroll,
-            slide,
-        } = intent;
+        let MotionIntent { command, slide } = intent;
         let busy = self.pace.take_busy();
         let held = self.pace.take_held();
         let resizes = matches!(
@@ -479,7 +479,14 @@ impl<B: PlatformBackend> Controller<B> {
             && let Some(min) = self.backend.minimum_size(fp)
         {
             let _ = self.model.set_min_size(window, Some(min));
+            // On a strip, it can need more of the display than its share.
+            self.model.refresh_layouts();
             self.model.collect_visible_placements(&mut transition.after);
+            transition.strips_after = self.model.strips();
+            if transition.after.iter().any(|p| p.window == window) {
+                transition.visibility_changes =
+                    diff_visibility(&transition.before, &transition.after);
+            }
         }
         self.last_command_generation = transition.generation;
         self.late.forget(|id| {
@@ -600,6 +607,8 @@ impl<B: PlatformBackend> Controller<B> {
                 .zip(&transition.after)
                 .all(|(a, b)| a.rect == b.rect && a.monitor == b.monitor)
             && !transition.visibility_changes.is_empty();
+        // Everything that the motion shows, also from outside of the displays.
+        let (seen, mut strips) = self.with_strips(&transition, kind);
         let mut home = None;
         let mut tracks = if switching_member {
             self.cancel_previews();
@@ -608,66 +617,44 @@ impl<B: PlatformBackend> Controller<B> {
             Vec::new()
         } else if duration_ms == 0 {
             // Focus-only events must not interrupt a running slide.
-            if transition.before != transition.after || slide.is_some_and(|(_, dir)| dir != 0) {
+            if transition.before != transition.after || slide.is_some_and(|s| s.direction != 0) {
                 self.cancel_previews();
             }
             Vec::new()
-        } else if let Some((monitor, direction)) = scroll {
-            let area = self.model.monitor_spec(monitor).unwrap().work_rect;
-            let tracks = column_tracks(&transition, monitor, direction, area);
-            if tracks.iter().any(|t| {
-                self.model
-                    .window(t.window)
-                    .and_then(|w| w.handle)
-                    .and_then(|fp| self.backend.extended_frame_bounds(fp.hwnd))
-                    .is_some_and(|r| {
-                        r.width.abs_diff(t.end.rect.width) > 2
-                            || r.height.abs_diff(t.end.rect.height) > 2
-                    })
-            }) {
-                // An offscreen column still has its old size. Give it its real
-                // bounds under the cloak instead of stretching the old frame.
-                self.cancel_previews();
-                Vec::new()
-            } else {
-                tracks
-            }
-        } else if let Some((monitor, direction)) = slide {
+        } else if let Some(slide) = slide {
+            let monitor = slide.monitor;
             let area = self
                 .model
                 .monitor_spec(monitor)
                 .expect("validated workspace monitor")
                 .work_rect;
-            let mut tracks = workspace_tracks(
-                &transition,
-                monitor,
-                direction * area.width,
-                self.timeline().fades_workspaces(),
-            );
-            if direction != 0 {
-                self.continue_slide(&mut tracks, monitor, area, direction * area.width, now_ns);
+            let offset = slide_offset(&seen, monitor, area, (slide.direction, slide.axis));
+            let fades = self.timeline().fades_workspaces();
+            let mut tracks = workspace_tracks(&seen, monitor, offset, fades);
+            if slide.direction != 0 {
+                self.continue_slide(&mut tracks, monitor, area, offset, now_ns);
             }
             tracks
         } else {
-            let mut tracks = reflow_tracks(&transition, kind, closing.map(|w| w.id));
+            let mut tracks = reflow_tracks(&seen, kind, closing.map(|w| w.id));
             let follows = kind == TransitionKind::MoveAndFollow;
             if matches!(command, ManagerCommand::ToggleFullscreen) {
-                stay_below_fullscreen(&mut tracks, &transition);
+                stay_below_fullscreen(&mut tracks, &seen);
             } else if self.previews[0].timeline.moves_workspaces() {
                 if follows {
-                    home = self.move_workspaces(&mut tracks, &transition);
+                    home = self.move_workspaces(&mut tracks, &seen);
                 } else {
-                    self.keep_hidden_windows(&mut tracks, &transition);
+                    self.keep_hidden_windows(&mut tracks, &seen);
                 }
             }
+            self.keep_strips_together(&mut tracks, &seen, &mut strips, now_ns);
             tracks
         };
         if duration_ms != 0
             && kind != TransitionKind::MonitorTransfer
-            && scroll.is_none()
             && self.previews[0].timeline.moves_workspaces()
             && let Some(monitor) = slide
-                .map(|(monitor, _)| monitor)
+                .map(|slide| slide.monitor)
                 .or_else(|| self.only_monitor(&tracks))
             && self.keep_passing_windows(&mut tracks, monitor, slide.is_some(), now_ns)
         {
@@ -678,7 +665,8 @@ impl<B: PlatformBackend> Controller<B> {
                 let displays = self.displays_of(&tracks, &transition);
                 self.keep_leaving_windows(&mut tracks, &displays, now_ns);
             }
-            self.keep_moving_elsewhere(&mut tracks, now_ns);
+            self.keep_moving_elsewhere(&mut tracks, &seen, now_ns);
+            self.keep_homes(&tracks, &mut strips);
         }
         tracks.retain(|track| {
             !self
@@ -687,13 +675,22 @@ impl<B: PlatformBackend> Controller<B> {
                 .and_then(|w| w.handle)
                 .is_some_and(|fp| self.hidden_by_app(fp))
         });
-        // A new motion takes such a window from where it is on screen.
-        self.show_now(|id| tracks.iter().any(|t| t.window == id), now_ms);
+        // A new motion takes such a window from where it is on screen. One that goes on along
+        // its strip can wait until that is at rest.
+        let goes_on = |id| {
+            let track = tracks.iter().find(|t| t.window == id);
+            track.is_some_and(|t| strips.has(id) && t.start.rect.has_size_of(t.end.rect))
+        };
+        let passes_on: Vec<_> = self.late.windows().filter(|&id| goes_on(id)).collect();
+        self.show_now(
+            |id| tracks.iter().any(|t| t.window == id) && !passes_on.contains(&id),
+            now_ms,
+        );
         if !tracks.is_empty() {
-            self.current = slide.map_or(0, |(monitor, _)| monitor + 1);
+            self.current = slide.map_or(0, |slide| slide.monitor + 1);
             // Each display finishes its own motion.
             match slide {
-                Some((monitor, _)) => self.take_from_shared_preview(monitor, now_ns),
+                Some(slide) => self.take_from_shared_preview(slide.monitor, now_ns),
                 None => {
                     let displays = self.displays_of(&tracks, &transition);
                     for (monitor, slide) in self.previews[1..].iter_mut().enumerate() {
@@ -711,8 +708,14 @@ impl<B: PlatformBackend> Controller<B> {
                 if let Some(area) = home {
                     timeline.set_home(area);
                 }
+                strips.apply(timeline);
             };
             self.start_motion(&transition, (kind, duration_ms), tracks, adjust, prepare);
+            for window in passes_on {
+                if self.timeline().stands_in_for(window) {
+                    self.late.renew(window, transition.generation);
+                }
+            }
         }
 
         let (should_focus, desktop) = FocusPolicy::after(command, &transition)
@@ -813,7 +816,7 @@ impl<B: PlatformBackend> Controller<B> {
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn install_desktop(
+    pub fn install_desktop(
         &mut self,
         model: WorkspaceModel,
         motion: MotionSection,
@@ -853,7 +856,8 @@ impl<B: PlatformBackend> Controller<B> {
                 && !self.backend.is_window_minimized(fp.hwnd);
             let rests = Self::bounds_match(place.rect, rect);
             let rect = if rests { place.rect } else { rect };
-            (is_here && is_seen).then_some(TilePlacement { rect, ..place })
+            // A column can lie mostly outside of its display.
+            ((is_here || rests) && is_seen).then_some(TilePlacement { rect, ..place })
         };
         gone.chain(tiles.iter().copied()).filter_map(seen).collect()
     }
@@ -947,6 +951,8 @@ impl<B: PlatformBackend> Controller<B> {
             focused_window_after: model.focused_window(),
             before,
             after,
+            strips_before: self.model.strips(),
+            strips_after: model.strips(),
             visibility_changes: changes,
             reflow_suppressed_by_drag: false,
         };
@@ -1051,23 +1057,24 @@ impl<B: PlatformBackend> Controller<B> {
         let place_before_reveal = incoming_resize
             || (kind == TransitionKind::MoveAndFollow && self.timeline().is_active())
             || (kind == TransitionKind::ReflowOrSwap && !outgoing.is_empty())
-            || ((kind == TransitionKind::ReflowOrSwap
-                || (kind == TransitionKind::WorkspaceSwitch
-                    && transition
-                        .focused_window_after
-                        .and_then(|id| self.model.window(id))
-                        .is_some_and(|w| {
-                            self.model.workspace_layout_mode(w.monitor, w.workspace)
-                                == Some(crate::model::LayoutMode::Scrolling)
-                        })))
-                && transition.visibility_changes.iter().any(|change| {
-                    change.after == Visibility::Visible
-                        && self
-                            .model
-                            .window(change.window)
-                            .and_then(|w| w.handle)
-                            .is_some_and(|fp| self.recovery.contains(fp))
-                }));
+            || transition.visibility_changes.iter().any(|change| {
+                let window = change.window;
+                // A hidden column is somewhere on the display.
+                let on_strip = || {
+                    transition
+                        .strips_after
+                        .tiles
+                        .iter()
+                        .any(|t| t.window == window)
+                };
+                change.after == Visibility::Visible
+                    && (kind == TransitionKind::ReflowOrSwap || on_strip())
+                    && self
+                        .model
+                        .window(window)
+                        .and_then(|w| w.handle)
+                        .is_some_and(|fp| self.recovery.contains(fp))
+            });
         if place_before_reveal {
             let bounds_error =
                 self.place_visible(&transition.before, &transition.after, kind, now_ms);
@@ -1260,7 +1267,7 @@ impl<B: PlatformBackend> Controller<B> {
         tracks: &mut Vec<TrackTarget>,
         monitor: usize,
         area: Rect,
-        offset: i32,
+        offset: (i32, i32),
         now_ns: u64,
     ) {
         let timeline = &self.previews[monitor + 1].timeline;
@@ -1270,11 +1277,17 @@ impl<B: PlatformBackend> Controller<B> {
         let Some((_, pose, end)) = previous.next() else {
             return;
         };
-        let residual = pose.rect.x - end.rect.x;
-        let continuing = !timeline.fades_workspaces() && residual.signum() == offset.signum();
+        // Only along the way that workspaces take.
+        let toward = (offset.0.signum(), offset.1.signum());
+        let residual = (
+            (pose.rect.x - end.rect.x) * toward.0.abs(),
+            (pose.rect.y - end.rect.y) * toward.1.abs(),
+        );
+        let continuing =
+            !timeline.fades_workspaces() && residual.0 * toward.0 + residual.1 * toward.1 > 0;
         if continuing {
             for track in tracks.iter_mut() {
-                track.start = track.start.shifted(residual, 0);
+                track.start = track.start.shifted(residual.0, residual.1);
             }
         }
         for (window, start, previous_end) in timeline.interrupted_slide(now_ns) {
@@ -1289,7 +1302,7 @@ impl<B: PlatformBackend> Controller<B> {
                     window,
                     start,
                     end: if continuing {
-                        start.shifted(-offset - residual, 0)
+                        start.shifted(-offset.0 - residual.0, -offset.1 - residual.1)
                     } else {
                         // Reversing toward a different workspace must not drop
                         // the trailing edge of the previous slide in one frame.
@@ -1322,9 +1335,19 @@ impl<B: PlatformBackend> Controller<B> {
             add_leavers(tracks, transition, |_| true);
             return Some(monitor);
         }
-        let offset = (i32::from(to) - i32::from(from)).signum() * area.width;
-        // A hidden window still has the size it had when it was last seen.
+        let direction = (i32::from(to) - i32::from(from)).signum();
+        let axis = self.model.workspace_axis(monitor);
+        let offset = slide_offset(transition, monitor, area, (direction, axis));
+        // A hidden window still has the size it had when it was last seen. Nothing on a strip
+        // makes room.
         let resting = |tile: &TilePlacement| {
+            if transition
+                .strips_after
+                .on(monitor)
+                .any(|t| t.window == tile.window)
+            {
+                return None;
+            }
             let fp = self.model.window(tile.window)?.handle?;
             let frame = self.backend.extended_frame_bounds(fp.hwnd)?;
             let fits = frame.width <= area.width && frame.height <= area.height;
@@ -1370,9 +1393,13 @@ impl<B: PlatformBackend> Controller<B> {
     }
 
     /// Windows that are still moving on another display go on to where they were going.
-    fn keep_moving_elsewhere(&self, tracks: &mut Vec<TrackTarget>, now_ns: u64) {
-        let mut resting = Vec::new();
-        self.model.collect_visible_placements(&mut resting);
+    fn keep_moving_elsewhere(
+        &self,
+        tracks: &mut Vec<TrackTarget>,
+        transition: &ModelTransition,
+        now_ns: u64,
+    ) {
+        let resting = &transition.after;
         let others: Vec<_> = self.previews[0]
             .timeline
             .unfinished(now_ns)
@@ -1597,6 +1624,7 @@ impl<B: PlatformBackend> Controller<B> {
         (x.is_some() || y.is_some()).then_some([x, y])
     }
 
+    /// Whether the user has moved a tile whose sides are not [dragged](Self::dragged_edges).
     fn moved_tile(&self, window: WindowId, frame: Rect, x: i32, y: i32) -> bool {
         let Some(start) = self.drag_start else {
             return false;
@@ -1604,31 +1632,14 @@ impl<B: PlatformBackend> Controller<B> {
         if (start.x == frame.x && start.y == frame.y) || self.model.is_paused() {
             return false;
         }
-        let same_size = |width: i32, height: i32| {
-            frame.width.abs_diff(width) <= SETTLE_TOLERANCE_PX
-                && frame.height.abs_diff(height) <= SETTLE_TOLERANCE_PX
-        };
-        if same_size(start.width, start.height) {
-            return true;
-        }
-        // Per-monitor-aware apps can resize on WM_DPICHANGED during a pure move.
-        let Some(source) = self
-            .model
-            .window(window)
-            .and_then(|w| self.model.monitor_spec(w.monitor))
-        else {
-            return false;
-        };
-        let dest = (0..self.model.monitor_count())
-            .filter_map(|i| self.model.monitor_spec(i))
-            .find(|spec| {
-                let r = spec.monitor_rect;
-                x >= r.left() && x < r.right() && y >= r.top() && y < r.bottom()
-            });
-        dest.is_some_and(|dest| {
-            let scale = |n: i32| (n as f64 * dest.dpi as f64 / source.dpi as f64).round() as i32;
-            source.dpi != dest.dpi && same_size(scale(start.width), scale(start.height))
-        })
+        let keeps_size = frame.width.abs_diff(start.width) <= SETTLE_TOLERANCE_PX
+            && frame.height.abs_diff(start.height) <= SETTLE_TOLERANCE_PX;
+        // On another display, an app takes the size that it wants. It may not get as narrow as
+        // Windows asks for, or it shows whole letters.
+        let home = self.model.window(window).map(|w| w.monitor);
+        let is_elsewhere = |x, y| self.model.monitor_at(x, y).is_some_and(|m| Some(m) != home);
+        let middle = (frame.x + frame.width / 2, frame.y + frame.height / 2);
+        keeps_size || is_elsewhere(x, y) || is_elsewhere(middle.0, middle.1)
     }
 
     pub(crate) fn bounds_match(target: Rect, observed: Rect) -> bool {
@@ -1709,6 +1720,13 @@ impl<B: PlatformBackend> Controller<B> {
             .map(|p| p.window)
             .collect();
         let _ = self.place_visible(&before, &after, TransitionKind::ReflowOrSwap, now_ms);
+        // On a strip, a wider column can reach over the edge to the next display now.
+        for change in diff_visibility(&before, &after) {
+            let handle = self.model.window(change.window).and_then(|w| w.handle);
+            if let Some(fp) = handle {
+                self.misplaced.note(change.window, fp, now_ms);
+            }
+        }
         for sibling in pending_transfers {
             if let Some(s) = self.settle_queue.get_mut(&sibling) {
                 s.transferred = true;
@@ -1750,6 +1768,12 @@ impl<B: PlatformBackend> Controller<B> {
             };
             let (fp, observed) = match self.observed_placement(id, entry.transferred) {
                 Ok(observation) => observation,
+                // The overlay still stands in for it. It has to be right once it shows up.
+                Err(_) if self.late.contains(id) => {
+                    entry.due_ms = now_ms.saturating_add(NORMAL_SETTLE_DELAY_MS);
+                    self.settle_queue.insert(id, entry);
+                    continue;
+                }
                 Err(skipped) => {
                     actions.push(skipped);
                     continue;
@@ -1876,72 +1900,28 @@ impl<B: PlatformBackend> Controller<B> {
     }
 }
 
-// Each shared column appears once. Move the two edge columns past the
-// monitor clip so nothing can spill onto a second display.
-fn column_tracks(
-    t: &ModelTransition,
-    monitor: usize,
-    direction: i32,
-    area: Rect,
-) -> Vec<TrackTarget> {
-    let outside = |r: Rect, side: i32| {
-        let dx = if side > 0 {
-            area.right() - r.left()
-        } else {
-            area.left() - r.right()
-        };
-        Pose::opaque(r).shifted(dx, 0)
-    };
-    let mut tracks = Vec::new();
-    for p in t.before.iter().filter(|p| p.monitor == monitor) {
-        let end = t
-            .after
-            .iter()
-            .find(|q| q.window == p.window)
-            .map_or_else(|| outside(p.rect, -direction), |q| Pose::opaque(q.rect));
-        tracks.push(TrackTarget {
-            window: p.window,
-            start: Pose::opaque(p.rect),
-            end,
-            native_scale: false,
-        });
-    }
-    for p in t
-        .after
-        .iter()
-        .filter(|p| p.monitor == monitor && !t.before.iter().any(|q| q.window == p.window))
-    {
-        tracks.push(TrackTarget {
-            window: p.window,
-            start: outside(p.rect, direction),
-            end: Pose::opaque(p.rect),
-            native_scale: false,
-        });
-    }
-    tracks
-}
-
 fn workspace_tracks(
     transition: &ModelTransition,
     monitor: usize,
-    offset: i32,
+    offset: (i32, i32),
     fade: bool,
 ) -> Vec<TrackTarget> {
-    if offset == 0 {
+    let here = (0, 0);
+    if offset == here {
         return Vec::new();
     }
     let mut tracks = Vec::new();
     for (tiles, from, to) in [
-        (&transition.before, 0, -offset),
-        (&transition.after, offset, 0),
+        (&transition.before, here, (-offset.0, -offset.1)),
+        (&transition.after, offset, here),
     ] {
         for tile in tiles.iter().filter(|p| p.monitor == monitor) {
             let base = Pose::opaque(tile.rect);
-            let pose = |shift| {
-                if fade && shift != 0 {
+            let pose = |shift: (i32, i32)| {
+                if fade && shift != here {
                     Pose::new(tile.rect, 0)
                 } else {
-                    base.shifted(shift, 0)
+                    base.shifted(shift.0, shift.1)
                 }
             };
             tracks.push(TrackTarget {
@@ -2056,7 +2036,7 @@ fn slide_workspaces(
     tracks: &mut Vec<TrackTarget>,
     transition: &ModelTransition,
     monitor: usize,
-    offset: i32,
+    offset: (i32, i32),
     resting: impl Fn(&TilePlacement) -> Option<Rect>,
 ) {
     let here = |p: &&TilePlacement| p.monitor == monitor;
@@ -2066,7 +2046,7 @@ fn slide_workspaces(
             && let Some(track) = tracks.iter_mut().find(|t| t.window == tile.window)
         {
             let rect = resting(tile).unwrap_or(tile.rect);
-            track.start = Pose::opaque(rect).shifted(offset, 0);
+            track.start = Pose::opaque(rect).shifted(offset.0, offset.1);
             track.native_scale = false;
         }
     }
@@ -2078,7 +2058,7 @@ fn slide_workspaces(
         .map(|p| TrackTarget {
             window: p.window,
             start: Pose::opaque(p.rect),
-            end: Pose::opaque(p.rect).shifted(-offset, 0),
+            end: Pose::opaque(p.rect).shifted(-offset.0, -offset.1),
             native_scale: false,
         })
         .collect();
@@ -2133,13 +2113,16 @@ fn classify_transition(command: ManagerCommand, transition: &ModelTransition) ->
         }
         ManagerCommand::MoveWorkspace { .. }
         | ManagerCommand::MoveAndFollow { .. }
+        | ManagerCommand::DropOnWorkspace { .. }
         | ManagerCommand::SwapDirection { .. }
         | ManagerCommand::MoveDirection { .. }
             if transition.focused_monitor_before != transition.focused_monitor_after =>
         {
             TransitionKind::MonitorTransfer
         }
-        ManagerCommand::MoveAndFollow { .. } => TransitionKind::MoveAndFollow,
+        ManagerCommand::MoveAndFollow { .. } | ManagerCommand::DropOnWorkspace { .. } => {
+            TransitionKind::MoveAndFollow
+        }
         ManagerCommand::OpenWindow { .. } => TransitionKind::Open,
         ManagerCommand::Resize { .. }
         | ManagerCommand::DragEdges { .. }
@@ -2151,6 +2134,7 @@ fn classify_transition(command: ManagerCommand, transition: &ModelTransition) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Strips;
 
     #[test]
     fn windows_left_on_the_old_workspace_fade_out_below_the_one_that_moves() {
@@ -2176,6 +2160,8 @@ mod tests {
                 tile(3, 1, 1, other),
             ],
             after: vec![tile(2, 0, 2, full), tile(3, 1, 1, other)],
+            strips_before: Strips::default(),
+            strips_after: Strips::default(),
             visibility_changes: Vec::new(),
             reflow_suppressed_by_drag: false,
         };

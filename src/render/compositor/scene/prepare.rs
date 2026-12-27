@@ -152,9 +152,15 @@ impl HybridCompositor {
             ) else {
                 continue;
             };
+            // A column can reach out of the screen, where nobody can read anything.
+            let is_whole = |r: Rect| {
+                self.stages
+                    .iter()
+                    .any(|s| intersect_rect(r, s.screen) == Some(r))
+            };
             let Some(frame) = backend
                 .extended_frame_bounds(hwnd)
-                .filter(|r| !r.is_empty() && backend.is_uncloaked(hwnd))
+                .filter(|&r| !r.is_empty() && is_whole(r) && backend.is_uncloaked(hwnd))
             else {
                 continue;
             };
@@ -226,11 +232,19 @@ impl HybridCompositor {
         let generation = timeline.generation();
         let backend = Win32Backend::new();
 
-        // A window that slides in or out crosses the neighbor display's coordinates.
+        // A window that slides in or out crosses the neighbor display's coordinates. So does a
+        // tile that comes in along its strip, or leaves the display there.
         let home = workspace_area.or(timeline.home());
-        let is_monitor_transfer = home.is_none()
-            && self.stages.len() > 1
-            && targets.iter().any(|t| {
+        let homes: Vec<_> = targets
+            .iter()
+            .map(|t| home.or_else(|| timeline.strip_of(t.window)))
+            .collect();
+        let home_of = |target: &TrackTarget| {
+            let at = targets.iter().position(|t| t.window == target.window);
+            at.and_then(|i| homes[i])
+        };
+        let is_monitor_transfer = self.stages.len() > 1
+            && targets.iter().filter(|t| home_of(t).is_none()).any(|t| {
                 self.stages
                     .iter()
                     .any(|s| s.area.overlaps(t.start.rect) != s.area.overlaps(t.end.rect))
@@ -294,22 +308,30 @@ impl HybridCompositor {
         let moving = moving.filter_map(|t| hwnd_by_window.get(&t.window));
         let moving: Vec<_> = moving.copied().collect();
         let expected = &self.expected;
-        let is_known =
-            |hwnd| hwnd_by_window.values().any(|&h| h == hwnd) || expected.contains_key(&hwnd);
+        let edges = self.edge_windows();
+        let is_known = |hwnd| {
+            hwnd_by_window.values().any(|&h| h == hwnd)
+                || expected.contains_key(&hwnd)
+                || edges.contains(&hwnd)
+        };
         for stage in &mut self.stages {
-            let affected = home.map_or_else(
-                || {
-                    targets.iter().any(|t| {
-                        intersect_rect(t.start.rect, stage.area).is_some()
-                            || intersect_rect(t.end.rect, stage.area).is_some()
-                    })
-                },
-                |area| area == stage.area,
-            );
+            let area = stage.area;
+            let passes = |target: &TrackTarget| match home_of(target) {
+                Some(home) => home == area,
+                None => area.overlaps(target.start.rect) || area.overlaps(target.end.rect),
+            };
+            let affected = match home {
+                Some(home) => home == area,
+                None => targets.iter().any(passes),
+            };
             // Nobody sees the tiles behind a game or a video. They must not show up above it.
             let covered = affected && home.is_none() && order.hides(&moving, stage.screen);
             if covered {
-                for target in targets.iter().filter(|t| stage.area.overlaps(t.end.rect)) {
+                let ends_here = |t: &&TrackTarget| match home_of(t) {
+                    Some(home) => home == area,
+                    None => area.overlaps(t.end.rect),
+                };
+                for target in targets.iter().filter(ends_here) {
                     timeline.leave_out(target.window);
                 }
             }
@@ -430,9 +452,15 @@ impl HybridCompositor {
                 let Some(&hwnd) = hwnd_by_window.get(&target.window) else {
                     continue;
                 };
+                // It moves along its strip, like a workspace that slides.
+                let scrolls = home.is_none() && home_of(&target).is_some();
                 let belongs = stage.is_workspace_slide
-                    || stage.area.overlaps(target.start.rect)
-                    || stage.area.overlaps(target.end.rect);
+                    || if scrolls {
+                        passes(&target)
+                    } else {
+                        stage.area.overlaps(target.start.rect)
+                            || stage.area.overlaps(target.end.rect)
+                    };
                 // It is on its way to another display, where the next command moves it.
                 let still_leaving = stage
                     .nodes
@@ -474,7 +502,8 @@ impl HybridCompositor {
                     f32::from(Win32Backend::opacity(hwnd)) / 255.0
                 };
                 let gets_hidden = target.end.alpha == 0
-                    || (stage.is_workspace_slide && !stage.area.overlaps(target.end.rect));
+                    || ((stage.is_workspace_slide || scrolls)
+                        && !stage.area.overlaps(target.end.rect));
                 node.see_through = (
                     shown,
                     if gets_hidden {
@@ -495,7 +524,7 @@ impl HybridCompositor {
 
                 // Compute display-local path for cross-monitor transfers, preserving
                 // actual mid-flight pose on interruption.
-                let local_path = if !stage.is_workspace_slide && target.native_scale {
+                let local_path = if !stage.is_workspace_slide && target.native_scale && !scrolls {
                     LocalTransferPath::between(stage.area, target.start.rect, target.end.rect)
                 } else {
                     None
@@ -559,7 +588,9 @@ impl HybridCompositor {
 
                 // Check GPU texture pool for a fresh, non-stale cached destination texture
                 // AND capture the exact lookup result for diagnostics.
-                let slides_in = stage.is_workspace_slide || !stage.area.overlaps(start_pose.rect);
+                let slides_in = stage.is_workspace_slide
+                    || (scrolls && !was_uncloaked)
+                    || !stage.area.overlaps(start_pose.rect);
                 let needs_hidden_paint = slides_in
                     && self
                         .pending_hidden_paint
@@ -597,7 +628,8 @@ impl HybridCompositor {
                     && (start_pose.rect.width != end_pose.rect.width
                         || start_pose.rect.height != end_pose.rect.height);
                 // Next to the tiles that a key resizes, one that keeps its size is still there.
-                let rests = divider && was_uncloaked && local_path.is_none();
+                // On a strip, that can be one that comes in from outside of the display.
+                let rests = divider && (was_uncloaked || scrolls) && local_path.is_none();
                 let live_move =
                     (local_reflow || rests) && initial_shape == TileTransitionShape::ConstantSize;
                 // Every tile on screen starts from there, however well its next layout is
@@ -626,7 +658,8 @@ impl HybridCompositor {
                     && !is_popin
                     && !divider
                     && !makes_room
-                    && (!stage.is_workspace_slide || initial_shape.exposes_new_pixels())
+                    && (!(stage.is_workspace_slide || scrolls)
+                        || initial_shape.exposes_new_pixels())
                 {
                     match self.pool.lookup_detailed(
                         target.window,
@@ -744,8 +777,8 @@ impl HybridCompositor {
                 }
                 // A new live picture is empty in its first frame. A slide that is interrupted
                 // keeps the one it has, or its tiles would blink.
-                let slides_on =
-                    stage.is_workspace_slide && initial_shape == TileTransitionShape::ConstantSize;
+                let slides_on = (stage.is_workspace_slide || scrolls)
+                    && initial_shape == TileTransitionShape::ConstantSize;
                 let reuse_live = (live_move || slides_on)
                     && (was_active || stood_by)
                     && node.shape == TileTransitionShape::ConstantSize
@@ -1246,7 +1279,6 @@ impl HybridCompositor {
 
                 // Without any picture, an old page in the app's own window is still better
                 // than an empty tile that slides in, or that turns around on its way out.
-                let slides_in = stage.is_workspace_slide || !stage.area.overlaps(start_pose.rect);
                 if source_backing.is_none() && !was_uncloaked && (slides_in || was_active) {
                     authoritative_content = AuthoritativeContent::LiveWindow;
                 }

@@ -342,7 +342,7 @@ fn a_dialog_looks_the_same_below_the_overlay() {
         ];
         let now = desk.now();
         let focused = Some(WindowId(1));
-        let away = [(WindowId(4), id(&away))];
+        let away = [(WindowId(4), id(&away), None)];
         assert!(desk.scene.stand_by(area, &tiles, &away, focused, now));
         assert!(desk.scene.stages[0].nodes.contains_key(&WindowId(4)));
         let others = &desk.scene.stages[0].others;

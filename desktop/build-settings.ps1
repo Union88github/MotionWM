@@ -9,6 +9,7 @@ $options = @(
     '/nologo', '/target:winexe', '/platform:x64', '/langversion:5', '/optimize+'
     '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll'
     '/reference:System.Web.Extensions.dll', "/win32icon:$icon", "/out:$Destination"
+    "/resource:$(Join-Path $PSScriptRoot 'ui\shortcuts.txt'),shortcuts.txt"
 )
 $sources = (Get-ChildItem -Path (Join-Path $PSScriptRoot 'ui/*.cs') -File).FullName
 & $compiler @options @sources $info

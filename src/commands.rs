@@ -1,6 +1,7 @@
 use crate::layout::{Direction, Rect, ResizeAxis, WindowId};
 use crate::model::{
-    HandleFingerprint, LayoutMode, ModelError, ModelTransition, WorkspaceModel, diff_visibility,
+    ColumnChange, HandleFingerprint, LayoutMode, ModelError, ModelTransition, WorkspaceModel,
+    diff_visibility,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -70,15 +71,39 @@ pub enum ManagerCommand {
         axis: ResizeAxis,
         delta_percent: i32,
     },
+    /// Another width or place for the focused column of a strip.
+    Column(ColumnChange),
+    /// The user turns the wheel over a strip.
+    ScrollStrip {
+        monitor: usize,
+        steps: i32,
+    },
     SwitchWorkspace {
         monitor: Option<usize>,
         workspace: u8,
+    },
+    /// The workspace before or after the one that a display shows. The focused window can
+    /// come along.
+    StepWorkspace {
+        monitor: Option<usize>,
+        forward: bool,
+        takes_window: bool,
     },
     /// Atomic move-and-follow: moves window and follows focus in one generation.
     MoveAndFollow {
         window: Option<WindowId>,
         monitor: Option<usize>,
         workspace: u8,
+    },
+    /// The user drops a window on a workspace in the overview.
+    DropOnWorkspace {
+        window: WindowId,
+        monitor: usize,
+        workspace: u8,
+        /// Where the pointer and the upper left corner of the window are, once the display
+        /// shows this workspace.
+        at: (i32, i32),
+        corner: (i32, i32),
     },
     ToggleFloating,
     ToggleFullscreen,
@@ -121,12 +146,64 @@ pub enum ManagerCommand {
 pub type DraggedEdges = [Option<(Direction, i32)>; 2];
 
 impl ManagerCommand {
-    pub(crate) fn scroll_step(self, model: &WorkspaceModel) -> Option<(usize, i32)> {
+    /// The command that this one stands for right now. Some depend on where the user is, like
+    /// a step to the next workspace.
+    pub(crate) fn resolved(self, model: &WorkspaceModel) -> Self {
+        let step = |monitor: Option<usize>, forward, takes_window| {
+            let shown = monitor.unwrap_or_else(|| model.focused_monitor());
+            let workspace = model.next_workspace(shown, forward)?;
+            Some(if takes_window {
+                Self::MoveAndFollow {
+                    window: None,
+                    monitor,
+                    workspace,
+                }
+            } else {
+                Self::SwitchWorkspace { monitor, workspace }
+            })
+        };
+        let nearest = |monitor: Option<usize>, workspace| {
+            model.nearest_workspace(
+                monitor.unwrap_or_else(|| model.focused_monitor()),
+                workspace,
+            )
+        };
         match self {
-            Self::FocusDirection { direction } => model.scroll_step(direction),
-            _ => None,
+            Self::StepWorkspace {
+                monitor,
+                forward,
+                takes_window,
+            } => step(monitor, forward, takes_window).unwrap_or(self),
+            Self::FocusDirection { direction } if model.leaves_workspace(direction) => {
+                step(None, direction == Direction::Down, false).unwrap_or(self)
+            }
+            Self::MoveDirection { direction } if model.leaves_workspace(direction) => {
+                step(None, direction == Direction::Down, true).unwrap_or(self)
+            }
+            Self::SwitchWorkspace { monitor, workspace } => Self::SwitchWorkspace {
+                monitor,
+                workspace: nearest(monitor, workspace),
+            },
+            Self::SendToWorkspace { monitor, workspace } => Self::SendToWorkspace {
+                monitor,
+                workspace: nearest(monitor, workspace),
+            },
+            Self::MoveAndFollow {
+                window,
+                monitor,
+                workspace,
+            } => {
+                let home = window.and_then(|w| model.window(w)).map(|w| w.monitor);
+                Self::MoveAndFollow {
+                    window,
+                    monitor,
+                    workspace: nearest(monitor.or(home), workspace),
+                }
+            }
+            _ => self,
         }
     }
+
     /// A native foreground change can select an exact window on an inactive workspace.
     pub fn workspace_switch(self, model: &WorkspaceModel) -> Option<(usize, u8)> {
         match self {
@@ -157,10 +234,12 @@ impl CommandDispatcher {
         command: ManagerCommand,
         timestamp_ns: u64,
     ) -> Result<ModelTransition, ModelError> {
+        let command = command.resolved(model);
         let focused_monitor_before = model.focused_monitor();
         let focused_window_before = model.focused_window();
         let mut before = Vec::new();
         model.collect_visible_placements(&mut before);
+        let strips_before = model.strips();
 
         let mut reflow_suppressed_by_drag = false;
 
@@ -185,6 +264,8 @@ impl CommandDispatcher {
                 focused_window_after: model.focused_window(),
                 after: before.clone(),
                 before,
+                strips_after: strips_before.clone(),
+                strips_before,
                 visibility_changes: Vec::new(),
                 reflow_suppressed_by_drag: false,
             });
@@ -219,6 +300,7 @@ impl CommandDispatcher {
             )?,
             ManagerCommand::Stack(_)
             | ManagerCommand::Unstack
+            | ManagerCommand::Column(_)
             | ManagerCommand::CycleStack { .. }
             | ManagerCommand::Preselect(_)
             | ManagerCommand::LoadLayout
@@ -231,6 +313,10 @@ impl CommandDispatcher {
                 reflow_suppressed_by_drag = true
             }
             ManagerCommand::LoadLayout => model.load_layout(),
+            ManagerCommand::Column(change) => model.change_column(change),
+            ManagerCommand::ScrollStrip { monitor, steps } => model.scroll(monitor, steps)?,
+            // There is no workspace on this side.
+            ManagerCommand::StepWorkspace { .. } => {}
             ManagerCommand::Stack(direction) => model.stack(direction)?,
             ManagerCommand::CycleStack { reverse } => model.cycle_stack(reverse)?,
             ManagerCommand::Unstack => model.unstack()?,
@@ -355,6 +441,13 @@ impl CommandDispatcher {
                     }
                 }
             }
+            ManagerCommand::DropOnWorkspace {
+                window,
+                monitor,
+                workspace,
+                at,
+                corner,
+            } => model.drop_on_workspace(window, (monitor, workspace), at, corner)?,
             ManagerCommand::DragEdges { window, edges } => {
                 if model.dragging_window() == Some(window) {
                     model.end_user_drag();
@@ -368,6 +461,15 @@ impl CommandDispatcher {
             }
         }
 
+        let goes_on = matches!(
+            command,
+            ManagerCommand::FocusWindow { .. }
+                | ManagerCommand::BeginUserDrag { .. }
+                | ManagerCommand::DragEdges { .. }
+        );
+        if model.holds_views() && !goes_on {
+            model.hold_views(false);
+        }
         model.refresh_layouts();
         let generation = model.bump_generation();
         let mut after = Vec::new();
@@ -393,6 +495,8 @@ impl CommandDispatcher {
             focused_window_after: model.focused_window(),
             before,
             after,
+            strips_before,
+            strips_after: model.strips(),
             visibility_changes,
             reflow_suppressed_by_drag,
         })

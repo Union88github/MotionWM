@@ -1,11 +1,14 @@
 mod bindings;
 mod sequence;
+mod wheel;
 use crate::commands::ManagerCommand;
 use crate::layout::{Direction, ResizeAxis};
+use crate::model::ColumnChange;
 pub(crate) use bindings::Bindings;
 pub use bindings::ModeChange;
 pub use sequence::KeyboardInput;
 use std::time::{Duration, Instant};
+pub use wheel::{Wheel, WheelArea};
 
 /// Win32 virtual key codes used by the native keyboard router.
 pub mod vk {
@@ -25,6 +28,8 @@ pub mod vk {
     pub const TAB: u16 = 0x09;
     pub const ESCAPE: u16 = 0x1B;
     pub const RETURN: u16 = 0x0D;
+    pub const PAGE_UP: u16 = 0x21;
+    pub const PAGE_DOWN: u16 = 0x22;
     pub const LEFT: u16 = 0x25;
     pub const UP: u16 = 0x26;
     pub const RIGHT: u16 = 0x27;
@@ -39,6 +44,7 @@ pub mod vk {
     pub const KEY_7: u16 = 0x37;
     pub const KEY_8: u16 = 0x38;
     pub const KEY_9: u16 = 0x39;
+    pub const KEY_C: u16 = 0x43;
     pub const KEY_E: u16 = 0x45;
     pub const KEY_F: u16 = 0x46;
     pub const KEY_H: u16 = 0x48;
@@ -52,15 +58,39 @@ pub mod vk {
     pub const KEY_R: u16 = 0x52;
     pub const KEY_T: u16 = 0x54;
     pub const KEY_V: u16 = 0x56;
+    pub const KEY_W: u16 = 0x57;
     pub const KEY_X: u16 = 0x58;
     pub const OEM_4: u16 = 0xDB; // [
     pub const OEM_6: u16 = 0xDD; // ]
     pub const OEM_PLUS: u16 = 0xBB;
     pub const OEM_MINUS: u16 = 0xBD;
+    // No keyboard has these. They stand for one step of the wheel of the mouse.
+    pub const WHEEL_UP: u16 = 0x97;
+    pub const WHEEL_DOWN: u16 = 0x98;
+    pub const WHEEL_LEFT: u16 = 0x99;
+    pub const WHEEL_RIGHT: u16 = 0x9A;
 
     /// Of the mouse.
     pub(super) fn is_button(key: u16) -> bool {
         matches!(key, LBUTTON | RBUTTON)
+    }
+
+    pub(super) fn is_wheel(key: u16) -> bool {
+        matches!(key, WHEEL_UP..=WHEEL_RIGHT)
+    }
+
+    /// Whether it writes something, or moves within a text. Print Screen and the media keys do
+    /// not.
+    pub(super) fn types(key: u16) -> bool {
+        matches!(
+            key,
+            0x08 | TAB
+                | 0x20..=0x2B
+                | 0x2D..=0x5A
+                | 0x60..=0x6F
+                | 0xBA..=0xC0
+                | OEM_4..=0xE7
+        )
     }
 
     pub(super) fn is_modifier(key: u16) -> bool {
@@ -106,6 +136,10 @@ pub enum InputAction {
     LetGo,
     /// Request redraw (Alt + Shift + R).
     Redraw,
+    /// Show all workspaces at once, or go back to one (Win + O).
+    ToggleOverview,
+    /// Go back to one, if they are still there (Escape or Enter).
+    LeaveOverview,
     /// Reload TOML configuration (Alt + Shift + O).
     ReloadConfig,
     /// Exit MotionWM cleanly and restore all hidden windows (Alt + Shift + Q).
@@ -170,6 +204,14 @@ enum KeyState {
     PreviousGesture,
 }
 
+/// Which modifiers are down, besides Win.
+#[derive(Copy, Clone, Debug)]
+struct Modifiers {
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+}
+
 /// Remember which side owned each key down until its matching release.
 #[derive(Clone, Debug)]
 pub struct HotkeyRouter {
@@ -184,8 +226,17 @@ pub struct HotkeyRouter {
     held_direction: Option<(u16, InputAction, Instant)>,
     /// Whether Win and a mouse button take hold of windows.
     grabs_windows: bool,
+    /// In the style of Niri, Win and an arrow go to the next window, and Shift takes the
+    /// focused one along. In the other style, both move it.
+    arrows_focus: bool,
     /// What the mouse button that goes down next would take hold of.
     aim: Option<Grab>,
+    /// The display that the wheel turns above.
+    below_wheel: Option<WheelArea>,
+    /// When the wheel has last gone to another workspace.
+    wheel_stepped: Option<Instant>,
+    /// The displays show all of their workspaces. Some keys and the wheel work without Win then.
+    in_overview: bool,
 }
 
 impl Default for HotkeyRouter {
@@ -207,8 +258,20 @@ impl HotkeyRouter {
             resize_step_percent: resize_step_percent.clamp(1, 25),
             held_direction: None,
             grabs_windows: true,
+            arrows_focus: false,
             aim: None,
+            below_wheel: None,
+            wheel_stepped: None,
+            in_overview: false,
         }
+    }
+
+    pub fn set_in_overview(&mut self, on: bool) {
+        self.in_overview = on;
+    }
+
+    pub fn in_overview(&self) -> bool {
+        self.in_overview
     }
 
     pub fn set_grabs_windows(&mut self, on: bool) {
@@ -277,10 +340,14 @@ impl HotkeyRouter {
         let bindings = std::mem::take(&mut self.bindings);
         let epoch = self.mode_epoch;
         let grabs_windows = self.grabs_windows;
+        let arrows_focus = self.arrows_focus;
+        let in_overview = self.in_overview;
         *self = Self::new(self.resize_step_percent);
         self.mode_epoch = epoch.wrapping_add(1);
         self.bindings = bindings;
         self.grabs_windows = grabs_windows;
+        self.arrows_focus = arrows_focus;
+        self.in_overview = in_overview;
     }
 
     pub fn win_down(&self) -> bool {
@@ -369,10 +436,14 @@ impl HotkeyRouter {
                 return pass;
             }
             return match std::mem::replace(&mut self.win, WinGesture::Up) {
-                WinGesture::Bare => KeyDecision {
-                    action: InputAction::ToggleWincast,
-                    mask: StartMask::Release,
-                },
+                WinGesture::Bare => {
+                    // Start or the launcher gets the next keys, even before it is there.
+                    self.in_overview = false;
+                    KeyDecision {
+                        action: InputAction::ToggleWincast,
+                        mask: StartMask::Release,
+                    }
+                }
                 WinGesture::MaskPending => KeyDecision {
                     action: InputAction::PassThrough,
                     // The chord mask failed, or the mouse holds a window. Queue the retry
@@ -405,6 +476,7 @@ impl HotkeyRouter {
         match state {
             // A button does not repeat. If it goes down again, nobody has seen its release.
             _ if vk::is_button(ev.vk) => self.keys[index] = KeyState::Up,
+            _ if vk::is_wheel(ev.vk) => return self.turn_wheel(ev.vk, now),
             KeyState::Passed => return pass,
             KeyState::Consumed => {
                 // Only OS repeats of the original chord may advance a held direction.
@@ -473,16 +545,43 @@ impl HotkeyRouter {
         }
     }
 
+    /// One step of the wheel. It is over at once, and nobody sees a release.
+    fn turn_wheel(&mut self, key: u16, now: Instant) -> KeyDecision {
+        let mut action = self.binding(key);
+        if matches!(
+            action,
+            InputAction::Command(ManagerCommand::StepWorkspace { .. })
+        ) && !self.may_step(now)
+        {
+            action = InputAction::Consume;
+        }
+        if action != InputAction::PassThrough {
+            self.begin_turn();
+        }
+        KeyDecision::plain(action)
+    }
+
+    fn is_held(&self, key: u16) -> bool {
+        self.keys[usize::from(key)] == KeyState::Passed
+    }
+
+    fn modifiers(&self) -> Modifiers {
+        let any = |keys: [u16; 3]| keys.into_iter().any(|key| self.is_held(key));
+        Modifiers {
+            shift: any([vk::SHIFT, vk::LSHIFT, vk::RSHIFT]),
+            alt: any([vk::ALT, vk::LALT, vk::RALT]),
+            ctrl: any([vk::CTRL, vk::LCTRL, vk::RCTRL]),
+        }
+    }
+
     fn binding(&mut self, key: u16) -> InputAction {
-        let held = |vk: u16| self.keys[usize::from(vk)] == KeyState::Passed;
-        let shift = held(vk::SHIFT) || held(vk::LSHIFT) || held(vk::RSHIFT);
-        let alt = held(vk::ALT) || held(vk::LALT) || held(vk::RALT);
+        let held = self.modifiers();
+        let Modifiers { shift, alt, ctrl } = held;
         if alt && key == vk::TAB {
             self.change_mode(bindings::Mode::Custom(None));
             return InputAction::PassThrough;
         }
-        let ctrl = held(vk::CTRL) || held(vk::LCTRL) || held(vk::RCTRL);
-        if held(vk::RWIN) || vk::is_modifier(key) {
+        if self.is_held(vk::RWIN) || vk::is_modifier(key) {
             return InputAction::PassThrough;
         }
         if vk::is_button(key) {
@@ -495,14 +594,28 @@ impl HotkeyRouter {
             };
         }
 
-        if let Some(a) = self.configured(key, shift, alt, ctrl) {
+        if let Some(a) = self.configured(key, held) {
             return a;
+        }
+        if vk::is_wheel(key) {
+            let turn = self.turn(key, held);
+            return turn.map_or(InputAction::PassThrough, InputAction::Command);
         }
         if ctrl {
             return InputAction::PassThrough;
         }
         if self.win_down() {
             if alt {
+                let column = match key {
+                    vk::KEY_W if shift => Some(ColumnChange::PreviousWidth),
+                    vk::KEY_W => Some(ColumnChange::NextWidth),
+                    vk::KEY_F if !shift => Some(ColumnChange::Fill),
+                    vk::KEY_C if !shift => Some(ColumnChange::Center),
+                    _ => None,
+                };
+                if let Some(change) = column {
+                    return InputAction::Command(ManagerCommand::Column(change));
+                }
                 if let Some(direction) = vk_arrow_direction(key) {
                     return InputAction::Command(if shift {
                         ManagerCommand::Preselect(Some(direction))
@@ -548,11 +661,19 @@ impl HotkeyRouter {
                 };
             }
 
+            if matches!(key, vk::PAGE_UP | vk::PAGE_DOWN) {
+                return InputAction::Command(ManagerCommand::StepWorkspace {
+                    monitor: None,
+                    forward: key == vk::PAGE_DOWN,
+                    takes_window: shift,
+                });
+            }
+
             if let Some(direction) = vk_arrow_direction(key) {
-                return InputAction::Command(if shift {
-                    ManagerCommand::SwapDirection { direction }
-                } else {
-                    ManagerCommand::MoveDirection { direction }
+                return InputAction::Command(match (self.arrows_focus, shift) {
+                    (true, false) => ManagerCommand::FocusDirection { direction },
+                    (true, true) | (false, false) => ManagerCommand::MoveDirection { direction },
+                    (false, true) => ManagerCommand::SwapDirection { direction },
                 });
             }
 
@@ -573,6 +694,7 @@ impl HotkeyRouter {
                     vk::KEY_M => {
                         return InputAction::Command(ManagerCommand::ToggleMinimized);
                     }
+                    vk::KEY_O => return InputAction::ToggleOverview,
                     _ => {}
                 }
             }
@@ -647,7 +769,33 @@ impl HotkeyRouter {
             };
         }
 
+        if self.in_overview {
+            let action = overview_key(key, shift);
+            // The next keys are for the app again, even before the overview is gone.
+            self.in_overview = action != InputAction::LeaveOverview;
+            return action;
+        }
+
         InputAction::PassThrough
+    }
+}
+
+/// What the keys do alone while the displays show all of their workspaces.
+fn overview_key(key: u16, shift: bool) -> InputAction {
+    if let Some(direction) = vk_arrow_direction(key).filter(|_| !shift) {
+        return InputAction::Command(ManagerCommand::FocusDirection { direction });
+    }
+    match key {
+        vk::ESCAPE | vk::RETURN => InputAction::LeaveOverview,
+        vk::PAGE_UP | vk::PAGE_DOWN if !shift => {
+            InputAction::Command(ManagerCommand::StepWorkspace {
+                monitor: None,
+                forward: key == vk::PAGE_DOWN,
+                takes_window: false,
+            })
+        }
+        _ if vk::types(key) => InputAction::Consume,
+        _ => InputAction::PassThrough,
     }
 }
 
@@ -823,6 +971,89 @@ mod tests {
             assert_eq!(send(key, true, 700).action, InputAction::Consume);
             assert_eq!(send(key, false, 720).action, InputAction::Consume);
         }
+    }
+
+    #[test]
+    fn in_the_overview_some_keys_work_alone_and_no_app_hears_the_others() {
+        let mut router = HotkeyRouter::default();
+        let key = |router: &mut HotkeyRouter, vk, is_key_down| {
+            router.on_key(KeyEvent { vk, is_key_down })
+        };
+        let tap = |router: &mut HotkeyRouter, vk| {
+            let action = key(router, vk, true);
+            let release = key(router, vk, false);
+            let is_ours = action != InputAction::PassThrough;
+            assert_eq!(release != InputAction::PassThrough, is_ours, "{vk:#x}");
+            action
+        };
+        let focus = |direction| InputAction::Command(ManagerCommand::FocusDirection { direction });
+        let step = |forward| {
+            InputAction::Command(ManagerCommand::StepWorkspace {
+                monitor: None,
+                forward,
+                takes_window: false,
+            })
+        };
+        const A: u16 = 0x41;
+        const PRINT_SCREEN: u16 = 0x2C;
+        const VOLUME_UP: u16 = 0xAF;
+        for vk in [vk::LEFT, vk::ESCAPE, vk::RETURN, vk::PAGE_DOWN, A] {
+            assert_eq!(tap(&mut router, vk), InputAction::PassThrough);
+        }
+        key(&mut router, vk::LWIN, true);
+        assert_eq!(tap(&mut router, vk::KEY_O), InputAction::ToggleOverview);
+        key(&mut router, vk::LWIN, false);
+
+        router.set_in_overview(true);
+        for (vk, action) in [
+            (vk::LEFT, focus(Direction::Left)),
+            (vk::DOWN, focus(Direction::Down)),
+            (vk::PAGE_UP, step(false)),
+            (vk::PAGE_DOWN, step(true)),
+            (A, InputAction::Consume),
+            (vk::KEY_5, InputAction::Consume),
+            (vk::OEM_PLUS, InputAction::Consume),
+            (PRINT_SCREEN, InputAction::PassThrough),
+            (VOLUME_UP, InputAction::PassThrough),
+        ] {
+            assert_eq!(tap(&mut router, vk), action, "{vk:#x}");
+        }
+        // The next keys are for the app again, even before the overview is gone. A second
+        // Escape must not open it again.
+        for vk in [vk::ESCAPE, vk::RETURN] {
+            assert_eq!(tap(&mut router, vk), InputAction::LeaveOverview);
+            for next in [vk::ESCAPE, vk::RETURN, A] {
+                assert_eq!(tap(&mut router, next), InputAction::PassThrough);
+            }
+            router.set_in_overview(true);
+        }
+        // Everything with a modifier works as usual.
+        key(&mut router, vk::LSHIFT, true);
+        assert_eq!(tap(&mut router, A), InputAction::Consume);
+        assert_eq!(tap(&mut router, vk::LEFT), InputAction::Consume);
+        key(&mut router, vk::LSHIFT, false);
+        for (modifier, vk) in [(vk::LCTRL, A), (vk::LALT, vk::TAB)] {
+            key(&mut router, modifier, true);
+            assert_eq!(tap(&mut router, vk), InputAction::PassThrough);
+            key(&mut router, modifier, false);
+        }
+        key(&mut router, vk::LWIN, true);
+        assert_eq!(
+            tap(&mut router, vk::LEFT),
+            InputAction::Command(ManagerCommand::MoveDirection {
+                direction: Direction::Left
+            })
+        );
+        key(&mut router, vk::LWIN, false);
+        // A reload or a lost release does not end it.
+        router.reset_modifiers();
+        assert!(router.in_overview());
+        // But what somebody types after a tap on Win is for the launcher or Start.
+        key(&mut router, vk::LWIN, true);
+        let tapped = key(&mut router, vk::LWIN, false);
+        assert_eq!(tapped, InputAction::ToggleWincast);
+        assert_eq!(tap(&mut router, A), InputAction::PassThrough);
+        assert!(!router.in_overview());
     }
 
     #[test]

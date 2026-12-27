@@ -51,8 +51,8 @@ impl MonitorStage {
     /// The windows that the overlay hides.
     fn scene(&self, order: &WindowOrder) -> Scene {
         let below = order.below(self.surface.raw_handle()).iter().copied();
-        let seen =
-            below.filter(|&h| Win32Backend::draws_on(h, self.area) && !Win32Backend::is_cloaked(h));
+        let seen = below
+            .filter(|&h| Win32Backend::draws_on(h, self.place) && !Win32Backend::is_cloaked(h));
         let windows: Vec<_> = seen
             .filter_map(|h| Some((h, Win32Backend::raw_window_rect(h)?)))
             .collect();
@@ -112,16 +112,18 @@ impl HybridCompositor {
     }
 
     /// Builds the tiles of windows that rest on a display. The overlay stays hidden until
-    /// [`Self::raise_stand_by`]. Those that are `away` on other workspaces wait beside the
-    /// display. Returns false if the overlay cannot look like the display does now.
+    /// [`Self::raise_stand_by`]. Those that are `away` on other workspaces, or further along a
+    /// strip, wait beside the display. One that is cut off at an edge has its place there.
+    /// Returns false if the overlay cannot look like the display does now.
     pub fn stand_by(
         &mut self,
         area: Rect,
         windows: &[(WindowId, isize, Rect)],
-        away: &[(WindowId, isize)],
+        away: &[(WindowId, isize, Option<Rect>)],
         focused: Option<WindowId>,
         now_ns: u64,
     ) -> bool {
+        let edges = self.edge_windows();
         let mut stages = self.stages.iter_mut();
         let Some(stage) = stages.find(|s| s.area == area && !s.visible) else {
             return false;
@@ -167,20 +169,26 @@ impl HybridCompositor {
             let expected = &self.expected;
             // Without a dialog that lies above the tiles, the overlay would show.
             built = stage.attach_others(&self.dev, looks.reborrow(), &mut order, |hwnd| {
-                windows.iter().any(|w| w.1 == hwnd) || expected.contains_key(&hwnd)
+                windows.iter().any(|w| w.1 == hwnd)
+                    || expected.contains_key(&hwnd)
+                    || edges.contains(&hwnd)
             });
             // A new live picture is empty in its first frame. Those that are missing here only
             // cost the time that it takes.
-            for &(window, hwnd) in away {
+            for &(window, hwnd, place) in away {
                 let frame = backend.extended_frame_bounds(hwnd);
+                let mut is_there = false;
                 if let Some(frame) = frame.filter(|&r| stage.area.overlaps(r))
                     && Win32Backend::is_shown(hwnd)
                 {
                     // Not even its shadow lies on the display there.
                     let x = stage.area.right() + shadow_reach(stage.scale.dpi_x);
-                    let at = [Rect { x, ..frame }, frame];
-                    stage.attach_resting(&self.dev, looks.reborrow(), (window, hwnd), at, false);
+                    let at = [place.unwrap_or(Rect { x, ..frame }), frame];
+                    let tile = (window, hwnd);
+                    let tile = stage.attach_resting(&self.dev, looks.reborrow(), tile, at, false);
+                    is_there = tile.is_some();
                 }
+                built &= is_there || place.is_none();
             }
             // All of them rest, so they lie in their own order. A floating window can lie above
             // the focused one.

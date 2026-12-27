@@ -4,6 +4,7 @@ pub(crate) mod borders;
 mod compatibility;
 #[cfg(windows)]
 pub use compatibility::Band;
+pub(crate) mod edge_window;
 pub mod events;
 #[cfg(windows)]
 pub(crate) mod grip;
@@ -18,6 +19,8 @@ pub use order::WindowOrder;
 pub(crate) mod load;
 #[cfg(windows)]
 mod mouse;
+#[cfg(windows)]
+pub(crate) mod overview_window;
 #[cfg(windows)]
 mod previews;
 #[cfg(windows)]

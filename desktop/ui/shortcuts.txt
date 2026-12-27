@@ -1,0 +1,57 @@
+# What the Settings show under "Shortcuts", in this order. A test checks that the engine does the same.
+# style | shortcut | command | what it does
+niri | Win+Left | focus --direction left | Go to the window on the left
+niri | Win+Right | focus --direction right | Go to the window on the right
+niri | Win+Up | focus --direction up | Go to the window above
+niri | Win+Down | focus --direction down | Go to the window below
+niri | Win+Shift+Left | move --direction left | Move the window left
+niri | Win+Shift+Right | move --direction right | Move the window right
+niri | Win+Shift+Up | move --direction up | Move the window up
+niri | Win+Shift+Down | move --direction down | Move the window down
+niri | Win+Alt+Left | stack --direction left | Into the column on the left, or out of this one
+niri | Win+Alt+Right | stack --direction right | Into the column on the right, or out of this one
+hyprland | Win+Left | move --direction left | Move the window left
+hyprland | Win+Right | move --direction right | Move the window right
+hyprland | Win+Up | move --direction up | Move the window up
+hyprland | Win+Down | move --direction down | Move the window down
+hyprland | Win+Shift+Left | swap --direction left | Swap with the window on the left
+hyprland | Win+Shift+Right | swap --direction right | Swap with the window on the right
+hyprland | Win+Shift+Up | swap --direction up | Swap with the window above
+hyprland | Win+Shift+Down | swap --direction down | Swap with the window below
+hyprland | Win+H | focus --direction left | Go to the window on the left
+hyprland | Win+L | focus --direction right | Go to the window on the right
+hyprland | Win+K | focus --direction up | Go to the window above
+hyprland | Win+J | focus --direction down | Go to the window below
+hyprland | Win+] | layout next | Next layout
+hyprland | Win+[ | layout previous | Previous layout
+hyprland | Alt+X | toggle-tiling-direction | Columns or rows
+hyprland | Win+Alt+S | layout scrolling | Scrolling columns
+hyprland | Win+Alt+Left | stack --direction left | Group with the window on the left
+hyprland | Win+Alt+Right | stack --direction right | Group with the window on the right
+hyprland | Win+Alt+Up | stack --direction up | Group with the window above
+hyprland | Win+Alt+Down | stack --direction down | Group with the window below
+hyprland | Win+Alt+] | cycle-stack next | Next window of the group
+hyprland | Win+Alt+[ | cycle-stack previous | Previous window of the group
+hyprland | Win+Alt+U | unstack | Out of the group
+both | Win+Alt+W | column --width next | Wider column, one step
+both | Win+Alt+Shift+W | column --width previous | Narrower column, one step
+both | Win+Alt+F | column --fill | Column over the whole display, and back
+both | Win+Alt+C | column --center | Column in the middle
+both | Win+PageDown | focus --next-workspace | Next workspace
+both | Win+PageUp | focus --prev-workspace | Previous workspace
+both | Win+Shift+PageDown | move --next-workspace | Take the window to the next workspace
+both | Win+Shift+PageUp | move --prev-workspace | Take the window to the previous workspace
+both | Win+Backspace | focus --recent-workspace | Back to the last workspace
+both | Win+O | toggle-overview | Show all workspaces
+both | Win+Q | close | Close the window
+both | Win+M | toggle-minimized | Minimize the window, and back
+both | Alt+T | toggle-floating | Float or tile the window
+both | Alt+Shift+F | toggle-fullscreen | Full screen, and back
+both | Alt+Shift+E | mode resize | Resize with the arrow keys
+both | Alt+P | wm-toggle-pause | Pause or resume tiling
+both | Alt+Shift+R | wm-redraw | Put all windows in their places again
+both | Alt+Shift+O | wm-reload-config | Read the configuration again
+niri | Win+H | focus --direction left | The window on the left, second shortcut
+niri | Win+L | focus --direction right | The window on the right, second shortcut
+niri | Win+K | focus --direction up | The window above, second shortcut
+niri | Win+J | focus --direction down | The window below, second shortcut

@@ -287,7 +287,7 @@ fn cmd_config_check(args: &[String]) -> ExitCode {
         Ok(cfg) => {
             println!(
                 "Config valid: mode={:?}, gaps={}/{} logical px, rules={} (+ built-in safety exclusions)",
-                cfg.layout.default_mode,
+                cfg.layout.common_mode(),
                 cfg.gaps.inner_logical_px,
                 cfg.gaps.outer_logical_px,
                 cfg.rules.len()

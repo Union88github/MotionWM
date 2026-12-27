@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn a_step_back_of_the_wheel_is_a_command_of_its_own() {
+    let turn = |steps| ManagerCommand::ScrollStrip { monitor: 0, steps };
+    let mut queue = [1, 1, -1, -1, 1].map(turn).into_iter().peekable();
+    let mut commands = Vec::new();
+    while let Some(first) = queue.next() {
+        commands.push(add_up_steps(first, &mut queue, |&next| Some(next)));
+    }
+    assert_eq!(commands, [2, -2, 1].map(turn));
+}
+
+#[test]
+fn a_rule_that_needs_the_number_of_a_workspace_changes_the_layout() {
+    let config = |text: &str| MotionConfig::from_toml_str(text).unwrap();
+    let rule = |action: &str| {
+        let head = "[[rules]]\nname = \"mail\"\ntitle_equals = \"Mail\"\n";
+        config(&format!("{head}action = {action}"))
+    };
+    let (none, floats) = (config(""), rule("\"float\""));
+    assert!(!changes_layout(&none, &floats, 2));
+    let routed = rule("\"route\"\nworkspace = 3\nmonitor = 1");
+    assert!(changes_layout(&floats, &routed, 2));
+    assert!(!changes_layout(&floats, &routed, 1), "no such display");
+    let gaps = config("[gaps]\ninner_logical_px = 3");
+    assert!(changes_layout(&none, &gaps, 2));
+}
+
+#[test]
 fn hover_highlight_moves_border_without_changing_focus_and_throttles() {
     let mut hover = HoverHighlight::default();
     let focused = Some(WindowId(1));

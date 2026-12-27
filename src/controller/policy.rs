@@ -1,33 +1,40 @@
 use super::{ManagerCommand, ModelTransition, TransitionKind, WorkspaceModel};
+use crate::layout::SplitAxis;
 
-/// Resolve motion before dispatch changes the active workspace or scroll position.
+/// A display that shows another workspace.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) struct Slide {
+    pub monitor: usize,
+    /// 1 if the new workspace comes from the right or from below, and -1 from the other side.
+    pub direction: i32,
+    pub axis: SplitAxis,
+}
+
+/// Resolve motion before dispatch changes the active workspace.
 pub(crate) struct MotionIntent {
     pub(super) command: ManagerCommand,
-    pub(super) scroll: Option<(usize, i32)>,
-    pub(super) slide: Option<(usize, i32)>,
+    pub(super) slide: Option<Slide>,
 }
 
 impl MotionIntent {
     pub(crate) fn new(command: ManagerCommand, model: &WorkspaceModel) -> Self {
-        let scroll = command.scroll_step(model);
+        let command = command.resolved(model);
         let slide = command
             .workspace_switch(model)
             .and_then(|(monitor, workspace)| {
                 let old = model.active_workspace(monitor)?;
-                Some((monitor, (i32::from(workspace) - i32::from(old)).signum()))
-            })
-            .or(scroll);
-        Self {
-            command,
-            scroll,
-            slide,
-        }
+                Some(Slide {
+                    monitor,
+                    direction: (i32::from(workspace) - i32::from(old)).signum(),
+                    axis: model.workspace_axis(monitor),
+                })
+            });
+        Self { command, slide }
     }
 
     #[cfg(windows)]
     pub(crate) fn workspace_area(&self, model: &WorkspaceModel) -> Option<crate::layout::Rect> {
-        let (monitor, _) = self.slide?;
-        Some(model.monitor_spec(monitor)?.work_rect)
+        Some(model.monitor_spec(self.slide?.monitor)?.work_rect)
     }
 }
 
@@ -59,9 +66,10 @@ impl FocusPolicy {
             | RecentWorkspace
             | SendToWorkspace { .. } => Self::Workspace,
             RouteWindow { handle, .. } => Self::Route(handle.hwnd),
-            CycleStack { .. } | MoveAndFollow { .. } => Self::Follow,
+            CycleStack { .. } | MoveAndFollow { .. } | DropOnWorkspace { .. } => Self::Follow,
             Stack(_) | Unstack | FocusWindow { .. } => Self::Explicit,
             FocusDirection { .. }
+            | ScrollStrip { .. }
             | MoveDirection { .. }
             | MoveToSlot { .. }
             | SwapDirection { .. }

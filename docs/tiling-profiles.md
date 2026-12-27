@@ -1,6 +1,6 @@
 # Tiling profiles and window shortcuts
 
-Use the **left Windows key** for MotionWM shortcuts. Each workspace on each monitor keeps its own profile during the session.
+Use the **left Windows key** for MotionWM shortcuts. Each workspace on each monitor keeps its own profile during the session. These are the shortcuts of the style of Hyprland. With the [style of Niri](scrolling.md#shortcuts), **Win + arrow** goes from window to window, and **Win + Shift + arrow** moves the app.
 
 | Shortcut | Effect |
 | --- | --- |
@@ -13,6 +13,7 @@ Use the **left Windows key** for MotionWM shortcuts. Each workspace on each moni
 | Win + arrow | Swap with the next tile, cross to the adjacent display, or create a main pane at a free edge. |
 | Win + Shift + arrow | Swap with a neighboring tile, or transfer to a monitor across that edge. |
 | Win + H, J, K, L | Focus left, down, up, or right. |
+| Win + Page Up or Page Down | Go to the previous or the next workspace. With Shift, the app comes along. |
 | Alt + X | Switch columns and rows, or rotate a stack. Grid and Dwindle switch to rows. |
 | Alt + Tab | Use the Windows switcher. MotionWM follows the selected managed app to its workspace. |
 
@@ -59,11 +60,11 @@ An app can close its window, hide in the notification area, or decline a close r
 | `right_main_vertical_stack` | Main tile on the right. |
 | `bottom_main_horizontal_stack` | Main tile at the bottom. |
 | `dwindle` | Nested splits around the focused tile. |
-| `scrolling` | Show a configurable number of columns. Focus left or right to reveal the rest. |
+| `scrolling` | A strip of [columns that keep their width](scrolling.md). The display scrolls along it. |
 
 ## Starting profiles
 
-Set `default_mode` in the [configuration](../config.example.toml) to choose one starting profile. To assign different profiles to the initial workspaces on each monitor, add `workspace_modes` to the existing `[layout]` section with one entry per configured slot (between `local_workspaces_per_monitor` and `max_workspaces_per_monitor`). The entries apply in order on each monitor and override `default_mode`.
+Set `default_mode` in the [configuration](../config.example.toml) to choose one starting profile. With `style = "niri"`, that is always `scrolling`. To assign different profiles to the initial workspaces on each monitor, add `workspace_modes` to the existing `[layout]` section with one entry per configured slot (between `local_workspaces_per_monitor` and `max_workspaces_per_monitor`). The entries apply in order on each monitor and override `default_mode`.
 
 ```toml
 workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]

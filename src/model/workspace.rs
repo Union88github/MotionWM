@@ -136,7 +136,13 @@ impl WorkspaceModel {
             .map(Vec::as_slice)
     }
 
+    /// Groups the focused tile with its neighbor. Along a strip, it goes into the next column,
+    /// or out of its own one.
     pub fn stack(&mut self, direction: Direction) -> Result<(), ModelError> {
+        if self.follows_strip(direction) == Some(true) {
+            self.join_or_part(direction.along().1);
+            return Ok(());
+        }
         let index = self.focused_monitor;
         let slots = self.fitted_slots(index);
         let Some(origin) = slots
@@ -182,9 +188,12 @@ impl WorkspaceModel {
         let ws = &mut mon.workspaces[mon.active_workspace];
         if ws.fullscreen.is_none()
             && let Some(id) = ws.focused_window
-            && ws.detach_member(id)
         {
-            ws.insert_tiled(id, mon.usable_rect, mon.inner_gap_px)?;
+            if ws.detach_member(id) {
+                ws.insert_tiled(id, mon.usable_rect, mon.inner_gap_px)?;
+            } else if ws.scrolls() && ws.has_company() {
+                ws.join_or_part(true);
+            }
         }
         Ok(())
     }
@@ -213,13 +222,13 @@ impl WorkspaceModel {
         ws.mode = mode;
     }
 
+    /// Every workspace gets the layout that the rules want for it, and strips scroll to where
+    /// they belong.
     pub(crate) fn refresh_layouts(&mut self) {
         for (index, m) in self.monitors.iter_mut().enumerate() {
             for i in 0..m.workspaces.len() {
                 let default = m.default_mode_for(i);
                 let ws = &mut m.workspaces[i];
-                ws.scrolling_columns = m.options.columns(i);
-                ws.scroll_start = ws.viewport().start;
                 if ws.layout_source == LayoutSource::Manual {
                     continue;
                 }
@@ -241,5 +250,90 @@ impl WorkspaceModel {
                 }
             }
         }
+        self.settle_strips();
+    }
+
+    /// In the style of Niri, an empty workspace goes away once the user has left it, and the
+    /// ones below it move up. Returns whether that has happened.
+    pub fn tidy_workspaces(&mut self) -> bool {
+        let mut changed = false;
+        for index in 0..self.monitors.len() {
+            let mon = &self.monitors[index];
+            if !mon.options.is_niri() {
+                continue;
+            }
+            // The last one is there for the next app.
+            let rest = mon.options.fixed_workspaces..mon.workspaces.len() - 1;
+            let gone = |&i: &usize| i != self.monitors[index].active_workspace;
+            let empty: Vec<_> = rest
+                .filter(gone)
+                .filter(|&i| !self.is_used(index, i))
+                .collect();
+            for &i in empty.iter().rev() {
+                self.remove_workspace(index, i);
+            }
+            changed |= !empty.is_empty();
+            self.collapse_trailing_empty(index);
+        }
+        changed
+    }
+
+    fn remove_workspace(&mut self, index: usize, i: usize) {
+        let mon = &mut self.monitors[index];
+        mon.workspaces.remove(i);
+        mon.active_workspace -= usize::from(mon.active_workspace > i);
+        let number = (i + 1) as u8;
+        mon.recent = mon.recent.filter(|&n| n != number);
+        let recent = mon.recent.as_mut();
+        let windows = self.windows.values_mut().filter(|w| w.monitor == index);
+        for n in windows.map(|w| &mut w.workspace).chain(recent) {
+            *n -= u8::from(*n > number);
+        }
+    }
+
+    /// In the style of Niri, the workspace that a number means here. Behind the last one is
+    /// nothing.
+    pub(crate) fn nearest_workspace(&self, monitor: usize, workspace: u8) -> u8 {
+        match self.monitors.get(monitor) {
+            Some(mon) if mon.options.is_niri() => workspace.min(mon.workspaces.len() as u8),
+            _ => workspace,
+        }
+    }
+
+    /// The axis along which the workspaces of a display lie next to each other. In the style
+    /// of Niri, that is across its strips.
+    pub(crate) fn workspace_axis(&self, monitor: usize) -> SplitAxis {
+        match self.monitors.get(monitor) {
+            Some(mon) if mon.options.is_niri() => mon.options.axis(&mon.spec).toggled(),
+            _ => SplitAxis::Horizontal,
+        }
+    }
+
+    /// The axis along which the overview shows the workspaces of a display. The strips reach
+    /// out of them on both sides, so it is the other one if there are any.
+    pub fn overview_axis(&self, monitor: usize) -> SplitAxis {
+        let workspaces = self.monitors.get(monitor).map(|mon| &mon.workspaces);
+        let strip = workspaces.and_then(|all| all.iter().find(|ws| ws.scrolls()));
+        strip.map_or(self.workspace_axis(monitor), |ws| ws.strip.axis.toggled())
+    }
+
+    /// The workspace before or behind the one that a display shows. The first one follows the
+    /// last, except in the style of Niri.
+    pub(crate) fn next_workspace(&self, monitor: usize, forward: bool) -> Option<u8> {
+        let mon = self.monitors.get(monitor)?;
+        let (now, count) = (mon.active_workspace, mon.workspaces.len());
+        let is_last = now == if forward { count - 1 } else { 0 };
+        if is_last && mon.options.is_niri() {
+            return None;
+        }
+        let next = if forward { now + 1 } else { now + count - 1 };
+        Some((next % count + 1) as u8)
+    }
+
+    /// The same in the overview, where one sees that nothing comes after the last one.
+    pub fn next_in_overview(&self, monitor: usize, forward: bool) -> Option<u8> {
+        let now = self.active_workspace(monitor)?;
+        let next = self.next_workspace(monitor, forward)?;
+        (next != now && (next > now) == forward).then_some(next)
     }
 }

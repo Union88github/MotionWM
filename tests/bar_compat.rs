@@ -249,7 +249,11 @@ fn compat_command_parser_covers_bar_actions() {
     );
     assert_eq!(
         parse_compat_command(&["focus", "--next-workspace"]),
-        Some(CompatCommand::FocusNextWorkspace)
+        Some(CompatCommand::Direct(ManagerCommand::StepWorkspace {
+            monitor: None,
+            forward: true,
+            takes_window: false,
+        }))
     );
     assert_eq!(
         parse_compat_command(&["toggle-tiling-direction"]),
@@ -258,6 +262,10 @@ fn compat_command_parser_covers_bar_actions() {
     assert_eq!(
         parse_compat_command(&["wm-toggle-pause"]),
         Some(CompatCommand::TogglePause)
+    );
+    assert_eq!(
+        parse_compat_command(&["toggle-overview"]),
+        Some(CompatCommand::ToggleOverview)
     );
     assert_eq!(parse_compat_command(&["unknown"]), None);
 }

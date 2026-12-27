@@ -78,6 +78,23 @@ impl Rect {
         self.y.saturating_add(self.height)
     }
 
+    pub(crate) const fn has_size_of(self, other: Self) -> bool {
+        self.width == other.width && self.height == other.height
+    }
+
+    /// The same rectangle at the closest place inside of `area`.
+    pub(crate) fn pushed_into(self, area: Self) -> Self {
+        Self {
+            x: self.x.min(area.right() - self.width).max(area.x),
+            y: self.y.min(area.bottom() - self.height).max(area.y),
+            ..self
+        }
+    }
+
+    pub(crate) const fn contains(self, (x, y): (i32, i32)) -> bool {
+        x >= self.left() && x < self.right() && y >= self.top() && y < self.bottom()
+    }
+
     /// Where it starts and ends along an axis.
     pub(crate) const fn span(self, axis: SplitAxis) -> (i32, i32) {
         match axis {
@@ -196,6 +213,15 @@ impl Direction {
             Self::Right => (SplitAxis::Horizontal, true),
             Self::Up => (SplitAxis::Vertical, false),
             Self::Down => (SplitAxis::Vertical, true),
+        }
+    }
+
+    pub(crate) const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Up => Self::Down,
+            Self::Down => Self::Up,
         }
     }
 }

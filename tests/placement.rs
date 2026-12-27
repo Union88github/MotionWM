@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use motionwm::commands::ManagerCommand;
 use motionwm::controller::{
@@ -967,6 +968,69 @@ fn drop_and_plain_arrow_cross_to_the_other_dpi_with_transfer_timing() {
             [SettleAction::Corrected { .. }]
         ));
     }
+}
+
+/// Takes a tile into the hand and lets go of it with this frame and the pointer there.
+fn carry(ctrl: &mut Controller<MockBackend>, id: u32, released: Rect, (x, y): (i32, i32)) {
+    let window = WindowId(id);
+    ctrl.execute_command(ManagerCommand::BeginUserDrag { window }, 300_000_000_000)
+        .unwrap();
+    let app = ctrl.backend_mut().windows.get_mut(&(id as isize)).unwrap();
+    app.bounds = released;
+    ctrl.execute_command(ManagerCommand::DropTile { x, y }, 301_000_000_000)
+        .unwrap();
+}
+
+/// On a display with another scale, an app takes the size that it wants. It does not get as
+/// narrow as Windows asks for, or a terminal shows whole letters.
+#[test]
+fn a_tile_goes_to_another_display_whatever_size_its_app_takes_there() {
+    let pair = || {
+        let mut ctrl = controller();
+        open(&mut ctrl, 1, 1, 0);
+        open(&mut ctrl, 2, 1, 1_000_000_000);
+        ctrl
+    };
+    let place = |ctrl: &Controller<MockBackend>, id: u32| {
+        let home = ctrl.model().window(WindowId(id)).unwrap().monitor;
+        (home, ctrl.backend().windows[&(id as isize)].bounds)
+    };
+    let [first, second] = [1, 2].map(|id| place(&pair(), id).1);
+    assert_eq!((second.width, second.height), (1354, 1736));
+    let whole = Rect::new(119, 32, 2729, 1736);
+    let portrait = Rect::new(-1012, 20, 992, 1880);
+    for (what, width, height) in [
+        ("as Windows scales it", 967, 1240),
+        ("not as narrow", 1004, 1240),
+        ("whole letters", 951, 1226),
+        ("where Windows snaps it", 540, 1920),
+    ] {
+        let mut ctrl = pair();
+        let released = Rect::new(-1060, 0, width, height);
+        carry(&mut ctrl, 2, released, (-700, 15));
+        assert_eq!(place(&ctrl, 2), (0, portrait), "{what}");
+        assert_eq!(place(&ctrl, 1), (1, whole), "{what}");
+        assert_eq!(ctrl.model().focused_monitor(), 0, "{what}");
+        // And back again.
+        let released = Rect::new(400, 90, width * 3 / 2, height * 3 / 2);
+        carry(&mut ctrl, 2, released, (2600, 105));
+        assert_eq!(place(&ctrl, 2), (1, second), "{what}");
+        assert_eq!(place(&ctrl, 1), (1, first), "{what}");
+    }
+    // The pointer decides, also when most of the window hangs over the other display.
+    let mut ctrl = pair();
+    carry(&mut ctrl, 2, Rect::new(-680, 90, 1004, 1240), (200, 105));
+    assert_eq!(
+        [place(&ctrl, 2), place(&ctrl, 1)],
+        [(1, first), (1, second)]
+    );
+    // On its own display, another size means that Windows has snapped it.
+    let mut ctrl = pair();
+    carry(&mut ctrl, 2, Rect::new(0, 0, 1440, 1800), (1, 900));
+    assert_eq!(
+        [place(&ctrl, 1), place(&ctrl, 2)],
+        [(1, first), (1, second)]
+    );
 }
 
 #[test]
@@ -3944,9 +4008,9 @@ fn queued_swap_updates_only_the_final_changed_slots() {
 
 mod busy_day {
     use super::*;
-    use motionwm::config::MotionSection;
+    use motionwm::config::{MotionConfig, MotionSection};
     use motionwm::layout::Direction;
-    use motionwm::model::{LayoutMode, WindowMode};
+    use motionwm::model::{ColumnChange, LayoutMode, WindowMode};
 
     /// Numbers that look random, but are the same in every run.
     struct Dice(u32);
@@ -3968,24 +4032,81 @@ mod busy_day {
     struct Day {
         dice: Dice,
         ctrl: Controller<MockBackend>,
+        config: Arc<MotionConfig>,
+        motion: MotionSection,
+        /// When an app has moved its window on its own.
+        moved_ms: HashMap<WindowId, u64>,
+        /// All workspaces are on screen at once, so nothing moves on the desktop below them.
+        in_overview: bool,
         now_ms: u64,
         opened: u32,
     }
 
     impl Day {
         fn new(seed: u32) -> Self {
-            let mut ctrl = controller();
+            // Every second user likes the style of Niri.
+            let (mut ctrl, config) = if seed % 2 == 1 {
+                (strips::niri(), strips::settings("niri", "auto"))
+            } else {
+                (controller(), MotionConfig::from_toml_str("").unwrap())
+            };
             let mut dice = Dice(seed * 7919 + 1);
-            ctrl.set_motion(MotionSection {
+            let motion = MotionSection {
                 compositor_slides: dice.upto(4) > 0,
                 ..Default::default()
-            });
+            };
+            ctrl.set_motion(motion);
             Self {
                 dice,
                 ctrl,
+                config,
+                motion,
+                moved_ms: HashMap::new(),
+                in_overview: false,
                 now_ms: 1_000,
                 opened: 0,
             }
+        }
+
+        /// The user tries another style.
+        fn saves_settings(&mut self) {
+            let style = self.dice.of(&["niri", "hyprland"]);
+            let direction = self.dice.of(&["auto", "right", "down"]);
+            let config = strips::settings(style, direction);
+            let before = std::mem::replace(&mut self.config, config);
+            let mut model = self.ctrl.model().clone();
+            model.follow_config(Some(&before.layout), &self.config, false);
+            self.ctrl.cancel_previews();
+            let now_ns = self.now_ms * 1_000_000;
+            self.ctrl
+                .install_desktop(model, self.motion, now_ns, false, |_, _, _, _| {})
+                .unwrap();
+        }
+
+        fn toggles_overview(&mut self) {
+            if !self.in_overview {
+                self.ctrl.cancel_previews();
+            }
+            self.in_overview = !self.in_overview;
+            self.ctrl.set_motion(MotionSection {
+                enabled: self.motion.enabled && !self.in_overview,
+                ..self.motion
+            });
+        }
+
+        /// With the mouse, onto any workspace.
+        fn drops_in_overview(&mut self, window: WindowId) {
+            let x = self.dice.upto(4500) as i32 - 1200;
+            let y = self.dice.upto(2000) as i32 - 100;
+            let monitor = self.dice.upto(2) as usize;
+            let workspace = 1 + self.dice.upto(4) as u8;
+            self.give(ManagerCommand::DropOnWorkspace {
+                window,
+                monitor,
+                workspace,
+                at: (x, y),
+                corner: (x - 60, y - 30),
+            });
         }
 
         fn give(&mut self, command: ManagerCommand) {
@@ -4046,6 +4167,11 @@ mod busy_day {
                     self.give(ManagerCommand::FocusWindow { window });
                 }
                 4 => {
+                    // One that insists on its place keeps it, so each one tries it only once.
+                    let last_ms = self.moved_ms.insert(window, self.now_ms);
+                    if last_ms.is_some_and(|ms| self.now_ms < ms + 1_000) {
+                        return;
+                    }
                     self.app(window).bounds.x += 30;
                     self.ctrl.handle_external_event(
                         ExternalWindowEvent::LateAppResize { window },
@@ -4075,6 +4201,21 @@ mod busy_day {
             }
         }
 
+        /// Now and then, the window in the hand has got there, and its app takes its own size.
+        fn arrives(&mut self, (x, y): (i32, i32)) {
+            let size = [
+                None,
+                Some((967, 1240)),
+                Some((1004, 1240)),
+                Some((540, 1920)),
+            ];
+            if let Some((width, height)) = self.dice.of(&size)
+                && let Some(window) = self.ctrl.model().dragging_window()
+            {
+                self.app(window).bounds = Rect::new(x - width / 3, y - 15, width, height);
+            }
+        }
+
         fn presses_a_key(&mut self) {
             let direction = self.dice.of(&[
                 Direction::Left,
@@ -4101,7 +4242,28 @@ mod busy_day {
                 monitor,
                 workspace,
             };
+            let wheel = ManagerCommand::ScrollStrip {
+                monitor: monitor.unwrap_or(1),
+                steps: self.dice.of(&[-3, -1, 1, 2]),
+            };
+            let step = ManagerCommand::StepWorkspace {
+                monitor,
+                forward: reverse,
+                takes_window: self.dice.upto(3) == 0,
+            };
+            let change = self.dice.of(&[
+                ColumnChange::NextWidth,
+                ColumnChange::PreviousWidth,
+                ColumnChange::Fill,
+                ColumnChange::Center,
+                ColumnChange::Width(35),
+            ]);
             let command = self.dice.of(&[
+                wheel,
+                wheel,
+                step,
+                step,
+                ManagerCommand::Column(change),
                 ManagerCommand::FocusDirection { direction },
                 ManagerCommand::MoveDirection { direction },
                 ManagerCommand::SwapDirection { direction },
@@ -4167,6 +4329,9 @@ mod busy_day {
             self.ctrl.check_hidden(now_ms);
             self.ctrl.show_late_windows(now_ns);
             self.ctrl.poll_watchdogs(now_ms, |_| {});
+            if !self.ctrl.has_active_previews() {
+                self.ctrl.model_mut().tidy_workspaces();
+            }
         }
 
         /// Everybody goes home, and all windows come to rest.
@@ -4206,7 +4371,14 @@ mod busy_day {
                             day.dice.upto(3900) as i32 - 1050,
                             day.dice.upto(1800) as i32,
                         );
+                        day.arrives((x, y));
                         day.give(ManagerCommand::DropTile { x, y });
+                    }
+                    5 if day.dice.upto(12) == 0 => day.saves_settings(),
+                    6 if day.dice.upto(5) == 0 => day.toggles_overview(),
+                    7 if day.in_overview && !windows.is_empty() => {
+                        let window = day.dice.of(&windows);
+                        day.drops_in_overview(window);
                     }
                     _ => day.presses_a_key(),
                 }
@@ -4238,6 +4410,423 @@ mod busy_day {
             day.ctrl.emergency_stop_and_restore();
             let mut apps = day.ctrl.backend().windows.values();
             assert!(apps.all(|app| !app.shell_cloaked && !app.hidden), "{seed}");
+        }
+    }
+}
+
+/// Displays that scroll.
+mod strips {
+    use super::*;
+    use motionwm::config::{MotionConfig, MotionSection};
+    use motionwm::layout::Direction;
+    use motionwm::timeline::TrackTarget;
+
+    pub fn settings(style: &str, direction: &str) -> Arc<MotionConfig> {
+        let gaps = "[gaps]\ninner_logical_px = 12\nouter_logical_px = 8";
+        let layout = format!("style = \"{style}\"\nscrolling_direction = \"{direction}\"");
+        MotionConfig::from_toml_str(&format!("[layout]\n{layout}\n{gaps}")).unwrap()
+    }
+
+    /// The primary display scrolls to the right, the portrait one next to it scrolls down.
+    pub fn niri() -> Controller<MockBackend> {
+        let config = settings("niri", "auto");
+        let mut specs = specs();
+        for spec in &mut specs {
+            spec.initial_workspace = 1;
+        }
+        let mut model = WorkspaceModel::new(specs, 1).unwrap();
+        model.follow_config(None, &config, false);
+        let mut ctrl = Controller::new(model, MockBackend::default(), RecoveryJournal::in_memory());
+        ctrl.set_motion(MotionSection {
+            compositor_slides: true,
+            ..MotionSection::DEFAULT
+        });
+        ctrl
+    }
+
+    /// `count` columns on the primary display, at rest.
+    fn columns(count: u32) -> Controller<MockBackend> {
+        let mut ctrl = niri();
+        for id in 1..=count {
+            open(&mut ctrl, id, 1, u64::from(id) * 1_000_000_000);
+        }
+        rest(&mut ctrl, 100_000);
+        ctrl
+    }
+
+    fn rest(ctrl: &mut Controller<MockBackend>, now_ms: u64) {
+        ctrl.show_late_windows(now_ms * 1_000_000);
+        ctrl.cancel_previews();
+        ctrl.poll_settle_checks(now_ms);
+        ctrl.backend_mut().event_log.clear();
+    }
+
+    /// The tracks of a command, from the back to the front.
+    fn motion_of(
+        ctrl: &mut Controller<MockBackend>,
+        command: ManagerCommand,
+        now_ms: u64,
+    ) -> Vec<TrackTarget> {
+        let mut seen = Vec::new();
+        ctrl.execute_with_preview(command, now_ms * 1_000_000, |_, tracks| {
+            seen = tracks.to_vec();
+        })
+        .unwrap();
+        seen
+    }
+
+    fn scroll(steps: i32) -> ManagerCommand {
+        ManagerCommand::ScrollStrip { monitor: 1, steps }
+    }
+
+    fn ids(tracks: &[TrackTarget]) -> Vec<u32> {
+        let mut ids: Vec<_> = tracks.iter().map(|t| t.window.0).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn of(tracks: &[TrackTarget], id: u32) -> (Rect, Rect) {
+        let track = tracks.iter().find(|t| t.window == WindowId(id)).unwrap();
+        (track.start.rect, track.end.rect)
+    }
+
+    /// Where the windows are on screen at some moment, from left to right.
+    fn frame_at(ctrl: &mut Controller<MockBackend>, now_ms: u64) -> Vec<(u32, Rect)> {
+        let mut frame = Vec::new();
+        ctrl.for_each_preview(|_, timeline| {
+            let mut tracks = Vec::new();
+            timeline.evaluate_frame(now_ms * 1_000_000, &mut tracks);
+            frame.extend(tracks);
+        });
+        let mut frame: Vec<_> = frame.iter().map(|t| (t.window.0, t.pose.rect)).collect();
+        frame.sort_by_key(|(_, rect)| rect.x);
+        frame
+    }
+
+    const AREA: Rect = Rect::from_ltrb(105, 18, 2862, 1782);
+    const GAP: i32 = 21;
+    /// A column would begin so far below the frame around the display if it comes next. It
+    /// waits outside of that instead, and so its way is a bit longer.
+    const BELOW_FRAME: i32 = 2880 - (2862 - 14 + GAP);
+
+    #[test]
+    fn a_strip_moves_as_one_piece_and_no_window_gets_another_size() {
+        let mut ctrl = columns(4);
+        assert_eq!(hidden(&ctrl), [1, 2]);
+        ctrl.execute_command(scroll(-1), 200_000_000_000).unwrap();
+        rest(&mut ctrl, 201_000);
+        let calls = |ctrl: &Controller<MockBackend>, id| ctrl.backend().windows[&id].bounds;
+        let before = [2, 3, 4].map(|id| calls(&ctrl, id));
+
+        let tracks = motion_of(&mut ctrl, scroll(-1), 210_000);
+        assert_eq!(ids(&tracks), [2, 3, 4]);
+        let way = of(&tracks, 3).1.x - of(&tracks, 3).0.x;
+        assert_eq!(way, before[1].width + GAP);
+        for track in &tracks {
+            let more = i32::from(track.window == WindowId(4)) * BELOW_FRAME;
+            assert_eq!(track.end.rect.x - track.start.rect.x, way + more);
+            assert_eq!(track.start.rect.width, track.end.rect.width);
+            assert!(!track.native_scale);
+        }
+        // One comes in from outside, and one leaves.
+        assert!(!of(&tracks, 2).0.overlaps(AREA));
+        assert!(!of(&tracks, 4).1.overlaps(AREA));
+        // The one that leaves disappears at once, and the other one waits for the end.
+        assert_eq!(hidden(&ctrl), [1, 2, 4]);
+        assert_eq!(calls(&ctrl, 2), of(&tracks, 2).1);
+        assert_eq!(ctrl.backend().foreground, Some(2));
+        for id in [2, 3, 4] {
+            assert!(ctrl.timeline().is_active());
+            assert_eq!(calls(&ctrl, id).width, before[id as usize - 2].width);
+        }
+        ctrl.show_late_windows(211_000_000_000);
+        assert_eq!(hidden(&ctrl), [1, 4]);
+    }
+
+    #[test]
+    fn columns_keep_their_distance_when_the_user_scrolls_on_in_the_middle() {
+        for steps in [
+            vec![-1, -1, -1],
+            vec![-2, -1, 2],
+            vec![-1, 1, -3],
+            vec![-3, 3],
+        ] {
+            let mut ctrl = columns(7);
+            ctrl.execute_command(scroll(-1), 150_000_000_000).unwrap();
+            let mut now = 200_000;
+            for &step in &steps {
+                motion_of(&mut ctrl, scroll(step), now);
+                for _ in 0..4 {
+                    now += 12;
+                    let frame = frame_at(&mut ctrl, now);
+                    for pair in frame.windows(2) {
+                        let [(left, a), (right, b)] = pair else {
+                            unreachable!()
+                        };
+                        assert_eq!(*right, left + 1, "{steps:?}: {frame:?}");
+                        let gap = b.x - a.right();
+                        let gaps = GAP - 1 - BELOW_FRAME..=GAP + 1 + BELOW_FRAME;
+                        assert!(gaps.contains(&gap), "{steps:?}: {frame:?}");
+                    }
+                    // Nothing is missing on the display.
+                    let (first, last) = (frame[0].1, frame[frame.len() - 1].1);
+                    assert!(first.x <= AREA.x + GAP, "{steps:?} {now}: {frame:?}");
+                    assert!(
+                        last.right() >= AREA.right() - GAP,
+                        "{steps:?} {now}: {frame:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_only_passes_by_never_shows_up() {
+        let mut ctrl = columns(7);
+        for (i, now) in (0..5).map(|i| (i, 200_000 + 30 * i)) {
+            ctrl.execute_command(scroll(-1), now * 1_000_000).unwrap();
+            frame_at(&mut ctrl, now + 20);
+            ctrl.show_late_windows((now + 20) * 1_000_000);
+            assert_eq!(ctrl.backend().foreground, Some(6 - i as isize));
+        }
+        // 5 and 6 were visible at first. 3 and 4 came and went.
+        for id in [3, 4] {
+            assert!(!was_shown(&ctrl, id), "{id}");
+        }
+        ctrl.show_late_windows(201_000_000_000);
+        assert_eq!(hidden(&ctrl), [1, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn a_new_column_comes_along_with_the_one_before_it() {
+        let mut ctrl = columns(2);
+        let fp = HandleFingerprint { hwnd: 3, pid: 3 };
+        ctrl.backend_mut().register(fp, Rect::new(0, 0, 640, 480));
+        let command = ManagerCommand::OpenWindow {
+            window: WindowId(3),
+            handle: Some(fp),
+            monitor: Some(1),
+            workspace: None,
+            floating: None,
+        };
+        let tracks = motion_of(&mut ctrl, command, 200_000);
+        assert_eq!(ids(&tracks), [1, 2, 3]);
+        let way = of(&tracks, 2).0.x - of(&tracks, 2).1.x;
+        let new = tracks.iter().find(|t| t.window == WindowId(3)).unwrap();
+        assert_eq!(new.start.alpha, 0);
+        let pop_in = Pose::enter_popin(new.end.rect).rect;
+        assert_eq!(new.start.rect.x - pop_in.x, way);
+        // Without a scroll, it opens in place.
+        let mut ctrl = columns(1);
+        let fp = HandleFingerprint { hwnd: 2, pid: 2 };
+        ctrl.backend_mut().register(fp, Rect::new(0, 0, 640, 480));
+        let command = ManagerCommand::OpenWindow {
+            window: WindowId(2),
+            handle: Some(fp),
+            monitor: Some(1),
+            workspace: None,
+            floating: None,
+        };
+        let tracks = motion_of(&mut ctrl, command, 200_000);
+        let new = tracks.iter().find(|t| t.window == WindowId(2)).unwrap();
+        assert_eq!(new.start, Pose::enter_popin(new.end.rect));
+    }
+
+    #[test]
+    fn nothing_starts_when_the_focus_moves_and_the_strip_does_not() {
+        let mut ctrl = columns(4);
+        let tracks = motion_of(&mut ctrl, scroll(-1), 200_000);
+        assert!(tracks.is_empty());
+        assert!(!ctrl.has_active_previews());
+        assert_eq!(ctrl.backend().foreground, Some(3));
+        // An app that closes outside of the display changes nothing on it.
+        ctrl.backend_mut().windows.remove(&1);
+        let close = ManagerCommand::CloseWindow {
+            window: Some(WindowId(1)),
+        };
+        assert!(motion_of(&mut ctrl, close, 201_000).is_empty());
+    }
+
+    #[test]
+    fn a_column_goes_to_another_display_whatever_size_its_app_takes_there() {
+        let mut ctrl = columns(3);
+        let width = ctrl.backend().windows[&3].bounds.width;
+        assert_eq!(width, 1354);
+        carry(&mut ctrl, 3, Rect::new(-1040, 200, 1004, 1240), (-560, 215));
+        let home =
+            |ctrl: &Controller<MockBackend>, id| ctrl.model().window(WindowId(id)).unwrap().monitor;
+        assert_eq!([1, 2, 3].map(|id| home(&ctrl, id)), [1, 1, 0]);
+        // Its strip goes down there, and a new column takes half of the display.
+        let there = ctrl.backend().windows[&3].bounds;
+        assert_eq!((there.x, there.y, there.width), (-1012, 20, 992));
+        assert!((930..=934).contains(&there.height), "{there:?}");
+        // The others keep their size.
+        assert_eq!(ctrl.backend().windows[&2].bounds.width, width);
+    }
+
+    #[test]
+    fn a_column_that_needs_more_room_pushes_no_window_onto_the_next_display() {
+        let mut ctrl = niri();
+        open(&mut ctrl, 1, 1, 1_000_000_000);
+        open(&mut ctrl, 2, 0, 2_000_000_000);
+        rest(&mut ctrl, 100_000);
+        // Two columns fit on the primary display. The app of the second one is too wide for
+        // that, and only shows it once it is there. The strip follows it to the right, and the
+        // portrait display begins where the first one goes.
+        ctrl.backend_mut().minimums.insert(2, (1800, 300));
+        let send = ManagerCommand::SendToWorkspace {
+            monitor: Some(1),
+            workspace: 1,
+        };
+        ctrl.execute_command(send, 200_000_000_000).unwrap();
+        assert!(ctrl.model().strips().pictures.is_empty());
+        assert!(hidden(&ctrl).is_empty());
+        for now_ms in (200_000..201_000).step_by(20) {
+            ctrl.poll_settle_checks(now_ms);
+        }
+        assert_eq!(ctrl.backend().windows[&2].bounds.width, 1800);
+        assert_eq!(ctrl.model().strips().pictures, [WindowId(1)]);
+        assert_eq!(hidden(&ctrl), [1], "one only sees its picture");
+    }
+
+    #[test]
+    fn a_tile_of_a_strip_belongs_to_one_display() {
+        let mut ctrl = columns(4);
+        // Wide columns leave a part of the one before them, at the edge to the portrait display.
+        ctrl.execute_command(
+            ManagerCommand::Column(motionwm::model::ColumnChange::NextWidth),
+            200_000_000_000,
+        )
+        .unwrap();
+        let strips = ctrl.model().strips();
+        assert_eq!(strips.pictures, [WindowId(3)]);
+        assert_eq!(hidden(&ctrl), [1, 2, 3]);
+        rest(&mut ctrl, 201_000);
+        let focus = ManagerCommand::FocusDirection {
+            direction: Direction::Left,
+        };
+        let tracks = motion_of(&mut ctrl, focus, 210_000);
+        let portrait = specs()[0].monitor_rect;
+        assert!(of(&tracks, 3).0.overlaps(portrait));
+        assert!(
+            of(&tracks, 3).0.overlaps(AREA),
+            "one sees it from the start"
+        );
+        assert_eq!(hidden(&ctrl), [1, 2, 3], "until the end of the motion");
+        ctrl.show_late_windows(211_000_000_000);
+        assert_eq!(hidden(&ctrl), [1, 2]);
+    }
+
+    #[test]
+    fn workspaces_lie_below_each_other() {
+        let mut ctrl = columns(2);
+        let step = |forward| ManagerCommand::StepWorkspace {
+            monitor: Some(1),
+            forward,
+            takes_window: false,
+        };
+        let tracks = motion_of(&mut ctrl, step(true), 200_000);
+        assert_eq!(ids(&tracks), [1, 2]);
+        for track in &tracks {
+            assert_eq!(track.start.rect.x, track.end.rect.x);
+            assert_eq!(track.end.rect.y - track.start.rect.y, -AREA.height);
+        }
+        rest(&mut ctrl, 201_000);
+        open(&mut ctrl, 3, 1, 202_000_000_000);
+        rest(&mut ctrl, 203_000);
+        // An app takes the user along to the next one.
+        let takes = ManagerCommand::StepWorkspace {
+            monitor: Some(1),
+            forward: false,
+            takes_window: true,
+        };
+        let tracks = motion_of(&mut ctrl, takes, 210_000);
+        // It opens a column behind 2, and 1 has no room any more.
+        assert_eq!(ids(&tracks), [2, 3]);
+        assert_eq!(of(&tracks, 2).0.y - of(&tracks, 2).1.y, -AREA.height);
+        let (from, to) = of(&tracks, 3);
+        assert!(from.overlaps(AREA) && to.overlaps(AREA));
+        // On the portrait display they lie side by side, because its strips go down.
+        ctrl.execute_command(
+            ManagerCommand::SwitchWorkspace {
+                monitor: Some(0),
+                workspace: 1,
+            },
+            220_000_000_000,
+        )
+        .unwrap();
+        open(&mut ctrl, 9, 0, 221_000_000_000);
+        rest(&mut ctrl, 222_000);
+        let down = ManagerCommand::StepWorkspace {
+            monitor: Some(0),
+            forward: true,
+            takes_window: false,
+        };
+        let tracks = motion_of(&mut ctrl, down, 230_000);
+        let (from, to) = of(&tracks, 9);
+        assert_eq!((from.y, from.x - to.x), (to.y, specs()[0].work_rect.width));
+    }
+
+    #[test]
+    fn a_strip_that_reaches_out_of_the_display_moves_further_with_its_workspace() {
+        let mut ctrl = hybrid_controller();
+        ctrl.execute_command(switch(1), 0).unwrap();
+        let mode = motionwm::model::LayoutMode::Scrolling;
+        ctrl.execute_command(ManagerCommand::Layout(Some(mode)), 1)
+            .unwrap();
+        for id in 1..=3 {
+            open(&mut ctrl, id, 1, u64::from(id) * 1_000_000_000);
+        }
+        for (window, percent) in [(1, 30), (2, 50)] {
+            let window = WindowId(window);
+            for command in [
+                ManagerCommand::FocusWindow { window },
+                ManagerCommand::Column(motionwm::model::ColumnChange::Width(percent)),
+            ] {
+                ctrl.execute_command(command, 10_000_000_000).unwrap();
+            }
+        }
+        ctrl.execute_command(
+            ManagerCommand::FocusWindow {
+                window: WindowId(1),
+            },
+            20_000_000_000,
+        )
+        .unwrap();
+        rest(&mut ctrl, 30_000);
+        let tracks = motion_of(&mut ctrl, switch(2), 40_000);
+        let (from, to) = of(&tracks, 3);
+        assert!(from.right() > AREA.right() && from.x < AREA.right());
+        assert_eq!(from.x - to.x, AREA.width + from.right() - AREA.right());
+        assert!(!to.overlaps(AREA));
+        assert_eq!(of(&tracks, 1).0.x - of(&tracks, 1).1.x, from.x - to.x);
+    }
+
+    #[test]
+    fn a_motion_on_another_display_lets_a_strip_go_on() {
+        let mut ctrl = columns(6);
+        open(&mut ctrl, 11, 0, 150_000_000_000);
+        open(&mut ctrl, 12, 0, 151_000_000_000);
+        rest(&mut ctrl, 160_000);
+        ctrl.execute_command(
+            ManagerCommand::FocusWindow {
+                window: WindowId(6),
+            },
+            170_000_000_000,
+        )
+        .unwrap();
+        rest(&mut ctrl, 180_000);
+        motion_of(&mut ctrl, scroll(-3), 200_000);
+        frame_at(&mut ctrl, 200_020);
+        let tracks = motion_of(
+            &mut ctrl,
+            ManagerCommand::CloseWindow {
+                window: Some(WindowId(11)),
+            },
+            200_024,
+        );
+        for id in [3, 4, 5, 6] {
+            assert!(ids(&tracks).contains(&id), "{id}: {tracks:?}");
         }
     }
 }

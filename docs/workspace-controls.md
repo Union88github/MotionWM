@@ -8,6 +8,22 @@ With Chrome and T3 on workspace 1, focus T3 and press **Win + Alt + 2**. Chrome 
 
 You can also carry a window there: hold **Left Win** and the left mouse button on it, then press the number.
 
+## See all workspaces
+
+Press **Win + O**. Every display moves back and shows all of its workspaces, with live pictures of their windows. Press **Win + O**, **Enter** or **Escape** to go on with the workspace in the middle.
+
+| Keys and mouse | What happens |
+| --- | --- |
+| Arrows | Focus a window there. Past the last one, they go on to the next workspace |
+| Page Up, Page Down, or the mouse wheel | Go to the previous or the next workspace |
+| Shift + mouse wheel | Go along the columns, if the workspace [scrolls](scrolling.md) |
+| Click on a window or a workspace | Go there |
+| Drag a window | Put it at another place, also on another workspace or display |
+
+All other shortcuts work as usual, and you see what they do. **Win + Shift + 2** takes the focused window to workspace 2, for example. Letters and digits alone do nothing meanwhile, so nothing you type goes to an app that you cannot see.
+
+The overview closes when you tap Win for Start, and when an app opens or comes to the front. It needs the animations and the `hybrid` renderer. A bar can open and close it with the command `toggle-overview`. It does not open while an app that runs as administrator has the focus, unless MotionWM does too.
+
 ## Use the whole display
 
 **Alt + Shift + F** lets the focused app fill the display, and puts it back into its own tile. Its place and size in the layout stay reserved. A window that opens or moves there with the focus ends the fullscreen, so you see both. A dialog that opens stays above the app instead. A window you send there in the background waits behind it.
@@ -20,9 +36,11 @@ The desktop installation shows a clickable tab strip above each group. Selecting
 
 ## Use scrolling columns
 
-Press **Win + Alt + S** to switch to scrolling on the current workspace. Open four terminals and move focus with **Win + H** or **Win + L**. Two columns fit by default. When focus reaches the edge the next column slides in. Other columns are hidden through the same recovery mechanism as inactive workspaces. If an incoming window still has an incompatible size, MotionWM places it directly. Press **Win + ]** to return to equal columns.
+Press **Win + Alt + S** to turn the current workspace into a strip of columns, and **Win + ]** to go on to the next layout. Two columns fit on the display by default. When the focus moves on, the display scrolls along the strip. A new window never changes the size of the others, except for one that was alone and filled the display. [Scrolling columns](scrolling.md) has all shortcuts for that, and tells how to use it everywhere, like in Niri.
 
-The following example names local workspace 3 on monitor 1. The first display is monitor 0. Leave out `monitor` for a profile shared by all monitors. Set `scrolling_columns` from 1 through 8. With `smart_gaps` enabled a single visible tile fills the work area. Floats do not count as tiles.
+## Give a workspace a name and a layout
+
+The following example names local workspace 3 on monitor 1. The first display is monitor 0. Leave out `monitor` for a profile shared by all monitors. Set `scrolling_columns` from 1 through 8. With `smart_gaps` enabled a single visible tile fills the work area. Floats do not count as tiles. `scrolling_direction` can be `auto`, `right` or `down`.
 
 ```toml
 [[workspaces]]
@@ -58,8 +76,9 @@ Use the TOML editor for multiline strings, quoted table names and quoted or dott
 
 - **App routing** uses the first matching rule. Set `action = "route"`, a local `workspace` number, and optionally a zero-based `monitor`. Omit the monitor to use the window’s display. If the selected monitor is missing, the source display is used. A matching saved placement takes priority on restart. Routing runs at discovery. Moving an app afterward is allowed. Fixed-size windows keep floating and native fullscreen stays under Windows control.
 - **Automatic layouts** use `[[auto_layouts]]` entries. Each specifies `workspace`, `min_tiles`, `mode` and optionally `monitor`. The highest matching threshold wins. At equal thresholds, the monitor-specific entry wins. A group counts as one tile. Below all thresholds, the configured workspace layout applies. Picking a layout manually overrides these rules until `layout auto`.
-- **Pointer focus** follows the cursor over managed windows when `focus_follows_cursor = true` in `[layout]`. It is off by default. **Empty workspaces** keep the configured starting count by default. With `persistent_empty_workspaces = false`, trailing unused workspaces collapse down to the active or highest occupied number, with a minimum of one.
-- **Bindings** use chords such as `"Win+Alt+D" = "mode panes"` under `[bindings]`. Use `unbind` to pass a shortcut to Windows. Global bindings require at least one of Win, Ctrl or Alt. Shift is optional. Keys include letters, digits, arrows, F1 through F24, brackets, plus, minus, Enter, Tab, Space and Backspace.
+- **Pointer focus** follows the cursor over managed windows when `focus_follows_cursor = true` in `[layout]`. It is off by default. **Empty workspaces** keep the configured starting count by default. With `persistent_empty_workspaces = false`, trailing unused workspaces collapse down to the active or highest occupied number, with a minimum of one. With the [style of Niri](scrolling.md#workspaces), there is always one empty workspace at the end instead.
+- **Shortcuts** can differ between the two styles. **Settings → Shortcuts** shows those of the style that you choose at the top. Click one and press the new keys. Backspace takes the shortcut away, and Escape leaves it as it was. If the keys already do something else, that loses them. The file has a list for each style, `[hyprland.bindings]` and `[niri.bindings]`. They count more than `[bindings]`, which is for both.
+- **Bindings** use chords such as `"Win+Alt+D" = "mode panes"` under one of these. Use `unbind` to pass a shortcut to Windows. Global bindings require at least one of Win, Ctrl or Alt. Shift is optional. Keys include letters, digits, arrows, F1 through F24, brackets, plus, minus, Enter, Tab, Space, Backspace, PageUp and PageDown. Together with Win, there are also WheelUp, WheelDown, WheelLeft and WheelRight for the wheel of the mouse.
 - **Modes** use tables such as `[modes.panes]`. Single keys are allowed here. Escape and Alt + Tab leave the mode. Unmapped plain keys are consumed while in a mode. Use `mode default` to exit or `mode resize` for built-in resizing. Alt + Tab and the emergency exit **Alt + Shift + Q** are reserved.
 
 ## Appearance and window compatibility
@@ -111,12 +130,16 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | Command | Effect |
 | --- | --- |
 | `focus --workspace 3`, `focus --recent-workspace` | Switch workspace |
+| `focus --next-workspace`, `focus --prev-workspace` | Go to the next or the previous workspace |
 | `move --workspace 3`, `send --workspace 3` | Move with or without following |
+| `move --next-workspace`, `move --prev-workspace` | Take the window to the next or the previous workspace |
 | `focus --direction left`, `move --direction left`, `swap --direction left` | Navigate, move or swap |
 | `stack --direction left`, `cycle-stack next`, `cycle-stack previous`, `unstack` | Manage a group |
 | `preselect up`, `preselect cancel` | Choose or cancel the next split |
 | `layout grid`, `layout next`, `layout previous`, `layout auto` | Select a layout or resume automatic selection |
 | `resize --width 5`, `resize --height -5` | Adjust size in percentage points |
+| `column --width next`, `column --width 40%`, `column --fill`, `column --center` | Change a [scrolling column](scrolling.md) |
+| `toggle-overview` | [See all workspaces](#see-all-workspaces), or go back |
 
 Directions accept left, right, up and down. Bindings also support `toggle-floating`, `toggle-fullscreen`, `toggle-minimized`, `toggle-tiling-direction`, `close`, `wm-toggle-pause`, `wm-redraw` and `wm-reload-config`. The bar accepts `save-layout`, `load-layout`, `move-workspace --monitor 0` and `focus --window win-7`. Window IDs are session-local.
 

@@ -36,19 +36,20 @@ fn sides_next_to(frame: Rect, (x, y): (i32, i32)) -> [Direction; 2] {
     ]
 }
 
-const fn opposite(side: Direction) -> Direction {
-    match side {
-        Direction::Left => Direction::Right,
-        Direction::Right => Direction::Left,
-        Direction::Up => Direction::Down,
-        Direction::Down => Direction::Up,
-    }
-}
-
 impl LiveSession {
-    /// Keeps the hook for the mouse up to date about the windows that one can take hold of.
+    /// Keeps the hook for the mouse up to date about the windows that one can take hold of, and
+    /// about the displays where the wheel moves something.
     pub(super) fn offer_windows(&mut self) {
         let model = self.controller.model();
+        let displays = if self.overview.is_open() {
+            model.overview_wheel_areas()
+        } else {
+            model.wheel_areas()
+        };
+        if self.wheel_areas != displays {
+            KeyboardHookGuard::offer_displays(displays.clone());
+            self.wheel_areas = displays;
+        }
         let offer = (model.generation(), self.windows.by_hwnd.len());
         if std::mem::replace(&mut self.offered, offer) == offer {
             return;
@@ -92,6 +93,7 @@ impl LiveSession {
         let window = self.windows.by_hwnd.get(&hwnd).map(|meta| meta.window_id);
         match window {
             Some(window) => {
+                self.hold_strip_of(window);
                 self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
             }
             // A dialog.
@@ -140,7 +142,7 @@ impl LiveSession {
             Some(window) => {
                 let model = self.controller.model();
                 next.map(|side| {
-                    let mut sides = [side, opposite(side)].into_iter();
+                    let mut sides = [side, side.opposite()].into_iter();
                     sides.find(|&side| model.has_line(window, side))
                 })
             }

@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -82,18 +84,20 @@ namespace MotionWM.Desktop
         public Document(string text) { Text = text; }
         static readonly Regex Header = new Regex(@"(?m)^[ \t]*\[{1,2}[^\r\n]+");
         static readonly Regex Scalar = new Regex(
-            @"(?m)^[ \t]*(?<field>[\w-]+)[ \t]*=[ \t]*(?<value>""(?:\\.|[^""\\\r\n])*""|'[^'\r\n]*'|[a-zA-Z0-9_+.-]+)[ \t]*(?:#[^\r\n]*)?\r?$");
+            @"(?m)^[ \t]*(?<field>[\w-]+|""(?:\\.|[^""\\\r\n])*""|'[^'\r\n]*')[ \t]*=[ \t]*(?<value>""(?:\\.|[^""\\\r\n])*""|'[^'\r\n]*'|[a-zA-Z0-9_+.-]+)[ \t]*(?:#[^\r\n]*)?\r?$");
 
         // Limit the form editor to sections we can safely locate and patch.
         // Quoted shortcuts under [bindings] and [modes.*] are unrelated.
         static readonly Regex FormSection = new Regex(@"^\[\s*(layout|gaps|appearance|input|motion)\s*\]");
+        // A style has a table of shortcuts, [niri.bindings]. Written in another way, they stay hidden from the forms.
+        static readonly Regex StyleSection = new Regex(@"^\[\s*(hyprland|niri)\s*\]");
         static readonly Regex SimpleKey = new Regex(@"^[\w-]+\s*=");
         public bool CanEdit
         {
             get
             {
                 if (Text.Contains("'''") || Text.Contains("\"\"\"")) return false;
-                bool checkKeys = true;
+                bool checkKeys = true, style = false;
                 foreach (string line in Text.Split('\n'))
                 {
                     string s = line.TrimStart();
@@ -103,9 +107,10 @@ namespace MotionWM.Desktop
                         string header = s.Split('#')[0];
                         if (header.Contains("\"") || header.Contains("'")) return false;
                         checkKeys = FormSection.IsMatch(header);
+                        style = StyleSection.IsMatch(header);
                     }
-                    else if (checkKeys && !SimpleKey.IsMatch(s)) return false;
-                    else if (checkKeys && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion)\s*=")) return false;
+                    else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
+                    else if (checkKeys && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|bindings|hyprland|niri)\s*=")) return false;
                 }
                 return true;
             }
@@ -125,16 +130,58 @@ namespace MotionWM.Desktop
             return Regex.Match(Text, @"(?m)^[ \t]*\[[ \t]*" + Regex.Escape(name) + @"[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$");
         }
 
-        Group Value(string section, string key)
+        IEnumerable<Match> Lines(string section)
         {
             Match head = Section(section);
-            if (!head.Success) return null;
+            if (!head.Success) yield break;
             int start = head.Index + head.Length;
             Match next = Header.Match(Text, start);
             int end = next.Success ? next.Index : Text.Length;
             for (Match m = Scalar.Match(Text, start); m.Success && m.Index < end; m = m.NextMatch())
-                if (m.Groups["field"].Value == key) return m.Groups["value"];
-            return null;
+                yield return m;
+        }
+
+        /// The names in a list of shortcuts are keys, and one can write those in more than one way.
+        Match Line(string section, string key)
+        {
+            bool keys = section.EndsWith("bindings");
+            Func<string, string> same = name => keys ? Shortcuts.Same(name) : name;
+            return Lines(section).FirstOrDefault(m => same(Plain(m.Groups["field"].Value)) == same(key));
+        }
+
+        Group Value(string section, string key)
+        {
+            Match line = Line(section, key);
+            return line == null ? null : line.Groups["value"];
+        }
+
+        public string[] Names(string section)
+        {
+            return Lines(section).Select(m => Plain(m.Groups["field"].Value)).ToArray();
+        }
+
+        public void Remove(string section, string key)
+        {
+            Match line = Line(section, key);
+            if (line == null) return;
+            int end = line.Index + line.Length;
+            if (end < Text.Length) end++;
+            Text = Text.Remove(line.Index, end - line.Index);
+        }
+
+        static string Plain(string raw)
+        {
+            if (raw[0] == '\'') return raw.Substring(1, raw.Length - 2);
+            if (raw[0] == '"')
+                return Regex.Replace(raw.Substring(1, raw.Length - 2),
+                    @"\\(?:u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)", DecodeEscape);
+            return raw;
+        }
+
+        public static string Quote(string s)
+        {
+            return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"")
+                .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t") + "\"";
         }
 
         public string Get(string section, string key, string fallback)
@@ -142,11 +189,7 @@ namespace MotionWM.Desktop
             var value = Value(section, key);
             if (value == null) return fallback;
             string raw = value.Value;
-            if (raw[0] == '\'') return raw.Substring(1, raw.Length - 2);
-            if (raw[0] == '"')
-                return Regex.Replace(raw.Substring(1, raw.Length - 2),
-                    @"\\(?:u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)", DecodeEscape);
-            return raw.Replace("_", "");
+            return raw[0] == '\'' || raw[0] == '"' ? Plain(raw) : raw.Replace("_", "");
         }
 
         public void Set(string section, string key, string raw)
@@ -159,7 +202,7 @@ namespace MotionWM.Desktop
                 return;
             }
             string nl = Text.Contains("\r\n") ? "\r\n" : "\n";
-            string assignment = key + " = " + raw;
+            string assignment = (SimpleKey.IsMatch(key + "=") ? key : Quote(key)) + " = " + raw;
             Match head = Section(section);
             if (!head.Success)
                 Text += (Text.Length > 0 ? nl : "") + "[" + section + "]" + nl + assignment + nl;

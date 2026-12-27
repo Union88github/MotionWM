@@ -685,6 +685,9 @@ fn invalid_drops_and_local_singletons_leave_the_model_unchanged() {
 #[test]
 fn scroll_focus_advances_at_edge_and_never_crosses_another_monitor_early() {
     let mut m = setup(LayoutMode::Scrolling, 5);
+    let run = |model: &mut WorkspaceModel, command| {
+        CommandDispatcher::dispatch(model, command, 0).unwrap();
+    };
     let viewport = |model: &WorkspaceModel| {
         placements(model)
             .into_iter()
@@ -692,6 +695,15 @@ fn scroll_focus_advances_at_edge_and_never_crosses_another_monitor_early() {
             .map(|p| p.window.0)
             .collect::<Vec<_>>()
     };
+    let left = ManagerCommand::FocusDirection {
+        direction: Direction::Left,
+    };
+    run(
+        &mut m,
+        ManagerCommand::FocusWindow {
+            window: WindowId(5),
+        },
+    );
     for (id, visible) in [
         (5, [4, 5]),
         (4, [4, 5]),
@@ -702,11 +714,14 @@ fn scroll_focus_advances_at_edge_and_never_crosses_another_monitor_early() {
         assert_eq!(m.focused_window(), Some(WindowId(id)));
         assert_eq!(viewport(&m), visible);
         if id > 1 {
-            m.focus_direction(Direction::Left).unwrap();
+            run(&mut m, left);
         }
     }
-    m.swap_direction(Direction::Right).unwrap();
-    m.swap_direction(Direction::Right).unwrap();
+    let right = ManagerCommand::SwapDirection {
+        direction: Direction::Right,
+    };
+    run(&mut m, right);
+    run(&mut m, right);
     assert_eq!(viewport(&m), [3, 1]);
     m.set_workspace_layout_mode(1, 1, LayoutMode::EqualColumns)
         .unwrap();
@@ -1013,6 +1028,8 @@ mod dragged_edges {
         for (mode, count) in LayoutMode::ALL
             .iter()
             .flat_map(|m| (1..=6).map(move |n| (*m, n)))
+            // A strip that is longer than the display moves along with the line.
+            .filter(|&(mode, count)| mode != LayoutMode::Scrolling || count <= 2)
         {
             let mut model = setup(mode, count);
             for step in 0..80 {

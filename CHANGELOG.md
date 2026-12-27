@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.0
+
+MotionWM has a second style now: a strip of columns that scrolls, like in Niri. Choose it under **Settings → Layout**. Nothing changes if you do not. And in both styles, **Win + O** shows all workspaces at once.
+
+New:
+
+- With `style = "niri"`, every window opens in its own column, and no other window changes its size. The display scrolls to the column that you work in. Columns can have different widths, and several windows above each other. [Scrolling columns](docs/scrolling.md) explains the shortcuts.
+- **Win** and the mouse wheel go along the columns. With **Shift**, they go to the next workspace.
+- Workspaces of that style lie below each other, and there is always one more that is empty.
+- In that style, **Win + arrow** goes from window to window, and **Win + Shift + arrow** moves the app. The style of Hyprland keeps its shortcuts.
+- **Win + Alt + W** gives a column the next of five widths, from a third of the display to all of it.
+- A column that does not fit shows the part that does. Next to another display, that is a live picture that ends at the edge. A click brings the column in.
+- On a portrait display, the columns go down. `scrolling_direction` changes that.
+- **Win + O** shows [all workspaces](docs/workspace-controls.md#see-all-workspaces) of every display, smaller and with live windows. Go to one with the arrows, the mouse wheel or a click, and drag windows from one workspace to another.
+- **Settings → Shortcuts** shows what the keys do. Click a shortcut and press other keys to change it. Each style has shortcuts of its own, in the file under `[hyprland.bindings]` and `[niri.bindings]`.
+- **Win + Page Up** and **Win + Page Down** go to the previous and the next workspace in both styles. With **Shift**, the app comes along.
+- New commands for shortcuts and bars: `column --width`, `column --fill`, `column --center`, `move --next-workspace`, `move --prev-workspace` and `toggle-overview`. Shortcuts can use Page Up, Page Down and the mouse wheel.
+
+Changed:
+
+- The **scrolling** layout works like that in both styles. Before, all of its columns had the same width, and only whole columns moved.
+
+Fixed:
+
+- An app that you drag to a display with another scale stays there. Before, some apps went back, because they do not get as small as Windows asks for.
+
 ## 0.1.2
 
 Animations need less of the graphics card and of memory now, and more of the desktop moves instead of jumping. New: move and resize windows with **Win** and the mouse, like in Hyprland.

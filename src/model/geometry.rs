@@ -3,8 +3,8 @@ use super::*;
 impl AuthoritativeWorkspace {
     pub(super) fn emit_tiles(
         &self,
-        monitor: usize,
-        workspace: u8,
+        windows: &Windows,
+        (monitor, i): (usize, usize),
         usable: Rect,
         gap: i32,
         out: &mut Vec<TilePlacement>,
@@ -13,12 +13,16 @@ impl AuthoritativeWorkspace {
             out.push(TilePlacement {
                 window,
                 monitor,
-                workspace,
+                workspace: (i + 1) as u8,
                 rect,
             })
         };
-        let tiles = &self.equal_tiles[self.viewport()];
+        let tiles = &self.equal_tiles;
         if tiles.is_empty() || usable.is_empty() {
+            return;
+        }
+        if self.scrolls() {
+            self.emit_strip(windows, usable, gap, emit);
             return;
         }
         if tiles.len() == 1 {
@@ -34,7 +38,7 @@ impl AuthoritativeWorkspace {
                     emit(window, rect);
                 }
             }
-            LayoutMode::EqualColumns | LayoutMode::Scrolling | LayoutMode::Rows => {
+            LayoutMode::EqualColumns | LayoutMode::Rows => {
                 partition(
                     usable,
                     gap,
@@ -142,16 +146,19 @@ impl WorkspaceModel {
         }
 
         let ws = &self.monitors[m_idx].workspaces[ws_idx];
-        let Some(index) = ws.equal_tiles.iter().position(|t| t.id == focused) else {
+        let Some(index) = ws.index_of(focused) else {
             return Ok(());
         };
-        if ws.equal_tiles.len() < 2 {
-            return Ok(());
-        }
         let split = match axis {
             ResizeAxis::Width => SplitAxis::Horizontal,
             ResizeAxis::Height => SplitAxis::Vertical,
         };
+        if ws.scrolls() && split == ws.axis() {
+            return self.resize_focused_column(focused, delta_percent);
+        }
+        if ws.equal_tiles.len() < 2 {
+            return Ok(());
+        }
         // Determine the affected weights before paying for the rollback snapshot.
         enum ResizeTarget {
             Dwindle,
@@ -164,18 +171,13 @@ impl WorkspaceModel {
             LayoutMode::EqualColumns | LayoutMode::Rows if split == ws.mode.axis() => {
                 ResizeTarget::Weights(0..count)
             }
-            LayoutMode::Scrolling if axis == ResizeAxis::Width => {
-                ResizeTarget::Weights(ws.viewport())
-            }
+            LayoutMode::Scrolling => ResizeTarget::Weights(ws.column_of(index)),
             LayoutMode::Grid if axis == ResizeAxis::Width => {
                 let cols = grid_columns(count);
                 let start = index / cols * cols;
                 ResizeTarget::Weights(start..(start + cols).min(count))
             }
-            LayoutMode::EqualColumns
-            | LayoutMode::Rows
-            | LayoutMode::Grid
-            | LayoutMode::Scrolling => return Ok(()),
+            LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Grid => return Ok(()),
             _ if split == ws.mode.axis() => ResizeTarget::MainRatio,
             _ => ResizeTarget::Weights(1..count),
         };
@@ -188,7 +190,7 @@ impl WorkspaceModel {
         // Snapshot weights/dwindle before applying so minimum-size refusal can roll back cleanly.
         let prev_ws = self.monitors[m_idx].workspaces[ws_idx].clone();
         let mut previous = Vec::new();
-        self.monitors[m_idx].emit(m_idx, ws_idx, &mut previous);
+        self.monitors[m_idx].emit(&self.windows, m_idx, ws_idx, &mut previous);
 
         let ws = &mut self.monitors[m_idx].workspaces[ws_idx];
         match target {
@@ -212,7 +214,7 @@ impl WorkspaceModel {
 
         // Enforce minimum-size constraints: roll back if any window falls below its min_size.
         let mut requested = Vec::new();
-        self.monitors[m_idx].emit(m_idx, ws_idx, &mut requested);
+        self.monitors[m_idx].emit(&self.windows, m_idx, ws_idx, &mut requested);
         let fitted = self.fitted_slots(m_idx);
         // A key step may improve a pre-existing constraint even while the
         // raw weights still fall short. Refuse steps that worsen a deficit.
@@ -243,12 +245,42 @@ impl WorkspaceModel {
         Ok(())
     }
 
+    /// Gives the focused column of a strip another width.
+    fn resize_focused_column(
+        &mut self,
+        focused: WindowId,
+        delta_percent: i32,
+    ) -> Result<(), ModelError> {
+        let mon = &mut self.monitors[self.focused_monitor];
+        let i = mon.active_workspace;
+        let (area, gap) = mon.slot_area(i);
+        let ws = &mut mon.workspaces[i];
+        let (from, to) = area.span(ws.axis());
+        let previous = ws.clone();
+        if ws.resize_column(&self.windows, (to - from, gap), delta_percent * 100) {
+            return Ok(());
+        }
+        *ws = previous;
+        let least = self.windows.get(&focused).and_then(|w| w.min_size);
+        let (min_width, min_height) = least.unwrap_or_default();
+        Err(ModelError::MinSizeRefused {
+            window: focused,
+            min_width,
+            min_height,
+        })
+    }
+
     pub(super) fn fitted_slots(&self, index: usize) -> Vec<TilePlacement> {
+        self.fitted_tiles(index, self.monitors[index].active_workspace)
+    }
+
+    /// The places of all tiles on a workspace, with the space that their apps need.
+    pub(super) fn fitted_tiles(&self, index: usize, i: usize) -> Vec<TilePlacement> {
         let mon = &self.monitors[index];
-        let ws = &mon.workspaces[mon.active_workspace];
+        let ws = &mon.workspaces[i];
         let mut tiles = Vec::with_capacity(ws.equal_tiles.len());
-        mon.emit(index, mon.active_workspace, &mut tiles);
-        self.fit_native_minima(&mut tiles, ws.mode);
+        mon.emit(&self.windows, index, i, &mut tiles);
+        self.fit_native_minima(&mut tiles, ws);
         tiles
     }
 
@@ -267,6 +299,23 @@ impl WorkspaceModel {
         {
             self.append_workspace_placements(monitor, ws_idx, out);
         }
+    }
+
+    /// All windows of a workspace at their places. Those of a strip can lie beside the display.
+    pub fn collect_all_places(&self, monitor: usize, workspace: u8, out: &mut Vec<TilePlacement>) {
+        self.collect_workspace_placements(monitor, workspace, out);
+        let Some(mon) = self.monitors.get(monitor) else {
+            return;
+        };
+        let i = usize::from(workspace.saturating_sub(1));
+        let is_strip = |ws: &&AuthoritativeWorkspace| ws.scrolls() && ws.fullscreen.is_none();
+        if mon.workspaces.get(i).filter(is_strip).is_none() {
+            return;
+        }
+        let tiles = self.fitted_tiles(monitor, i);
+        let missing = |t: &&TilePlacement| !out.iter().any(|p| p.window == t.window);
+        let missing: Vec<_> = tiles.iter().filter(missing).copied().collect();
+        out.splice(0..0, missing);
     }
 
     pub fn collect_visible_placements(&self, out: &mut Vec<TilePlacement>) {
@@ -316,18 +365,22 @@ impl WorkspaceModel {
 
     fn append_tiles(&self, m_idx: usize, ws_idx: usize, out: &mut Vec<TilePlacement>) {
         let mon = &self.monitors[m_idx];
-        let ws = &mon.workspaces[ws_idx];
-        let start = out.len();
-        mon.emit(m_idx, ws_idx, out);
-        self.fit_native_minima(&mut out[start..], ws.mode);
-        for p in &mut out[start..] {
-            if matches!(
-                self.windows.get(&p.window).map(|w| w.mode),
-                Some(WindowMode::NativeFullscreen { .. })
-            ) {
-                p.rect = mon.spec.monitor_rect;
-            }
+        if mon.workspaces[ws_idx].scrolls() {
+            self.append_strip((m_idx, ws_idx), out, |_| {});
+            return;
         }
+        for mut tile in self.fitted_tiles(m_idx, ws_idx) {
+            if self.fills_screen(tile.window) {
+                tile.rect = mon.spec.monitor_rect;
+            }
+            out.push(tile);
+        }
+    }
+
+    /// Whether an app shows a video or something else on the whole display.
+    pub(super) fn fills_screen(&self, window: WindowId) -> bool {
+        let mode = self.windows.get(&window).map(|w| w.mode);
+        matches!(mode, Some(WindowMode::NativeFullscreen { .. }))
     }
 }
 

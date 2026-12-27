@@ -34,23 +34,41 @@ struct Stage {
     tick: SyncSender<()>,
     ticks: Receiver<()>,
     area: Rect,
+    /// The display where apps open their windows.
+    home: Rect,
     /// Lies below all others, so nothing of the user's windows gets into the film.
     _desktop: App,
 }
 
 impl Stage {
     fn new() -> Self {
+        Self::of(MotionConfig::default(), &[Rect::new(0, 0, 900, 560)], 0)
+    }
+
+    /// One with several displays next to each other. Apps open on the first one. A bar takes
+    /// so many pixels on every side of them.
+    fn of(mut config: MotionConfig, places: &[Rect], bar: i32) -> Self {
         let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        let mut config = MotionConfig::default();
         config.motion.compositor_slides = true;
         config.motion.window_easing = Easing::Hyprland;
         config.motion.workspace_easing = Easing::Hyprland;
-        let mut display = film_display();
+        let display = film_display();
         let work = display.work_rect;
-        let area = Rect::new(work.x + 60, work.y + 80, 900, 560);
-        (display.work_rect, display.monitor_rect) = (area, area);
+        let (x, y) = (work.x + 60, work.y + 80);
+        let areas = places
+            .iter()
+            .map(|r| Rect::new(x + r.x, y + r.y, r.width, r.height));
+        let areas: Vec<_> = areas.collect();
+        let displays = areas.iter().map(|&area| {
+            let mut display = display.clone();
+            (display.work_rect, display.monitor_rect) = (area.inset(bar), area);
+            display
+        });
+        let end = |end: fn(Rect) -> i32| areas.iter().map(|&r| end(r)).max().unwrap();
+        let area = Rect::from_ltrb(x, y, end(Rect::right), end(Rect::bottom));
+        let home = areas[0].inset(bar);
         let (tick, ticks) = std::sync::mpsc::sync_channel(1);
-        let session = bare(vec![display], config, rules("tile"));
+        let session = bare(displays.collect(), config, rules("tile"));
         let desktop = App::backdrop(area);
         desktop.paint(0x20_2020);
         desktop.show();
@@ -60,6 +78,7 @@ impl Stage {
             tick,
             ticks,
             area,
+            home,
             _desktop: desktop,
         }
     }
@@ -81,12 +100,13 @@ impl Stage {
         session.render(&self.ticks);
         session.settle(None, false, now, || Ok(()));
         session.poll_openings(now);
+        session.run_overview(now);
         thread::sleep(Duration::from_millis(3));
     }
 
     /// Where apps want their windows.
     fn place(&self) -> Rect {
-        Rect::new(self.area.x + 200, self.area.y + 100, 420, 300)
+        Rect::new(self.home.x + 200, self.home.y + 100, 420, 300)
     }
 
     /// Opens a window in a color, `0xRRGGBB`.
@@ -1262,3 +1282,5 @@ fn motions_begin_sooner_after_the_command_key() {
 }
 
 mod hand;
+mod overview;
+mod strips;

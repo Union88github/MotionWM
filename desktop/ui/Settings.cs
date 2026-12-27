@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -12,16 +13,20 @@ namespace MotionWM.Desktop
         static readonly Color Muted = Color.FromArgb(76, 93, 118);
         static readonly Color Accent = Color.FromArgb(0, 112, 198);
         static readonly Color Canvas = Color.FromArgb(242, 245, 250);
-        static readonly string[] Pages = { "Layout", "Appearance", "Motion", "Input", "TOML editor" };
+        static readonly string[] Pages = { "Layout", "Appearance", "Motion", "Input", "Shortcuts", "TOML editor" };
+        const int ShortcutPage = 4, TomlPage = 5;
         static readonly string[] Subtitles = {
-            "Choose how tiles share the screen. Existing workspace overrides take priority.",
+            "Choose how windows share the screen. Existing workspace overrides take priority.",
             "Style window frames, stack tabs and transparency.",
             "Set transition timing. A duration of zero skips that animation.",
             "Customize focus, keyboard resizing and launcher placement.",
+            "Click a shortcut and press the new keys. Backspace removes it, Escape keeps it.",
             "Edit rules, workspace names, bindings and every engine setting."
         };
         static readonly string[] Layouts = { "equal_columns", "rows", "grid", "vertical_stack", "horizontal_stack",
             "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling" };
+        static readonly string[] Styles = { "hyprland", "niri" };
+        static readonly string[] Directions = { "auto", "right", "down" };
         static readonly string[] Curves = { "hyprland", "glide", "ease_out", "balanced", "smooth", "linear" };
 
         readonly string path;
@@ -33,6 +38,7 @@ namespace MotionWM.Desktop
         readonly Font small, bold, title, mono, navIcon;
         readonly float ratio;
         int page = -1;
+        string shownStyle;
         string original;
         PictureBox preview;
         bool busy;
@@ -61,7 +67,7 @@ namespace MotionWM.Desktop
             BackColor = Canvas;
             Rectangle work = Screen.FromHandle(Handle).WorkingArea;
             MinimumSize = new Size(Math.Min(work.Width, Px(730)), Math.Min(work.Height, Px(500)));
-            Size = new Size(Math.Min(work.Width, Px(932)), Math.Min(work.Height, Px(755)));
+            Size = new Size(Math.Min(work.Width, Px(932)), Math.Min(work.Height, Px(809)));
 
             var sidebar = new Panel { Dock = DockStyle.Left, BackColor = Ink, Width = Px(190) };
             var brand = new PictureBox { Dock = DockStyle.Top, Height = Px(90) };
@@ -70,7 +76,7 @@ namespace MotionWM.Desktop
                 e.Graphics.DrawIcon(Icon, new Rectangle(Px(20), Px(27), Px(34), Px(34)));
                 TextRenderer.DrawText(e.Graphics, "MotionWM", bold, new Point(Px(62), Px(34)), Color.White);
             };
-            string[] icons = { "\uE8A9", "\uE790", "\uE916", "\uE765", "\uE943" };
+            string[] icons = { "\uE8A9", "\uE790", "\uE916", "\uE765", "\uEDA7", "\uE943" };
             for (int i = Pages.Length - 1; i >= 0; i--)
             {
                 int index = i;
@@ -131,7 +137,7 @@ namespace MotionWM.Desktop
             Controls.Add(header);
             Controls.Add(footer);
             Controls.Add(sidebar);
-            Navigate(document.CanEdit ? 0 : 4);
+            Navigate(document.CanEdit ? 0 : TomlPage);
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 if (e.CloseReason == CloseReason.UserClosing && (busy || !ConfirmDiscard())) e.Cancel = true;
@@ -214,9 +220,9 @@ namespace MotionWM.Desktop
 
         internal void Navigate(int index)
         {
-            if (index != 4 && !document.CanEdit)
+            if (index != TomlPage && !document.CanEdit)
             {
-                if (page != 4) Navigate(4);
+                if (page != TomlPage) Navigate(TomlPage);
                 status.Text = "Use the TOML editor for this file";
                 return;
             }
@@ -239,11 +245,22 @@ namespace MotionWM.Desktop
                     preview = new PictureBox { Height = Px(82), BackColor = Ink, Dock = DockStyle.Top };
                     preview.Paint += DrawLayout;
                     Append(preview);
-                    Choice("layout", "default_mode", "Starting layout", Layouts, "equal_columns");
-                    Number("layout", "scrolling_columns", "Visible columns in scrolling layout", 1, 8, 2);
-                    Number("layout", "local_workspaces_per_monitor", "Starting workspaces per display", 1, 10, 4);
-                    Number("layout", "max_workspaces_per_monitor", "Workspace limit per display", 1, 10, 10);
-                    Toggle("layout", "persistent_empty_workspaces", "Keep empty workspaces", true);
+                    Pick("layout", "style", "Style", Styles);
+                    if (Scrolls)
+                    {
+                        Number("layout", "scrolling_columns", "New columns that fit on the display", 1, 8, 2);
+                        Choice("layout", "scrolling_direction", "Direction of the columns", Directions, "auto");
+                        Toggle("layout", "center_focused_column", "Keep the focused column in the middle", false);
+                        Number("layout", "max_workspaces_per_monitor", "Workspace limit per display", 1, 10, 10);
+                    }
+                    else
+                    {
+                        Choice("layout", "default_mode", "Starting layout", Layouts, "equal_columns");
+                        Number("layout", "scrolling_columns", "Visible columns in scrolling layout", 1, 8, 2);
+                        Number("layout", "local_workspaces_per_monitor", "Starting workspaces per display", 1, 10, 4);
+                        Number("layout", "max_workspaces_per_monitor", "Workspace limit per display", 1, 10, 10);
+                        Toggle("layout", "persistent_empty_workspaces", "Keep empty workspaces", true);
+                    }
                     Toggle("layout", "smart_gaps", "Remove gaps around a single tile", false);
                     Number("gaps", "inner_logical_px", "Space between tiles (px)", 0, 128, 12);
                     Number("gaps", "outer_logical_px", "Space around the layout (px)", 0, 128, 8);
@@ -286,15 +303,13 @@ namespace MotionWM.Desktop
                     Number("input", "resize_step_percent", "Keyboard resize step (%)", 1, 25, 2);
                     Toggle("input", "route_launcher_to_cursor_monitor", "Open launcher on pointer display", true);
                     var launcher = new TextBox { Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
-                    launcher.TextChanged += delegate { Set("input", "bare_win_message", Quote(launcher.Text)); };
+                    launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
                     Row("Left Win launcher message", launcher, 205);
-                    var edit = ButtonFor("Edit shortcuts in TOML", Accent, Color.White);
-                    edit.Height = Px(45);
-                    edit.Dock = DockStyle.Top;
-                    edit.Click += delegate { Navigate(4); };
-                    Append(edit);
                     break;
-                case 4:
+                case ShortcutPage:
+                    ShowShortcuts();
+                    break;
+                case TomlPage:
                     var editor = new TextBox { Text = document.Text.Replace("\r\n", "\n").Replace("\n", "\r\n"),
                         Name = "configuration", AccessibleName = path, Font = mono, Dock = DockStyle.Fill,
                         Multiline = true, ScrollBars = ScrollBars.Both, AcceptsReturn = true, AcceptsTab = true,
@@ -340,12 +355,6 @@ namespace MotionWM.Desktop
             Changed();
         }
 
-        static string Quote(string s)
-        {
-            return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"")
-                .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t") + "\"";
-        }
-
         void Number(string section, string key, string label, int low, int high, int fallback)
         {
             int number;
@@ -375,9 +384,85 @@ namespace MotionWM.Desktop
             };
             field.SelectedIndexChanged += delegate
             {
-                if (field.SelectedIndex >= 0) Set(section, key, Quote(values[field.SelectedIndex]));
+                if (field.SelectedIndex >= 0) Set(section, key, Document.Quote(values[field.SelectedIndex]));
             };
             Row(label, field, 205);
+        }
+
+        /// Whether every workspace is a strip of columns, like in Niri.
+        bool Scrolls { get { return document.Get("layout", "style", Styles[0]) == Styles[1]; } }
+
+        void Pick(string section, string key, string label, string[] values)
+        {
+            Pick(key, label, values, document.Get(section, key, values[0]),
+                own => Set(section, key, Document.Quote(own)));
+        }
+
+        /// A few buttons side by side. One of them is on, and the rest of the page depends on it.
+        void Pick(string name, string label, string[] values, string value, Action<string> choose)
+        {
+            var field = new Panel { Name = name, Height = Px(33), BackColor = Canvas };
+            for (int i = 0; i < values.Length; i++)
+            {
+                string own = values[i];
+                var option = new RadioButton { Name = own, Appearance = Appearance.Button, FlatStyle = FlatStyle.Flat,
+                    Text = Char.ToUpperInvariant(own[0]) + own.Substring(1), Font = bold, Cursor = Cursors.Hand,
+                    TextAlign = ContentAlignment.MiddleCenter, Checked = own == value,
+                    Bounds = new Rectangle(i * Px(205) / values.Length, 0, Px(205) / values.Length, Px(33)) };
+                option.FlatAppearance.BorderSize = 0;
+                option.FlatAppearance.CheckedBackColor = Accent;
+                option.ForeColor = option.Checked ? Color.White : Ink;
+                option.CheckedChanged += delegate
+                {
+                    option.ForeColor = option.Checked ? Color.White : Ink;
+                    if (!option.Checked) return;
+                    choose(own);
+                    if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
+                };
+                field.Controls.Add(option);
+            }
+            Row(label, field, 205);
+        }
+
+        /// Each style has shortcuts of its own. The page begins with the style in use.
+        void ShowShortcuts()
+        {
+            string style = shownStyle ?? (Scrolls ? Styles[1] : Styles[0]);
+            Pick("shown_style", "Shortcuts for the style", Styles, style, own => shownStyle = own);
+            var shortcuts = new Shortcuts(document, style);
+            var fields = new Dictionary<Shortcuts.Entry, KeyField>();
+            Action refresh = delegate
+            {
+                foreach (var pair in fields)
+                {
+                    pair.Value.Shown = pair.Key.Keys;
+                    pair.Value.ForeColor = pair.Key.Keys == pair.Key.Usual ? Ink : Accent;
+                }
+            };
+            foreach (var entry in shortcuts.Entries)
+            {
+                var own = entry;
+                var field = new KeyField { Name = own.Usual, Height = Px(32), FlatStyle = FlatStyle.Flat, Font = bold,
+                    BackColor = Canvas, Active = Accent, Cursor = Cursors.Hand, UseVisualStyleBackColor = false,
+                    UseMnemonic = false };
+                field.FlatAppearance.BorderSize = 0;
+                field.Chosen += delegate(string keys)
+                {
+                    string lost = shortcuts.Give(own, keys);
+                    refresh();
+                    Changed();
+                    if (lost != null) status.Text = "No shortcut any more: " + lost;
+                };
+                fields.Add(own, field);
+                Row(own.Text, field, 205);
+            }
+            refresh();
+            var reset = ButtonFor("Use the usual shortcuts", Accent, Color.White);
+            reset.Name = "reset_shortcuts";
+            reset.Height = Px(45);
+            reset.Dock = DockStyle.Top;
+            reset.Click += delegate { shortcuts.Reset(); refresh(); Changed(); };
+            Append(reset);
         }
 
         void Toggle(string section, string key, string label, bool fallback)
@@ -410,7 +495,7 @@ namespace MotionWM.Desktop
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
                     selected = dialog.Color;
                     field.Text = "#" + (selected.ToArgb() & 0xffffff).ToString("X6");
-                    Set(section, key, Quote(field.Text));
+                    Set(section, key, Document.Quote(field.Text));
                 }
             };
             Row(label, field, 130);
@@ -440,7 +525,7 @@ namespace MotionWM.Desktop
 
         void DrawLayout(object sender, PaintEventArgs e)
         {
-            string mode = document.Get("layout", "default_mode", "equal_columns");
+            string mode = Scrolls ? "niri" : document.Get("layout", "default_mode", "equal_columns");
             int w = preview.Width, h = preview.Height;
             var a = new Rectangle(Px(16), Px(12), Px(142), h - Px(24));
             int gap = Px(3);
@@ -449,7 +534,19 @@ namespace MotionWM.Desktop
                     e.Graphics.FillRectangle(brush, a.X + x * a.Width, a.Y + y * a.Height,
                         width * a.Width - gap, height * a.Height - gap);
             };
-            if (mode == "rows")
+            if (Scrolls)
+            {
+                // The display shows two of the columns, and the strip goes on beside it.
+                Color[] colors = { Color.FromArgb(45, 58, 80), Color.FromArgb(91, 188, 255),
+                    Color.FromArgb(91, 115, 149), Color.FromArgb(45, 58, 80) };
+                for (int i = 0; i < 4; i++)
+                    using (var brush = new SolidBrush(colors[i]))
+                        e.Graphics.FillRectangle(brush, a.X + i * a.Width / 4f + gap / 2f, a.Y + Px(6),
+                            a.Width / 4f - gap, a.Height - Px(12));
+                using (var pen = new Pen(Color.FromArgb(179, 204, 232), Math.Max(1, Px(1))))
+                    e.Graphics.DrawRectangle(pen, a.X + a.Width / 4f - gap / 2f, a.Y, a.Width / 2f + gap, a.Height);
+            }
+            else if (mode == "rows")
                 for (int i = 0; i < 3; i++) tile(0, i/3f, 1, 1/3f, i == 0);
             else if (mode == "grid")
                 for (int i = 0; i < 4; i++) tile((i%2)/2f, (i/2)/2f, .5f, .5f, i == 0);
@@ -477,8 +574,10 @@ namespace MotionWM.Desktop
             if (name.Length == 0) name = "Layout";
             TextRenderer.DrawText(e.Graphics, Char.ToUpperInvariant(name[0]) + name.Substring(1), bold,
                 new Rectangle(Px(178), Px(13), w - Px(188), Px(25)), Color.White, TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(e.Graphics, "Default for new workspaces", small, new Point(Px(178), Px(41)),
-                Color.FromArgb(179, 204, 232));
+            string about = Scrolls ? "Columns keep their width, and the display scrolls along them"
+                : "Default for new workspaces";
+            TextRenderer.DrawText(e.Graphics, about, small, new Rectangle(Px(178), Px(41), w - Px(188), Px(25)),
+                Color.FromArgb(179, 204, 232), TextFormatFlags.EndEllipsis);
         }
     }
 }

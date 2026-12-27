@@ -75,10 +75,7 @@ impl WorkspaceModel {
         }
         let x = bounds.x + bounds.width / 2;
         let y = bounds.y + bounds.height / 2;
-        if let Some(dest) = self
-            .monitors
-            .iter()
-            .position(|mon| movement::contains_point(mon.spec.monitor_rect, x, y))
+        if let Some(dest) = self.monitor_at(x, y)
             && self.windows[&id].monitor != dest
         {
             let ws = (self.monitors[dest].active_workspace + 1) as u8;

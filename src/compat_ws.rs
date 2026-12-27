@@ -15,7 +15,7 @@ use tungstenite::{Message, accept_hdr};
 mod peer;
 
 use crate::layout::{Direction, MAX_LOCAL_WORKSPACES, Rect, ResizeAxis, SplitAxis, WindowId};
-use crate::model::{LayoutMode, WindowMode, WorkspaceModel};
+use crate::model::{ColumnChange, LayoutMode, WindowMode, WorkspaceModel};
 
 /// Commands sent from external bars (YASB, Caelestia, Zebar, custom bars) over WebSocket.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -27,8 +27,6 @@ pub enum CompatCommand {
     FocusWorkspace {
         name: String,
     },
-    FocusNextWorkspace,
-    FocusPrevWorkspace,
     MoveToWorkspace {
         name: String,
     },
@@ -49,6 +47,8 @@ pub enum CompatCommand {
     TogglePause,
     ReloadConfig,
     Redraw,
+    /// All workspaces at once, or back to one.
+    ToggleOverview,
     Exit,
 }
 
@@ -194,7 +194,7 @@ impl BarStateSnapshot {
                     is_displayed,
                     has_focus: ws_has_focus,
                     layout,
-                    tiling_direction: match layout.axis() {
+                    tiling_direction: match model.tiling_axis(m_idx, ws_num).unwrap_or_default() {
                         SplitAxis::Horizontal => "horizontal",
                         SplitAxis::Vertical => "vertical",
                     },
@@ -966,11 +966,27 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["focus", "--workspace", name] => Some(CompatCommand::FocusWorkspace {
             name: (*name).to_owned(),
         }),
-        ["focus", "--next-workspace"] | ["focus", "--next-active-workspace"] => {
-            Some(CompatCommand::FocusNextWorkspace)
-        }
-        ["focus", "--prev-workspace"] | ["focus", "--prev-active-workspace"] => {
-            Some(CompatCommand::FocusPrevWorkspace)
+        [
+            verb @ ("focus" | "move"),
+            next @ ("--next-workspace"
+            | "--next-active-workspace"
+            | "--prev-workspace"
+            | "--prev-active-workspace"),
+        ] => Some(Direct(M::StepWorkspace {
+            monitor: None,
+            forward: next.starts_with("--next"),
+            takes_window: *verb == "move",
+        })),
+        ["column", "--fill"] => Some(Direct(M::Column(ColumnChange::Fill))),
+        ["column", "--center"] => Some(Direct(M::Column(ColumnChange::Center))),
+        ["column", "--width", "next"] => Some(Direct(M::Column(ColumnChange::NextWidth))),
+        ["column", "--width", "previous"] => Some(Direct(M::Column(ColumnChange::PreviousWidth))),
+        ["column", "--width", raw] => {
+            let percent: u8 = raw.strip_suffix('%').unwrap_or(raw).parse().ok()?;
+            let change = ColumnChange::Width(percent);
+            (10..=100)
+                .contains(&percent)
+                .then_some(Direct(M::Column(change)))
         }
         ["move", "--workspace", name] => Some(CompatCommand::MoveToWorkspace {
             name: (*name).to_owned(),
@@ -1006,6 +1022,7 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["wm-toggle-pause"] => Some(CompatCommand::TogglePause),
         ["wm-reload-config"] => Some(CompatCommand::ReloadConfig),
         ["wm-redraw"] => Some(CompatCommand::Redraw),
+        ["toggle-overview"] => Some(CompatCommand::ToggleOverview),
         ["wm-exit"] => Some(CompatCommand::Exit),
         _ => None,
     }

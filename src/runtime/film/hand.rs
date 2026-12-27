@@ -1,6 +1,7 @@
 //! A hand on the real mouse and on the Win key. Nobody else may use the PC in the meantime.
 
 use super::*;
+use crate::model::ColumnChange;
 use crate::win32::grip::Grip;
 use crate::win32::hooks::{KeyboardHookGuard, TEST_TAG, hold_window, holds_window};
 use crate::win32::load::Load;
@@ -9,7 +10,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LWIN,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LSHIFT,
+    VK_LWIN, VK_O, VK_PRIOR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetSystemMetrics, HCURSOR, IDC_SIZEALL, SM_CXVIRTUALSCREEN,
@@ -24,7 +26,7 @@ fn send(input: INPUT) {
 /// What it holds goes up again in the end, whatever happens. The pointer goes back.
 struct Hand {
     from: (i32, i32),
-    has_win: bool,
+    keys: Vec<VIRTUAL_KEY>,
     button: Option<bool>,
 }
 
@@ -32,35 +34,62 @@ impl Hand {
     fn new() -> Self {
         Self {
             from: cursor_position().unwrap(),
-            has_win: false,
+            keys: Vec::new(),
             button: None,
         }
     }
 
     fn win(&mut self, is_down: bool) {
-        let up = if is_down {
-            Default::default()
-        } else {
-            KEYEVENTF_KEYUP
-        };
+        self.key(VK_LWIN, is_down);
+    }
+
+    fn key(&mut self, key: VIRTUAL_KEY, is_down: bool) {
+        let mut flags = Default::default();
+        if key == VK_LWIN {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !is_down {
+            flags |= KEYEVENTF_KEYUP;
+        }
         let ki = KEYBDINPUT {
-            wVk: VIRTUAL_KEY(VK_LWIN.0),
-            dwFlags: KEYEVENTF_EXTENDEDKEY | up,
+            wVk: key,
+            dwFlags: flags,
             dwExtraInfo: TEST_TAG,
             ..Default::default()
         };
-        self.has_win = is_down;
+        self.keys.retain(|&k| k != key);
+        if is_down {
+            self.keys.push(key);
+        }
         send(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 { ki },
         });
     }
 
-    /// Presses only above a window of this test.
-    fn press(&mut self, is_right: bool, app: isize) {
+    /// Only a window of this test may be there.
+    fn is_above(app: isize) {
         let (x, y) = cursor_position().unwrap();
         let hit = Win32Backend::window_at_point(x, y);
         assert_eq!(hit, Some(app), "another window lies at {x}, {y}");
+    }
+
+    /// Turns the wheel, away from the user or back.
+    fn turn(&mut self, steps: i32, app: isize) {
+        Self::is_above(app);
+        let mi = MOUSEINPUT {
+            mouseData: (120 * steps) as u32,
+            dwFlags: MOUSEEVENTF_WHEEL,
+            ..Default::default()
+        };
+        send(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi },
+        });
+    }
+
+    fn press(&mut self, is_right: bool, app: isize) {
+        Self::is_above(app);
         self.button = Some(is_right);
         mouse(if is_right {
             MOUSEEVENTF_RIGHTDOWN
@@ -95,7 +124,7 @@ impl Hand {
             if t >= 1.0 {
                 break;
             }
-            if self.has_win && repeated.elapsed() > Duration::from_millis(33) {
+            if self.keys.contains(&VK_LWIN) && repeated.elapsed() > Duration::from_millis(33) {
                 repeated = Instant::now();
                 self.win(true);
             }
@@ -107,8 +136,14 @@ impl Hand {
 impl Drop for Hand {
     fn drop(&mut self) {
         self.release();
-        if self.has_win {
-            self.win(false);
+        if self.keys.contains(&VK_LWIN) {
+            // The test has failed. Start would open now if Win was the only key.
+            const NOBODY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+            self.key(NOBODY, true);
+            self.key(NOBODY, false);
+        }
+        for key in std::mem::take(&mut self.keys) {
+            self.key(key, false);
         }
         point(self.from);
     }
@@ -285,6 +320,373 @@ fn win_and_the_mouse_move_and_resize_tiles() {
     }
     drop((left, right));
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Lets a hand do something while the loop of the session goes on.
+fn meanwhile(
+    stage: &mut Stage,
+    hand: &mut Hand,
+    mut turn: impl FnMut(&mut Stage),
+    action: impl FnOnce(&mut Hand) + Send,
+) {
+    thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            let _ =
+                unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            action(hand);
+        });
+        while !job.is_finished() {
+            turn(stage);
+        }
+        job.join().unwrap();
+    });
+}
+
+/// The wheel and clicks from the hook to a strip of columns.
+#[test]
+#[ignore = "takes the real mouse and the Win key for about six seconds"]
+fn the_wheel_and_clicks_move_a_strip() {
+    // The second display is on the right, so columns are cut off there.
+    let places = [Rect::new(0, 0, 650, 600), Rect::new(650, 0, 290, 600)];
+    let config = strips::niri("scrolling_direction = \"right\"");
+    let mut stage = Stage::of(config, &places, 0);
+    let mut apps = Vec::new();
+    for color in [LEFT, RIGHT, NEW] {
+        let app = App::with_thread(stage.place());
+        app.takes_clicks();
+        apps.push(stage.takes(app, color));
+        stage.run_for(700);
+    }
+    let [first, second, third] = [0, 1, 2].map(|i: usize| &apps[i]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _hook = KeyboardHookGuard::start(crate::input::HotkeyRouter::default(), tx).unwrap();
+    CLICKS.store(0, Ordering::Release);
+    let turn = |s: &mut Stage| {
+        let now = s.session.now();
+        s.session.sync_foreground(now);
+        s.session.keyboard(&rx, None, now);
+        s.session.let_strips_go(now);
+        s.session.bring_in_clicked(now);
+        s.session.offer_windows();
+        s.turn();
+    };
+    turn(&mut stage);
+    // After a program has got the focus for the first time, the next key keeps its own hooks
+    // waiting for half a second. The engine never gets the focus, but this test does.
+    let (hwnd, pid) = (third.id(), std::process::id());
+    let third_fp = HandleFingerprint { hwnd, pid };
+    stage
+        .session
+        .controller
+        .backend_mut()
+        .focus_window(third_fp)
+        .unwrap();
+    let mut hand = Hand::new();
+    hand.key(VK_LSHIFT, true);
+    hand.key(VK_LSHIFT, false);
+    stage.run_for(900);
+    let area = stage.session.area();
+    let middle = |r: Rect| (r.x + r.width / 2, r.y + r.height / 2);
+    let focus = |s: &Stage| {
+        let window = s.session.controller.model().focused_window();
+        window.map(|w| s.session.windows.hwnd_by_win[&w])
+    };
+    let is_whole = |app: &App| app.rect().x >= area.x && app.rect().right() <= area.right();
+    let pause = |ms| thread::sleep(Duration::from_millis(ms));
+    let front = front_class();
+
+    // One step to the second window, which is there already, and one to the first.
+    let (at, id) = (middle(third.rect()), third.id());
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.go(at, 80);
+        pause(60);
+        hand.win(true);
+        pause(80);
+        hand.turn(1, id);
+        pause(400);
+    });
+    assert_eq!(focus(&stage), Some(second.id()));
+    assert!(is_whole(second) && is_whole(third));
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.turn(1, id);
+        pause(500);
+    });
+    assert_eq!(focus(&stage), Some(first.id()));
+    assert!(is_whole(first) && is_whole(second));
+    // The wheel turns twice, faster than the windows move.
+    let id = second.id();
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.turn(-1, id);
+        hand.turn(-1, id);
+        pause(500);
+    });
+    assert_eq!(focus(&stage), Some(third.id()));
+    assert!(is_whole(second) && is_whole(third));
+
+    // With Shift, it goes to the next workspace.
+    let id = third.id();
+    let workspace = |s: &Stage| s.session.controller.model().active_workspace(0);
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.key(VK_LSHIFT, true);
+        pause(40);
+        hand.turn(-1, id);
+        pause(600);
+    });
+    assert_eq!(workspace(&stage), Some(2));
+    let below = stage._desktop.id();
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.turn(1, below);
+        pause(600);
+        hand.key(VK_LSHIFT, false);
+        hand.win(false);
+        pause(300);
+    });
+    assert_eq!(workspace(&stage), Some(1));
+    assert_eq!(CLICKS.load(Ordering::Acquire), 0, "an app has heard it");
+    println!("in front: {front} before, {} after", front_class());
+    assert!(!front_class().contains("CoreWindow"), "Start has opened");
+
+    // The third window gets wider, so the second one hangs over the edge. A click on it goes to
+    // the app, and the strip only moves after that.
+    stage.does(ManagerCommand::Column(ColumnChange::NextWidth));
+    stage.run_for(500);
+    let hanging = second.rect();
+    assert!(hanging.x < area.x && hanging.right() > area.x + 60);
+    let (at, id) = ((hanging.right() - 40, area.y + 300), second.id());
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.go(at, 80);
+        pause(60);
+        hand.press(false, id);
+        pause(500);
+    });
+    assert_eq!(focus(&stage), Some(second.id()));
+    assert_eq!(second.rect(), hanging, "it moved below the pointer");
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.release();
+        pause(500);
+    });
+    assert!(is_whole(second), "{:?}", second.rect());
+    assert_eq!(CLICKS.load(Ordering::Acquire), 2, "a press and its end");
+
+    // Now one only sees a picture of the third one.
+    let at = (area.right() - 40, area.y + 300);
+    let picture = || Win32Backend::window_at_point(at.0, at.1).unwrap();
+    assert!(![first, second, third].map(App::id).contains(&picture()));
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.go(at, 80);
+        pause(60);
+        hand.press(false, picture());
+        pause(100);
+        hand.release();
+        pause(500);
+    });
+    assert_eq!(focus(&stage), Some(third.id()));
+    assert!(is_whole(third));
+    assert_eq!(CLICKS.load(Ordering::Acquire), 2, "no app hears this click");
+}
+
+/// Everything that one can do in the overview, from the hooks to the windows.
+#[test]
+#[ignore = "takes the real mouse and some keys for about fifteen seconds"]
+fn keys_the_wheel_and_the_mouse_work_in_the_overview() {
+    let places = [Rect::new(0, 0, 650, 600), Rect::new(650, 0, 290, 600)];
+    let config = strips::niri("scrolling_direction = \"right\"");
+    let mut stage = Stage::of(config, &places, 0);
+    let mut apps = Vec::new();
+    for color in [LEFT, RIGHT, FLOAT] {
+        let app = App::with_thread(stage.place());
+        app.takes_clicks();
+        apps.push(stage.takes(app, color));
+        stage.run_for(700);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _hook = KeyboardHookGuard::start(crate::input::HotkeyRouter::default(), tx).unwrap();
+    CLICKS.store(0, Ordering::Release);
+    let turn = |s: &mut Stage| {
+        let now = s.session.now();
+        s.session.sync_foreground(now);
+        s.session.keyboard(&rx, None, now);
+        s.session.offer_windows();
+        s.turn();
+    };
+    turn(&mut stage);
+    // See `the_wheel_and_clicks_move_a_strip`.
+    let (hwnd, pid) = (apps[2].id(), std::process::id());
+    let backend = stage.session.controller.backend_mut();
+    let last = HandleFingerprint { hwnd, pid };
+    backend.focus_window(last).unwrap();
+    let mut hand = Hand::new();
+    hand.key(VK_LSHIFT, true);
+    hand.key(VK_LSHIFT, false);
+    stage.run_for(900);
+
+    let pause = |ms| thread::sleep(Duration::from_millis(ms));
+    let tap = |hand: &mut Hand, key| {
+        hand.key(key, true);
+        pause(30);
+        hand.key(key, false);
+    };
+    let opens = |stage: &mut Stage, hand: &mut Hand| {
+        meanwhile(stage, hand, turn, |hand| {
+            hand.win(true);
+            pause(40);
+            tap(hand, VK_O);
+            pause(40);
+            hand.win(false);
+            pause(500);
+        });
+        assert!(stage.session.overview.is_open());
+    };
+    let is_gone = |stage: &Stage| !stage.session.overview.is_shown();
+    let state = |s: &Stage| {
+        let model = s.session.controller.model();
+        let focused = model.focused_window();
+        let hwnd = focused.map(|w| s.session.windows.hwnd_by_win[&w]);
+        (model.active_workspace(0).unwrap(), hwnd)
+    };
+    let [first, second, third] = [0, 1, 2].map(|i: usize| Some(apps[i].id()));
+    // Where one sees this part of a window, in percent.
+    let seen = |stage: &Stage, app: &App, (across, down): (i32, i32)| {
+        let boards = stage.session.boards();
+        let mut workspaces = boards[0].workspaces.iter().enumerate();
+        let find = |(i, panes): (usize, &Vec<crate::render::compositor::scene::Pane>)| {
+            let pane = panes.iter().find(|p| p.hwnd == app.id())?;
+            Some((i, pane.place))
+        };
+        let (workspace, at) = workspaces.find_map(find).unwrap();
+        let part = |from: i32, length: i32, percent: i32| from + length * percent / 100;
+        let at = (part(at.x, at.width, across), part(at.y, at.height, down));
+        boards[0].seen_at(workspace, at)
+    };
+    let front = front_class();
+
+    // The arrows go to the windows, and past the end of a column to the next workspace.
+    opens(&mut stage, &mut hand);
+    assert_eq!(state(&stage), (1, third));
+    for (key, expected) in [
+        (VK_LEFT, (1, second)),
+        (VK_LEFT, (1, first)),
+        (VK_DOWN, (2, None)),
+        (VK_DOWN, (2, None)),
+        (VK_PRIOR, (1, first)),
+    ] {
+        meanwhile(&mut stage, &mut hand, turn, |hand| {
+            tap(hand, key);
+            pause(350);
+        });
+        assert_eq!(state(&stage), expected, "after {key:?}");
+    }
+
+    // The wheel does not need Win.
+    let at = seen(&stage, &apps[1], (50, 50));
+    let board = || {
+        let (x, y) = cursor_position().unwrap();
+        Win32Backend::window_at_point(x, y).unwrap()
+    };
+    for (steps, workspace) in [(-1, 2), (-1, 2), (1, 1)] {
+        meanwhile(&mut stage, &mut hand, turn, |hand| {
+            hand.go(at, 80);
+            pause(60);
+            hand.turn(steps, board());
+            pause(400);
+        });
+        assert_eq!(state(&stage).0, workspace);
+    }
+    assert!(![first, second, third].contains(&Some(board())));
+
+    // A click goes to a window.
+    let click = |stage: &mut Stage, hand: &mut Hand, at| {
+        meanwhile(stage, hand, turn, |hand| {
+            hand.go(at, 80);
+            pause(60);
+            hand.press(false, board());
+            pause(60);
+            hand.release();
+            pause(600);
+        });
+    };
+    click(&mut stage, &mut hand, at);
+    assert!(is_gone(&stage));
+    assert_eq!(state(&stage), (1, second));
+
+    // And to a workspace.
+    opens(&mut stage, &mut hand);
+    let area = stage.session.area();
+    let below = |stage: &Stage| {
+        let at = (area.x + area.width / 2, area.y + area.height / 6);
+        stage.session.boards()[0].seen_at(1, at)
+    };
+    let at = below(&stage);
+    click(&mut stage, &mut hand, at);
+    assert!(is_gone(&stage));
+    assert_eq!(state(&stage), (2, None));
+
+    // The mouse takes a window along to the other workspace.
+    opens(&mut stage, &mut hand);
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        tap(hand, VK_PRIOR);
+        pause(350);
+    });
+    let (from, to) = (seen(&stage, &apps[2], (50, 50)), below(&stage));
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.go(from, 80);
+        pause(60);
+        hand.press(false, board());
+        pause(60);
+        hand.go(to, 400);
+        pause(100);
+        hand.release();
+        pause(500);
+    });
+    assert!(stage.session.overview.is_open());
+    assert_eq!(state(&stage), (2, third));
+
+    // While a window is in the hand, the wheel goes on to a workspace that one did not see.
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        tap(hand, VK_PRIOR);
+        pause(350);
+    });
+    let (from, middle) = (seen(&stage, &apps[1], (50, 50)), middle_of(area));
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.go(from, 80);
+        pause(60);
+        hand.press(false, board());
+        pause(60);
+        hand.go((from.0 + 90, from.1 + 40), 200);
+        for _ in 0..2 {
+            hand.turn(-1, board());
+            pause(300);
+        }
+        hand.go(middle, 200);
+        pause(60);
+        hand.release();
+        pause(500);
+    });
+    assert!(stage.session.overview.is_open());
+    assert_eq!(state(&stage), (3, second));
+    assert_eq!(CLICKS.load(Ordering::Acquire), 0, "an app has heard it");
+
+    // Esc closes it. A click right after that is for the app below.
+    let (at, id) = (middle_of(apps[1].rect()), apps[1].id());
+    meanwhile(&mut stage, &mut hand, turn, |hand| {
+        hand.go(at, 80);
+        pause(60);
+        tap(hand, VK_ESCAPE);
+        pause(60);
+        hand.press(false, id);
+        pause(40);
+        hand.release();
+        pause(500);
+    });
+    assert!(is_gone(&stage));
+    assert_eq!(state(&stage), (3, second));
+    assert_eq!(CLICKS.load(Ordering::Acquire), 2, "a press and its end");
+    println!("in front: {front} before, {} after", front_class());
+    assert!(!front_class().contains("CoreWindow"), "Start has opened");
+}
+
+fn middle_of(r: Rect) -> (i32, i32) {
+    (r.x + r.width / 2, r.y + r.height / 2)
 }
 
 /// The displays of this PC have different scales, and the window gets another size on the way.

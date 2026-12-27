@@ -10,7 +10,7 @@ use crate::displays::GapConfig;
 use crate::input::Bindings;
 use crate::layout::{
     DEFAULT_INNER_GAP_LOGICAL_PX, DEFAULT_OUTER_GAP_LOGICAL_PX, LOCAL_WORKSPACES,
-    MAX_LOCAL_WORKSPACES,
+    MAX_LOCAL_WORKSPACES, Rect, SplitAxis,
 };
 use crate::model::LayoutMode;
 use crate::rules::{RuleEngine, RuleError, WindowRule};
@@ -266,8 +266,75 @@ impl Default for InputSection {
     }
 }
 
+/// How the desktop as a whole behaves.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutStyle {
+    /// Tiles share the display. Workspaces have fixed numbers and lie next to each other.
+    #[default]
+    Hyprland,
+    /// Every workspace is a strip of columns that keep their width. Workspaces lie below each
+    /// other, and there is always one more that is empty.
+    Niri,
+}
+
+/// Where the next column of a strip goes.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollingDirection {
+    /// To the right, and down on a portrait display.
+    #[default]
+    Auto,
+    Right,
+    Down,
+}
+
+impl ScrollingDirection {
+    pub const fn axis(self, display: Rect) -> SplitAxis {
+        match self {
+            Self::Right => SplitAxis::Horizontal,
+            Self::Down => SplitAxis::Vertical,
+            Self::Auto if display.height > display.width => SplitAxis::Vertical,
+            Self::Auto => SplitAxis::Horizontal,
+        }
+    }
+}
+
+/// The width of a column in percent of the display, down to hundredths.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct ColumnPercent(u16);
+
+impl ColumnPercent {
+    /// In parts of 10 000.
+    pub const fn share(self) -> u16 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for ColumnPercent {
+    type Error = String;
+
+    fn try_from(percent: f64) -> Result<Self, String> {
+        if (10.0..=100.0).contains(&percent) {
+            Ok(Self((percent * 100.0).round() as u16))
+        } else {
+            Err(format!("a column takes 10 to 100 percent (got {percent})"))
+        }
+    }
+}
+
+impl From<ColumnPercent> for f64 {
+    fn from(width: ColumnPercent) -> Self {
+        Self::from(width.0) / 100.0
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct LayoutSection {
+    #[serde(default)]
+    pub style: LayoutStyle,
+    /// Does not count with the style of Niri.
     #[serde(default)]
     pub default_mode: LayoutMode,
     #[serde(default)]
@@ -284,12 +351,27 @@ pub struct LayoutSection {
     pub mouse_follows_focus: bool,
     #[serde(default)]
     pub smart_gaps: bool,
+    /// So many new columns fit on the display.
     #[serde(default = "default_columns")]
     pub scrolling_columns: usize,
+    #[serde(default)]
+    pub scrolling_direction: ScrollingDirection,
+    /// Keeps the focused column in the middle of the display.
+    #[serde(default)]
+    pub center_focused_column: bool,
+    /// The widths that a column takes one after the other, from narrow to wide.
+    #[serde(default = "default_widths")]
+    pub column_widths: Vec<ColumnPercent>,
 }
 
 const fn default_columns() -> usize {
     2
+}
+
+fn default_widths() -> Vec<ColumnPercent> {
+    [3_333, 5_000, 6_667, 8_333, 10_000]
+        .map(ColumnPercent)
+        .to_vec()
 }
 
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -301,6 +383,7 @@ pub struct WorkspaceProfile {
     pub mode: Option<LayoutMode>,
     pub smart_gaps: Option<bool>,
     pub scrolling_columns: Option<usize>,
+    pub scrolling_direction: Option<ScrollingDirection>,
     pub inner_logical_px: Option<u32>,
     pub outer_logical_px: Option<u32>,
 }
@@ -314,10 +397,18 @@ const fn default_max_workspaces() -> usize {
 }
 
 impl LayoutSection {
+    /// The layout of a workspace for which the file has none of its own.
+    pub fn common_mode(&self) -> LayoutMode {
+        match self.style {
+            LayoutStyle::Hyprland => self.default_mode,
+            LayoutStyle::Niri => LayoutMode::Scrolling,
+        }
+    }
+
     pub fn modes(&self) -> Vec<LayoutMode> {
         self.workspace_modes
             .clone()
-            .unwrap_or_else(|| vec![self.default_mode; self.local_workspaces_per_monitor])
+            .unwrap_or_else(|| vec![self.common_mode(); self.local_workspaces_per_monitor])
     }
 
     pub fn mode_for_workspace(&self, workspace: u8) -> LayoutMode {
@@ -325,13 +416,14 @@ impl LayoutSection {
         self.workspace_modes
             .as_ref()
             .and_then(|modes| modes.get(idx).copied())
-            .unwrap_or(self.default_mode)
+            .unwrap_or_else(|| self.common_mode())
     }
 }
 
 impl Default for LayoutSection {
     fn default() -> Self {
         Self {
+            style: LayoutStyle::Hyprland,
             default_mode: LayoutMode::EqualColumns,
             workspace_modes: None,
             local_workspaces_per_monitor: LOCAL_WORKSPACES,
@@ -341,6 +433,9 @@ impl Default for LayoutSection {
             mouse_follows_focus: false,
             smart_gaps: false,
             scrolling_columns: default_columns(),
+            scrolling_direction: ScrollingDirection::Auto,
+            center_focused_column: false,
+            column_widths: default_widths(),
         }
     }
 }
@@ -372,6 +467,14 @@ impl Default for BarCompatSection {
     }
 }
 
+/// What only counts with one of the styles.
+#[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StyleSection {
+    #[serde(default)]
+    pub bindings: std::collections::BTreeMap<String, String>,
+}
+
 /// Top-level immutable MotionWM configuration loaded from TOML outside the frame loop.
 #[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -380,6 +483,10 @@ pub struct MotionConfig {
     pub workspaces: Vec<WorkspaceProfile>,
     #[serde(default)]
     pub bindings: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub hyprland: StyleSection,
+    #[serde(default)]
+    pub niri: StyleSection,
     #[serde(default)]
     pub modes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     #[serde(default)]
@@ -533,6 +640,12 @@ impl MotionConfig {
                 "scrolling_columns must be 1..8".into(),
             ));
         }
+        let widths = &self.layout.column_widths;
+        if !(1..=16).contains(&widths.len()) || !widths.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(ConfigError::Validation(
+                "column_widths must have 1..16 widths, from narrow to wide".into(),
+            ));
+        }
         let mut names = std::collections::HashSet::new();
         let mut locations = std::collections::HashSet::new();
         for p in &self.workspaces {
@@ -645,6 +758,25 @@ impl MotionConfig {
         }
         // Validate every user rule cleanly before accepting config swap.
         Ok((self.build_rule_engine()?, bindings))
+    }
+
+    /// So many workspaces of a display have a number that something in the file refers to.
+    pub fn fixed_workspaces(&self, display: usize) -> usize {
+        let profiles = self.workspaces.iter().map(|p| (p.monitor, p.workspace));
+        let layouts = self.auto_layouts.iter().map(|r| (r.monitor, r.workspace));
+        let routes = self.rules.iter().filter_map(|rule| match rule.action {
+            crate::rules::WindowRuleAction::Route { workspace, monitor } => {
+                Some((monitor, workspace))
+            }
+            _ => None,
+        });
+        profiles
+            .chain(layouts)
+            .chain(routes)
+            .filter(|(monitor, _)| monitor.is_none_or(|m| m == display))
+            .map(|(_, workspace)| usize::from(workspace))
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn gap_config(&self) -> GapConfig {

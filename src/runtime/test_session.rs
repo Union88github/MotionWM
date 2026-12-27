@@ -15,14 +15,14 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GUI_INMOVESIZE, GUITHREADINFO, GWL_STYLE, GWLP_HWNDPARENT, GWLP_USERDATA, GetClientRect,
-    GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IsWindow, MSG, RegisterClassW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CONTEXTMENU, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    GUI_INMOVESIZE, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_USERDATA,
+    GetClientRect, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsWindow, MSG, RegisterClassW, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CONTEXTMENU,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -93,7 +93,8 @@ impl App {
     fn styled(rect: Rect, style: WINDOW_STYLE, extra: WINDOW_EX_STYLE) -> Self {
         unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             match msg {
-                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_CONTEXTMENU => {
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_CONTEXTMENU
+                | WM_MOUSEWHEEL => {
                     CLICKS.fetch_add(1, Ordering::Relaxed);
                 }
                 // It gets the size that Windows suggests on a display with another scale.
@@ -205,6 +206,12 @@ impl App {
         unsafe { DwmSetWindowAttribute(self.0, name, (&raw const on).cast(), 4) }.unwrap();
     }
 
+    /// A click gives it the focus, like a normal app.
+    pub(super) fn takes_clicks(&self) {
+        let style = WS_EX_TOOLWINDOW.0 as isize;
+        unsafe { SetWindowLongPtrW(self.0, GWL_EXSTYLE, style) };
+    }
+
     /// Makes it a dialog of another one.
     pub(super) fn belongs_to(&self, app: &Self) {
         unsafe { SetWindowLongPtrW(self.0, GWLP_HWNDPARENT, app.id()) };
@@ -271,6 +278,8 @@ pub(super) fn bare(
         edge_drag: None,
         carried: None,
         offered: Default::default(),
+        wheel_areas: Vec::new(),
+        overview: Default::default(),
         last_settle_poll: origin,
         wincast_message: None,
         pacer: CompositorPacer::spawn(|_| {}),
@@ -297,14 +306,23 @@ pub(super) fn session(action: &str) -> LiveSession {
 /// One that puts every window straight to its place, where nobody sees it. Tests that run at
 /// the same time need different places.
 pub(super) fn far_session(test: i32) -> LiveSession {
-    let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let mut config = MotionConfig::default();
     config.motion.enabled = false;
+    far_session_with(test, config, 1)
+}
+
+/// The same with so many displays side by side.
+pub(super) fn far_session_with(test: i32, config: MotionConfig, displays: i32) -> LiveSession {
+    let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let mut display = inspect_displays(config.gap_config()).unwrap().displays;
     display.retain(|d| d.is_primary);
-    let area = Rect::new(24_000, 20_000 + 1_000 * test, 900, 560);
-    (display[0].work_rect, display[0].monitor_rect) = (area, area);
-    bare(display, config, rules("tile"))
+    let displays = (0..displays).map(|i| {
+        let mut display = display[0].clone();
+        let area = Rect::new(24_000 + 900 * i, 10_000 + 1_000 * test, 900, 560);
+        (display.work_rect, display.monitor_rect) = (area, area);
+        display
+    });
+    bare(displays.collect(), config, rules("tile"))
 }
 
 /// Tests that need the place next to all others take turns.

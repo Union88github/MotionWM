@@ -1,4 +1,5 @@
-//! Gives windows on a hidden workspace their new size before the user comes back.
+//! Gives windows on a hidden workspace, and columns outside of the display, their new size
+//! before the user comes back.
 //!
 //! When an app moves to another workspace, the windows it leaves behind take over its
 //! space. All of them get another size when a bar closes, or with other gaps. Resizing them
@@ -15,7 +16,7 @@ use std::collections::HashMap;
 
 use super::Controller;
 use crate::layout::{Rect, TilePlacement, WindowId};
-use crate::model::{HandleFingerprint, ModelTransition, WindowMode};
+use crate::model::{HandleFingerprint, LayoutMode, ModelTransition, WindowMode};
 use crate::win32::{PlatformBackend, RaisedWindow};
 
 /// The motion on screen has landed by then, and the app the user looks at had the
@@ -154,11 +155,8 @@ impl<B: PlatformBackend> Controller<B> {
         let mut placements = Vec::new();
         for monitor in 0..self.model.monitor_count() {
             for workspace in 1..=self.model.open_workspace_count(monitor) as u8 {
-                if self.model.active_workspace(monitor) == Some(workspace) {
-                    continue;
-                }
                 self.model
-                    .collect_workspace_placements(monitor, workspace, &mut placements);
+                    .collect_hidden_places(monitor, workspace, &mut placements);
                 stale.extend(placements.iter().filter_map(|p| self.stale_tile(p)));
             }
         }
@@ -207,10 +205,22 @@ impl<B: PlatformBackend> Controller<B> {
         let fp = managed.handle?;
         let area = self.model.monitor_spec(placement.monitor)?.work_rect;
         let frame = self.backend.extended_frame_bounds(fp.hwnd)?;
+        // Where a hidden column is does not matter until it comes back.
+        let mode = self
+            .model
+            .workspace_layout_mode(placement.monitor, placement.workspace);
+        let place = match mode {
+            Some(LayoutMode::Scrolling) => Rect {
+                x: frame.x,
+                y: frame.y,
+                ..placement.rect
+            },
+            _ => placement.rect,
+        };
         let stale = managed.mode == WindowMode::Tiling
             && self.model.dragging_window() != Some(window)
             && self.hidden_work.asked.get(&window) != Some(&placement.rect)
-            && (!Self::bounds_match(placement.rect, frame)
+            && (!Self::bounds_match(place, frame)
                 || self.hidden_work.unsettled.contains(&window))
             // Another display can have another scale. That change needs its own checks.
             && frame.overlaps(area)
@@ -226,17 +236,13 @@ impl<B: PlatformBackend> Controller<B> {
         let managed = self.model.window(tile.window)?;
         let hidden = managed.handle == Some(tile.fp)
             && managed.mode == WindowMode::Tiling
-            && self.model.active_workspace(managed.monitor) != Some(managed.workspace)
             && self.stays_hidden(tile.fp);
         if !hidden {
             return None;
         }
         let mut placements = Vec::new();
-        self.model.collect_workspace_placements(
-            managed.monitor,
-            managed.workspace,
-            &mut placements,
-        );
+        self.model
+            .collect_hidden_places(managed.monitor, managed.workspace, &mut placements);
         let place = placements.iter().find(|p| p.window == tile.window)?;
         Some(place.rect)
     }

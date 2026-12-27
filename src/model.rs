@@ -10,10 +10,13 @@ mod geometry;
 mod modes;
 mod movement;
 mod profiles;
+mod strip;
 mod workspace;
 pub(crate) use geometry::float_destination;
 use movement::neighbor;
 use profiles::{LayoutPreset, MonitorOptions};
+pub use strip::{ColumnChange, Strips};
+use strip::{ColumnWidth, StripOptions, View};
 pub use workspace::AutoLayout;
 use workspace::LayoutSource;
 
@@ -148,16 +151,27 @@ pub struct ManagedWindow {
 struct EqualTile {
     id: WindowId,
     weight: u32,
+    /// On a strip, it lies in the same column as the tile before it.
+    #[serde(default)]
+    below: bool,
+    /// How wide that column is. The one of its first tile counts.
+    #[serde(default)]
+    width: ColumnWidth,
 }
+
+type Windows = HashMap<WindowId, ManagedWindow>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AuthoritativeWorkspace {
     #[serde(default)]
     preset: Option<LayoutPreset>,
-    #[serde(default)]
-    scroll_start: usize,
-    #[serde(skip, default = "profiles::two")]
-    scrolling_columns: usize,
+    #[serde(skip)]
+    strip: StripOptions,
+    #[serde(skip)]
+    view: View,
+    /// The tiles, from the one that the user worked in last.
+    #[serde(skip)]
+    history: Vec<WindowId>,
     mode: LayoutMode,
     main_ratio_bps: u16,
     #[serde(default)]
@@ -181,8 +195,9 @@ impl Default for AuthoritativeWorkspace {
     fn default() -> Self {
         Self {
             preset: None,
-            scroll_start: 0,
-            scrolling_columns: 2,
+            strip: StripOptions::default(),
+            view: View::default(),
+            history: Vec::new(),
             mode: LayoutMode::EqualColumns,
             main_ratio_bps: DEFAULT_SPLIT_RATIO_BPS,
             stacks: Vec::new(),
@@ -219,17 +234,20 @@ impl AuthoritativeWorkspace {
         if self.tiling_contains(id) || self.stacks.iter().any(|s| s.contains(&id)) {
             return Err(ModelError::Layout(LayoutError::DuplicateWindow(id)));
         }
-        let insert_idx = self
-            .focused_window
-            .and_then(|fw| self.equal_tiles.iter().position(|t| t.id == fw))
-            .map_or(self.equal_tiles.len(), |i| i + 1);
-        self.equal_tiles.insert(
-            insert_idx,
-            EqualTile {
-                id,
-                weight: DEFAULT_TILE_WEIGHT,
-            },
-        );
+        let insert_idx = if self.scrolls() {
+            self.slot_for_new()
+        } else {
+            self.focused_window
+                .and_then(|fw| self.index_of(fw))
+                .map_or(self.equal_tiles.len(), |i| i + 1)
+        };
+        // Between two tiles of a column, it belongs to that.
+        let next = self.equal_tiles.get(insert_idx);
+        let tile = EqualTile {
+            below: next.is_some_and(|t| t.below),
+            ..EqualTile::new(id)
+        };
+        self.equal_tiles.insert(insert_idx, tile);
         if let Some(focused) = self.focused_window {
             let _ = self.dwindle.set_focus(focused);
         }
@@ -239,8 +257,10 @@ impl AuthoritativeWorkspace {
             None
         };
         let _ = self.dwindle.open_directed(id, usable, inner_gap, direction);
+        if self.scrolls() {
+            self.dwindle.reorder(self.equal_tiles.iter().map(|t| t.id));
+        }
         self.focused_window = Some(id);
-        self.scroll_start = self.viewport().start;
         Ok(())
     }
 
@@ -248,14 +268,17 @@ impl AuthoritativeWorkspace {
         if self.detach_member(id) {
             return true;
         }
-        let Some(idx) = self.equal_tiles.iter().position(|t| t.id == id) else {
+        let Some(idx) = self.index_of(id) else {
             return false;
         };
-        self.equal_tiles.remove(idx);
+        let column = self.column_of(idx);
+        self.take_tile(idx);
         let _ = self.dwindle.close(id);
         if self.focused_window == Some(id) {
             self.focused_window = if self.equal_tiles.is_empty() {
                 self.floating.last().copied()
+            } else if self.scrolls() {
+                self.heir_in(column)
             } else if idx > 0 {
                 Some(self.equal_tiles[idx - 1].id)
             } else {
@@ -297,9 +320,10 @@ impl AuthoritativeWorkspace {
         {
             return;
         }
+        let last_used = || self.last_used_tile().filter(|_| self.scrolls());
         self.focused_window = self
             .fullscreen
-            .or_else(|| self.equal_tiles.first().map(|t| t.id))
+            .or_else(|| self.equal_tiles.get(last_used().unwrap_or(0)).map(|t| t.id))
             .or_else(|| self.floating.last().copied());
     }
 }
@@ -335,9 +359,8 @@ impl AuthoritativeMonitor {
         let idx = usize::from(workspace - 1);
         while self.workspaces.len() <= idx {
             let mode = self.default_mode_for(self.workspaces.len());
-            let mut ws = AuthoritativeWorkspace::with_mode(mode);
-            ws.scrolling_columns = self.options.columns(self.workspaces.len());
-            self.workspaces.push(ws);
+            self.workspaces
+                .push(AuthoritativeWorkspace::with_mode(mode));
         }
         Ok(idx)
     }
@@ -404,6 +427,8 @@ pub struct ModelTransition {
     pub focused_window_after: Option<WindowId>,
     pub before: Vec<TilePlacement>,
     pub after: Vec<TilePlacement>,
+    pub strips_before: Strips,
+    pub strips_after: Strips,
     pub visibility_changes: Vec<VisibilityChange>,
     pub reflow_suppressed_by_drag: bool,
 }
@@ -414,9 +439,11 @@ pub struct ModelTransition {
 pub struct WorkspaceModel {
     auto_layouts: Vec<AutoLayout>,
     monitors: Vec<AuthoritativeMonitor>,
-    windows: HashMap<WindowId, ManagedWindow>,
+    windows: Windows,
     focused_monitor: usize,
     paused: bool,
+    /// Strips stay where they are, see [`Self::hold_views`].
+    holds_views: bool,
     dragging_window: Option<WindowId>,
     generation: u64,
 }
@@ -458,15 +485,18 @@ impl WorkspaceModel {
             });
         }
 
-        Ok(Self {
+        let mut model = Self {
             auto_layouts: Vec::new(),
             monitors,
             windows: HashMap::new(),
             focused_monitor: initial_focused_monitor,
             paused: false,
+            holds_views: false,
             dragging_window: None,
             generation: 0,
-        })
+        };
+        model.settle_strips();
+        Ok(model)
     }
 
     pub fn generation(&self) -> u64 {
@@ -572,35 +602,39 @@ impl WorkspaceModel {
             mon.default_mode = default_mode;
             mon.workspace_modes = workspace_modes.to_vec();
             while mon.workspaces.len() < def_ws {
-                let mode = mon.default_mode_for(mon.workspaces.len());
-                mon.workspaces.push(AuthoritativeWorkspace::with_mode(mode));
+                let _ = mon.ensure_workspace((mon.workspaces.len() + 1) as u8);
             }
             self.collapse_trailing_empty(m_idx);
         }
     }
 
+    /// Removes empty workspaces at the end, except for those that always stay. In the style of
+    /// Niri, that is exactly one.
     fn collapse_trailing_empty(&mut self, monitor: usize) {
         let Some(mon) = self.monitors.get(monitor) else {
             return;
         };
-        let mut len = mon.workspaces.len();
-        let default_ws = mon.default_workspaces;
-        let active_ws = mon.active_workspace;
-        while len > default_ws {
-            let idx = len - 1;
-            let ws_num = (idx + 1) as u8;
-            let occupied = active_ws == idx
-                || mon.workspaces[idx].preset.is_some()
-                || self
-                    .windows
-                    .values()
-                    .any(|w| w.monitor == monitor && w.workspace == ws_num);
-            if occupied {
-                break;
-            }
-            len -= 1;
-        }
-        self.monitors[monitor].workspaces.truncate(len);
+        let used = (0..mon.workspaces.len())
+            .rfind(|&i| self.is_used(monitor, i))
+            .map_or(0, |i| i + 1);
+        let least = if mon.options.is_niri() {
+            (used + 1)
+                .min(mon.max_workspaces)
+                .max(mon.options.fixed_workspaces)
+                .max(used)
+        } else {
+            used.max(mon.default_workspaces)
+        };
+        let count = least.max(mon.active_workspace + 1);
+        let mon = &mut self.monitors[monitor];
+        mon.workspaces.truncate(count);
+        let _ = mon.ensure_workspace(count as u8);
+    }
+
+    /// Whether a workspace has windows, also minimized ones, or a saved layout.
+    fn is_used(&self, monitor: usize, i: usize) -> bool {
+        let holds = |w: &ManagedWindow| w.monitor == monitor && usize::from(w.workspace) == i + 1;
+        self.monitors[monitor].workspaces[i].preset.is_some() || self.windows.values().any(holds)
     }
 
     pub fn workspace_layout_mode(&self, monitor: usize, workspace: u8) -> Option<LayoutMode> {

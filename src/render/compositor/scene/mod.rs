@@ -14,10 +14,12 @@ mod app_color;
 mod arrival;
 mod cache;
 mod capture_events;
+mod cut_off;
 #[cfg(test)]
 pub(crate) mod film;
 mod launch;
 mod others;
+mod overview;
 mod pace;
 mod planning;
 mod prepare;
@@ -29,6 +31,8 @@ mod tests;
 mod workspace;
 
 pub use cache::Occasion;
+pub use cut_off::CutOff;
+pub use overview::{Board, Held, Hit, Pane};
 
 use stage::SharedCompositorDevice;
 use std::collections::HashMap;
@@ -460,6 +464,8 @@ struct MonitorStage {
     monitor_id: u32,
     device_name: String,
     area: Rect,
+    /// What the overlay covers. Usually only the area.
+    place: Rect,
     /// The whole display, also what a bar covers.
     screen: Rect,
     scale: SnapshotScale,
@@ -498,6 +504,12 @@ struct MonitorStage {
 /// Persistent multi-monitor Hybrid GPU Compositor.
 pub struct HybridCompositor {
     stages: Vec<MonitorStage>,
+    /// The windows that one only sees a part of while nothing moves.
+    cut_offs: Vec<cut_off::Piece>,
+    carriers: Vec<cut_off::Carrier>,
+    /// All workspaces of each display, while the user looks at them.
+    views: Vec<overview::View>,
+    unseen_views: Option<overview::Unseen>,
     pool: GpuTexturePool,
     edge_fills: EdgeFills,
     app_colors: app_color::AppColors,
@@ -563,6 +575,10 @@ impl HybridCompositor {
         pool.set_cache_enabled(config.gpu_surface_cache);
         Ok(Self {
             stages,
+            cut_offs: Vec::new(),
+            carriers: Vec::new(),
+            views: Vec::new(),
+            unseen_views: None,
             pool,
             edge_fills: EdgeFills::default(),
             app_colors: app_color::AppColors::default(),
@@ -647,6 +663,8 @@ impl HybridCompositor {
                 stage.empty_at_ns = Some(0);
             }
         }
+        self.cut_offs.clear();
+        self.carriers.clear();
         self.pool.set_cache_enabled(config.gpu_surface_cache);
         if !config.gpu_surface_cache {
             self.warm_after_content_change_ns = None;
@@ -998,12 +1016,25 @@ impl HybridCompositor {
         let _ = unsafe { self.dev.dcomp.Commit() };
     }
 
+    /// Lets the overlay of each area cover the place next to it, as soon as nobody sees it.
+    pub fn cover(&mut self, places: &[(Rect, Rect)]) {
+        let mut changed = false;
+        for stage in &mut self.stages {
+            let place = places.iter().find(|(area, _)| *area == stage.area);
+            changed |= place.is_some_and(|&(_, place)| stage.cover(&self.dev, place));
+        }
+        if changed {
+            let _ = unsafe { self.dev.dcomp.Commit() };
+        }
+    }
+
     /// Fits the overlays to the displays. A bar that starts again changes the room for
     /// windows several times, so the device and the pictures of the windows stay if they
     /// can. Returns whether the device is a new one.
     pub fn rebuild(&mut self, displays: &[DisplayInfo]) -> Result<bool> {
         self.repaints.clear();
         self.cancel_and_hide();
+        self.drop_overview();
         let renew = !self.has_current_device() || self.renew_stages(displays).is_err();
         if renew {
             self.renew_device(displays)?;
@@ -1014,6 +1045,10 @@ impl HybridCompositor {
     fn renew_device(&mut self, displays: &[DisplayInfo]) -> Result<()> {
         // All that was made with the old one goes before it, see its `Drop`.
         self.stages.clear();
+        self.cut_offs.clear();
+        self.carriers.clear();
+        self.views.clear();
+        self.unseen_views = None;
         self.pool.clear();
         self.edge_fills.clear();
         self.frame_skins.clear();
