@@ -210,7 +210,9 @@ With **Left Win** down, the left mouse button moves a window and the right one r
 - **An invisible window** lies above everything until the button is up, like for the [edges](#dragging-the-edge-between-two-tiles). It keeps the arrows of the pointer, and no app below it reacts to the mouse.
 - **The window follows** on a thread of its own (`win32/load.rs`), with a new place every 4 ms at most. A busy app gets the next one only after the last, or it would fall behind more and more. On a display with another scale, the window changes its size. It stays at the edge until it can keep that size on the other side, or it would change back and forth.
 - **A tile that is resized** takes its neighbors along, in the same way as with its edge. At the edge of the display, its other side moves.
-- **A shortcut** ends the drag first. With **Win + number**, the window comes along to the other workspace.
+- **A shortcut** ends the drag first, and so does a command from a bar. With **Win + number**, the window comes along to the other workspace.
+- **It ends by itself** when the window closes, hides, minimizes or maximizes, with a pause or a reload, and when a password prompt or the lock screen takes the mouse. From then on, all clicks belong to the apps again.
+- **Windows of an administrator** stay where they are, unless MotionWM runs as administrator too.
 
 `drag_with_win = false` under `[input]` turns it off. There is no hook for the mouse then.
 
