@@ -328,6 +328,50 @@ impl Win32Backend {
         order.found
     }
 
+    /// Clears `WS_MAXIMIZE` before tiling so Windows removes the hidden maximized top frame
+    /// border instead of pulling it into view inside a tile. Never steals focus or reveals a
+    /// hidden window, and never blocks on a hung app.
+    fn unmaximize_for_tile(&self, fp: HandleFingerprint) -> bool {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongW, IsHungAppWindow, IsWindowVisible, SMTO_ABORTIFHUNG,
+            SMTO_BLOCK, SMTO_ERRORONEXIT, SW_SHOWNOACTIVATE, SendMessageTimeoutW, SetWindowLongW,
+            ShowWindow, ShowWindowAsync, WM_NULL, WS_MAXIMIZE,
+        };
+
+        if !self.is_window_maximized(fp.hwnd) {
+            return false;
+        }
+        let h = HWND(fp.hwnd as *mut _);
+        if !unsafe { IsWindowVisible(h) }.as_bool() {
+            let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
+            if style & WS_MAXIMIZE.0 != 0 {
+                unsafe { SetWindowLongW(h, GWL_STYLE, (style & !WS_MAXIMIZE.0) as i32) };
+            }
+            return true;
+        }
+        let responsive = fp.pid == std::process::id()
+            || (!unsafe { IsHungAppWindow(h) }.as_bool()
+                && unsafe {
+                    SendMessageTimeoutW(
+                        h,
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                        15,
+                        None,
+                    )
+                }
+                .0 != 0);
+        if responsive {
+            let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+        } else {
+            let _ = unsafe { ShowWindowAsync(h, SW_SHOWNOACTIVATE) };
+        }
+        true
+    }
+
     fn place_bounds(
         &mut self,
         fp: HandleFingerprint,
@@ -336,11 +380,16 @@ impl Win32Backend {
     ) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND};
         use windows::Win32::UI::WindowsAndMessaging::{
-            SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-            SetWindowPos,
+            SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE,
+            SWP_NOZORDER, SetWindowPos,
         };
 
         if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+
+        let unmaximized = !floating && self.unmaximize_for_tile(fp);
+        if unmaximized && !self.is_window_valid(fp) {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
 
@@ -348,6 +397,9 @@ impl Win32Backend {
         let adjusted = self.frame_insets(fp.hwnd).outer_rect(target_extended);
 
         let mut flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS;
+        if unmaximized {
+            flags |= SWP_FRAMECHANGED;
+        }
         // A fixed-size window owns its DPI conversion. Forcing its old physical
         // dimensions on every crossing can compound Windows' size adjustments.
         if floating && self.fixed_size(fp.hwnd) {
@@ -1397,5 +1449,101 @@ impl PlatformBackend for Win32Backend {
             )
         };
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindowVisible, MSG, PM_REMOVE,
+        PeekMessageW, TranslateMessage, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZE,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    fn pump() {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            let _ = unsafe { TranslateMessage(&msg) };
+            let _ = unsafe { DispatchMessageW(&msg) };
+        }
+    }
+
+    #[test]
+    fn tiling_clears_maximize_on_visible_and_hidden_windows_without_showing_hidden() {
+        let pid = std::process::id();
+        let mut backend = Win32Backend::new();
+
+        // Hidden window with WS_MAXIMIZE clears the style bit without becoming visible.
+        let hidden = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("motionwm-hidden-max"),
+                WS_OVERLAPPEDWINDOW | WS_MAXIMIZE,
+                30_000,
+                30_000,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let hidden_fp = HandleFingerprint {
+            hwnd: hidden.0 as isize,
+            pid,
+        };
+        assert!(backend.is_window_maximized(hidden_fp.hwnd));
+        assert!(!unsafe { IsWindowVisible(hidden) }.as_bool());
+        backend
+            .set_bounds(hidden_fp, Rect::new(30_100, 30_100, 400, 300))
+            .unwrap();
+        pump();
+        assert!(!backend.is_window_maximized(hidden_fp.hwnd));
+        assert!(!unsafe { IsWindowVisible(hidden) }.as_bool());
+        let _ = unsafe { DestroyWindow(hidden) };
+
+        // Visible maximized window is un-maximized when tiled, while floating preserves it.
+        let visible = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("motionwm-visible-max"),
+                WS_VISIBLE | WS_OVERLAPPEDWINDOW | WS_MAXIMIZE,
+                30_000,
+                30_000,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        pump();
+        let visible_fp = HandleFingerprint {
+            hwnd: visible.0 as isize,
+            pid,
+        };
+        assert!(backend.is_window_maximized(visible_fp.hwnd));
+        backend
+            .set_float_bounds(visible_fp, Rect::new(30_050, 30_050, 350, 250))
+            .unwrap();
+        pump();
+        assert!(
+            backend.is_window_maximized(visible_fp.hwnd),
+            "floating placement should not clear WS_MAXIMIZE"
+        );
+        backend
+            .set_bounds(visible_fp, Rect::new(30_120, 30_120, 420, 320))
+            .unwrap();
+        pump();
+        assert!(!backend.is_window_maximized(visible_fp.hwnd));
+        let _ = unsafe { DestroyWindow(visible) };
     }
 }
