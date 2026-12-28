@@ -4670,9 +4670,18 @@ mod strips {
         open(&mut ctrl, 1, 1, 1_000_000_000);
         open(&mut ctrl, 2, 0, 2_000_000_000);
         rest(&mut ctrl, 100_000);
-        // Two columns fit on the primary display. The app of the second one is too wide for
-        // that, and only shows it once it is there. The strip follows it to the right, and the
-        // portrait display begins where the first one goes.
+        // Two columns fit on the primary display. Window 1 already needs 1200 px, and window 2
+        // turns out to need 1800 px once placed there (1200 + 21 + 1800 > 2729). The strip follows
+        // window 2 to the right and clips window 1 as a picture instead of pushing it onto the
+        // portrait display.
+        ctrl.execute_command(
+            ManagerCommand::LearnMinimum {
+                window: WindowId(1),
+                size: (1200, 300),
+            },
+            150_000_000_000,
+        )
+        .unwrap();
         ctrl.backend_mut().minimums.insert(2, (1800, 300));
         let send = ManagerCommand::SendToWorkspace {
             monitor: Some(1),

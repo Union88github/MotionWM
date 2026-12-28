@@ -460,12 +460,13 @@ impl AuthoritativeWorkspace {
                 .min(space)
                 .max(1);
             let length = (wanted as i32 - gap).max(needed).min(space).max(1);
-            entries.push((tiles, length, needed, width.share.is_none() && !width.fills));
+            entries.push((tiles, length, needed, !width.fills));
         }
 
-        // When all columns are intended to fit on one display (sum of shares <= 100%) but one or
-        // more grew past their share for an app's minimum size, borrow the excess from sibling
-        // columns that still have slack above their own minimum size and no explicit user width.
+        // When all columns are intended to fit on one display (sum of shares <= 100%, including
+        // columns explicitly cycled to 50% via column --width) but one or more grew past their
+        // share for an app's minimum size, borrow the excess from sibling columns that still have
+        // slack above their own minimum size.
         let total_gaps = gap * entries.len().saturating_sub(1) as i32;
         let total_len: i32 = entries.iter().map(|e| e.1).sum::<i32>() + total_gaps;
         if entries.len() > 1 && total_share <= u32::from(WHOLE) && total_len > space {
