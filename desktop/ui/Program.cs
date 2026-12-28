@@ -88,7 +88,7 @@ namespace MotionWM.Desktop
 
         // Limit the form editor to sections we can safely locate and patch.
         // Quoted shortcuts under [bindings] and [modes.*] are unrelated.
-        static readonly Regex FormSection = new Regex(@"^\[\s*(layout|gaps|appearance|input|motion)\s*\]");
+        static readonly Regex FormSection = new Regex(@"^\[\s*(layout|gaps|appearance|input|motion|updates)\s*\]");
         // A style has a table of shortcuts, [niri.bindings]. Written in another way, they stay hidden from the forms.
         static readonly Regex StyleSection = new Regex(@"^\[\s*(hyprland|niri)\s*\]");
         static readonly Regex SimpleKey = new Regex(@"^[\w-]+\s*=");
@@ -110,7 +110,7 @@ namespace MotionWM.Desktop
                         style = StyleSection.IsMatch(header);
                     }
                     else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
-                    else if (checkKeys && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|bindings|hyprland|niri)\s*=")) return false;
+                    else if (checkKeys && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|updates|bindings|hyprland|niri)\s*=")) return false;
                 }
                 return true;
             }

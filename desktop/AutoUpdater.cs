@@ -454,6 +454,7 @@ static class AutoUpdater
     {
         if (String.IsNullOrEmpty(configPath)) return true;
         bool result = true;
+        bool topLevel = true;
         bool inUpdates = false;
         try
         {
@@ -464,6 +465,7 @@ static class AutoUpdater
                 if (line.Length == 0) continue;
                 if (line[0] == '[')
                 {
+                    topLevel = false;
                     int close = line.IndexOf(']');
                     if (close != line.Length - 1)
                     {
@@ -474,14 +476,33 @@ static class AutoUpdater
                     inUpdates = String.Equals(inner, "updates", StringComparison.OrdinalIgnoreCase);
                     continue;
                 }
-                if (!inUpdates) continue;
                 int equals = FindUnquoted(line, '=');
                 if (equals < 0) continue;
-                string key = Unquote(line.Substring(0, equals).Trim());
-                if (!String.Equals(key, "check_on_startup", StringComparison.OrdinalIgnoreCase)) continue;
+                string rawKey = line.Substring(0, equals).Trim();
                 string value = line.Substring(equals + 1).Trim();
-                if (String.Equals(value, "false", StringComparison.OrdinalIgnoreCase)) result = false;
-                else if (String.Equals(value, "true", StringComparison.OrdinalIgnoreCase)) result = true;
+                if (inUpdates)
+                {
+                    string key = Unquote(rawKey);
+                    if (String.Equals(key, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                        TryParseTomlBool(value, ref result);
+                }
+                else if (topLevel)
+                {
+                    int dot = FindUnquoted(rawKey, '.');
+                    if (dot >= 0)
+                    {
+                        string prefix = Unquote(rawKey.Substring(0, dot).Trim());
+                        string suffix = Unquote(rawKey.Substring(dot + 1).Trim());
+                        if (String.Equals(prefix, "updates", StringComparison.OrdinalIgnoreCase) &&
+                            String.Equals(suffix, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                            TryParseTomlBool(value, ref result);
+                    }
+                    else if (String.Equals(Unquote(rawKey), "updates", StringComparison.OrdinalIgnoreCase) &&
+                        value.Length >= 2 && value[0] == '{' && value[value.Length - 1] == '}')
+                    {
+                        ParseUpdatesInlineTable(value.Substring(1, value.Length - 2), ref result);
+                    }
+                }
             }
         }
         catch (Exception)
@@ -489,6 +510,53 @@ static class AutoUpdater
             return true;
         }
         return result;
+    }
+
+    static void TryParseTomlBool(string value, ref bool result)
+    {
+        if (String.Equals(value, "false", StringComparison.OrdinalIgnoreCase)) result = false;
+        else if (String.Equals(value, "true", StringComparison.OrdinalIgnoreCase)) result = true;
+    }
+
+    static void ParseUpdatesInlineTable(string body, ref bool result)
+    {
+        int start = 0;
+        char quote = '\0';
+        int depth = 0;
+        for (int i = 0; i <= body.Length; ++i)
+        {
+            bool atEnd = i == body.Length;
+            char c = atEnd ? ',' : body[i];
+            if (!atEnd)
+            {
+                if (quote == '\0')
+                {
+                    if (c == '"' || c == '\'') quote = c;
+                    else if (c == '{' || c == '[') ++depth;
+                    else if ((c == '}' || c == ']') && depth > 0) --depth;
+                }
+                else if (quote == '"')
+                {
+                    if (c == '\\') { ++i; continue; }
+                    if (c == '"') quote = '\0';
+                }
+                else
+                {
+                    if (c == '\'') quote = '\0';
+                }
+            }
+            if (atEnd || (c == ',' && quote == '\0' && depth == 0))
+            {
+                string entry = body.Substring(start, i - start).Trim();
+                start = i + 1;
+                if (entry.Length == 0) continue;
+                int eq = FindUnquoted(entry, '=');
+                if (eq < 0) continue;
+                string key = Unquote(entry.Substring(0, eq).Trim());
+                if (String.Equals(key, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                    TryParseTomlBool(entry.Substring(eq + 1).Trim(), ref result);
+            }
+        }
     }
 
     static string StripComment(string line)

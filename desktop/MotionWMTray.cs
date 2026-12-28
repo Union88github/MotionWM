@@ -37,12 +37,16 @@ sealed class MotionWMTray : ApplicationContext
     readonly MenuItem checkUpdates = new MenuItem("Check for updates");
     readonly System.Windows.Forms.Timer rest = new System.Windows.Forms.Timer { Interval = 10000 };
     CancellationTokenSource updateCts = new CancellationTokenSource();
+    SynchronizationContext uiContext;
     WincastShortcut shortcut;
     RegisteredWaitHandle resume, leave;
     Task session;
     UpdateInfo availableUpdate;
     UpdateOp updateOp = UpdateOp.Idle;
+    Process activeInstaller;
+    string activeInstallerTempDir;
     bool exiting;
+    bool disposed;
     bool updateBalloonShown;
 
     const string StartSignal = @"Local\MotionWMTray.Start", ExitSignal = @"Local\MotionWMTray.Exit";
@@ -134,7 +138,7 @@ sealed class MotionWMTray : ApplicationContext
         });
         menu.MenuItems.Add("Edit config", EditConfig);
         installUpdate.Visible = false;
-        installUpdate.Click += delegate { InstallAvailableUpdate(); };
+        installUpdate.Click += delegate { InstallUpdate(availableUpdate); };
         checkUpdates.Click += delegate { CheckForUpdates(true); };
         menu.MenuItems.Add(installUpdate);
         menu.MenuItems.Add(checkUpdates);
@@ -153,10 +157,10 @@ sealed class MotionWMTray : ApplicationContext
         tray.ContextMenu = menu;
         tray.BalloonTipClicked += delegate
         {
-            if (updateBalloonShown && availableUpdate != null && updateOp == UpdateOp.Idle && !exiting)
+            if (updateBalloonShown && availableUpdate != null && updateOp == UpdateOp.Idle && !IsInstallerAlive() && !exiting)
             {
                 updateBalloonShown = false;
-                InstallAvailableUpdate();
+                InstallUpdate(availableUpdate);
             }
         };
         EventHandler ready = null;
@@ -164,6 +168,7 @@ sealed class MotionWMTray : ApplicationContext
         {
             Application.Idle -= ready;
             var ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            uiContext = ui;
             resume = ThreadPool.RegisterWaitForSingleObject(start,
                 delegate { ui.Post(delegate { StartSession(); }, null); }, null, Timeout.Infinite, false);
             leave = ThreadPool.RegisterWaitForSingleObject(exit,
@@ -252,9 +257,17 @@ sealed class MotionWMTray : ApplicationContext
         return (autoInstall ? "Install update " : "Download update ") + update.Tag;
     }
 
+    bool IsInstallerAlive()
+    {
+        if (activeInstaller == null) return false;
+        try { return !activeInstaller.HasExited; }
+        catch (Exception) { return false; }
+    }
+
     void RefreshUpdateMenu()
     {
-        bool busy = exiting || updateOp != UpdateOp.Idle;
+        bool installerRunning = IsInstallerAlive();
+        bool busy = exiting || updateOp != UpdateOp.Idle || installerRunning;
         checkUpdates.Enabled = !busy;
         checkUpdates.Text = updateOp == UpdateOp.Checking ? "Checking for updates..." : "Check for updates";
         installUpdate.Visible = availableUpdate != null;
@@ -266,7 +279,7 @@ sealed class MotionWMTray : ApplicationContext
         }
         if (updateOp == UpdateOp.Downloading)
             installUpdate.Text = "Downloading " + availableUpdate.Tag + "...";
-        else if (updateOp == UpdateOp.Launching)
+        else if (updateOp == UpdateOp.Launching || installerRunning)
             installUpdate.Text = "Starting installer...";
         else
             installUpdate.Text = UpdateInstallLabel(availableUpdate);
@@ -274,7 +287,7 @@ sealed class MotionWMTray : ApplicationContext
 
     async void CheckForUpdates(bool manual)
     {
-        if (exiting || updateOp != UpdateOp.Idle) return;
+        if (exiting || updateOp != UpdateOp.Idle || IsInstallerAlive()) return;
         CancellationToken token = updateCts.Token;
         updateOp = UpdateOp.Checking;
         RefreshUpdateMenu();
@@ -299,23 +312,24 @@ sealed class MotionWMTray : ApplicationContext
         if (exiting || token.IsCancellationRequested || result == null) return;
         if (result.Status == UpdateCheckStatus.UpdateAvailable && result.Update != null)
         {
-            availableUpdate = result.Update;
+            UpdateInfo offered = result.Update;
+            availableUpdate = offered;
             RefreshUpdateMenu();
-            bool autoInstall = AutoUpdater.CanAutoInstall(Application.StartupPath, result.Update);
+            bool autoInstall = AutoUpdater.CanAutoInstall(Application.StartupPath, offered);
             if (!manual)
             {
-                ShowBalloon(5000, "MotionWM " + result.Update.Tag + " is available",
+                ShowBalloon(5000, "MotionWM " + offered.Tag + " is available",
                     autoInstall ? "Click here or choose Install update in the tray menu." : "Click here to open the release page.",
                     ToolTipIcon.Info, true);
             }
             else
             {
                 DialogResult answer = MessageBox.Show(
-                    "MotionWM " + result.Update.Tag + " is available.\n\n" +
+                    "MotionWM " + offered.Tag + " is available.\n\n" +
                     (autoInstall ? "Download, verify, and install it now?" : "Open the release page on GitHub?"),
                     "MotionWM Update", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if (answer == DialogResult.Yes && !exiting && updateOp == UpdateOp.Idle)
-                    InstallAvailableUpdate();
+                if (answer == DialogResult.Yes && !exiting && updateOp == UpdateOp.Idle && !IsInstallerAlive())
+                    InstallUpdate(offered);
             }
         }
         else if (result.Status == UpdateCheckStatus.UpToDate)
@@ -334,10 +348,9 @@ sealed class MotionWMTray : ApplicationContext
         }
     }
 
-    async void InstallAvailableUpdate()
+    async void InstallUpdate(UpdateInfo target)
     {
-        if (exiting || updateOp != UpdateOp.Idle || availableUpdate == null) return;
-        UpdateInfo target = availableUpdate;
+        if (exiting || updateOp != UpdateOp.Idle || IsInstallerAlive() || target == null) return;
         updateBalloonShown = false;
         if (!AutoUpdater.CanAutoInstall(Application.StartupPath, target))
         {
@@ -362,7 +375,6 @@ sealed class MotionWMTray : ApplicationContext
         RefreshUpdateMenu();
         CancellationToken token = updateCts.Token;
         VerifiedInstaller verified = null;
-        string tempDir = null;
         bool launched = false;
         try
         {
@@ -378,22 +390,7 @@ sealed class MotionWMTray : ApplicationContext
             RefreshUpdateMenu();
             Process setup = AutoUpdater.LaunchInstaller(verified);
             launched = true;
-            tempDir = verified.TempDirectory;
-            int exitCode;
-            try
-            {
-                exitCode = await WaitForInstallerAsync(setup, token);
-            }
-            finally
-            {
-                setup.Dispose();
-            }
-            if (!exiting && exitCode != 0)
-            {
-                if (!String.IsNullOrEmpty(tempDir)) AutoUpdater.TryDeleteDirectory(tempDir);
-                ShowBalloon(5000, "Update failed", "The installer exited with code " + exitCode + ".",
-                    ToolTipIcon.Error, false);
-            }
+            TrackActiveInstaller(setup, verified.TempDirectory);
         }
         catch (OperationCanceledException)
         {
@@ -420,33 +417,54 @@ sealed class MotionWMTray : ApplicationContext
         }
     }
 
-    static async Task<int> WaitForInstallerAsync(Process setup, CancellationToken token)
+    void TrackActiveInstaller(Process setup, string tempDir)
     {
-        var completion = new TaskCompletionSource<int>();
-        if (setup == null)
-        {
-            completion.TrySetResult(-1);
-            return await completion.Task;
-        }
+        activeInstaller = setup;
+        activeInstallerTempDir = tempDir;
+        SynchronizationContext context = uiContext ?? SynchronizationContext.Current;
+        SendOrPostCallback notify = delegate { OnActiveInstallerExited(setup); };
         EventHandler onExited = delegate
         {
-            int code = -1;
-            try { code = setup.ExitCode; }
-            catch (Exception) { }
-            completion.TrySetResult(code);
+            if (context != null)
+            {
+                try { context.Post(notify, null); }
+                catch (Exception) { }
+            }
         };
         try
         {
             setup.EnableRaisingEvents = true;
             setup.Exited += onExited;
-            if (setup.HasExited) onExited(setup, EventArgs.Empty);
-            using (token.Register(delegate { completion.TrySetCanceled(); }))
-                return await completion.Task;
+            if (setup.HasExited)
+            {
+                if (context != null) context.Post(notify, null);
+                else OnActiveInstallerExited(setup);
+            }
         }
-        finally
+        catch (Exception)
         {
-            try { setup.Exited -= onExited; }
-            catch (Exception) { }
+            if (context != null) context.Post(notify, null);
+            else OnActiveInstallerExited(setup);
+        }
+    }
+
+    void OnActiveInstallerExited(Process setup)
+    {
+        if (disposed || activeInstaller != setup) return;
+        int exitCode = -1;
+        try { exitCode = setup.ExitCode; }
+        catch (Exception) { }
+        string tempDir = activeInstallerTempDir;
+        activeInstaller = null;
+        activeInstallerTempDir = null;
+        try { setup.Dispose(); }
+        catch (Exception) { }
+        RefreshUpdateMenu();
+        if (!exiting && exitCode != 0)
+        {
+            if (!String.IsNullOrEmpty(tempDir)) AutoUpdater.TryDeleteDirectory(tempDir);
+            ShowBalloon(5000, "Update failed", "The installer exited with code " + exitCode + ".",
+                ToolTipIcon.Error, false);
         }
     }
 
@@ -734,9 +752,17 @@ sealed class MotionWMTray : ApplicationContext
     {
         if (disposing)
         {
+            disposed = true;
             CancelUpdates();
             try { updateCts.Dispose(); }
             catch (Exception) { }
+            if (activeInstaller != null)
+            {
+                try { activeInstaller.Dispose(); }
+                catch (Exception) { }
+                activeInstaller = null;
+            }
+            activeInstallerTempDir = null;
             if (resume != null) resume.Unregister(null);
             if (leave != null) leave.Unregister(null);
             if (shortcut != null) shortcut.Dispose();

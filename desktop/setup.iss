@@ -77,6 +77,11 @@ var
   Code, I: Integer;
 begin
   Result := '';
+  if InUse('MotionWMSettings.exe') then
+  begin
+    Result := 'Close the MotionWM settings window, then try again.';
+    exit;
+  end;
   if InUse('MotionWMTray.exe') and CanExit then
     Exec(ExpandConstant('{app}\MotionWMTray.exe'), '--exit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   for I := 1 to 20 do

@@ -68,6 +68,10 @@ static class SettingsSmoke
             !new Document("[niri]\nbindings = { \"Win+O\" = \"close\" }").CanEdit &&
             !new Document("[hyprland]\nbindings.\"Win+O\" = \"close\"").CanEdit &&
             !new Document("bindings = { \"Win+O\" = \"close\" }").CanEdit &&
+            !new Document("[updates]\n\"check_on_startup\" = false").CanEdit &&
+            !new Document("updates.check_on_startup = false").CanEdit &&
+            !new Document("updates = { check_on_startup = false }").CanEdit &&
+            new Document("[updates]\ncheck_on_startup = false").CanEdit &&
             new Document("[niri]\n[niri.bindings]\n\"Win+O\" = \"close\"").CanEdit &&
             new Document("[bindings]\n'Alt+T' = 'launch wt'").CanEdit, "guard unsupported TOML keys");
         var escaped = new Document("[input]\nbare_win_message = \"a\\\\b\\\"c\\u0021\"");

@@ -397,6 +397,23 @@ static class UpdaterTests
         Check(!AutoUpdater.ReadCheckOnStartup(path), "read quoted updates section");
         path = ConfigFile(root, "crlf-config.toml", "[updates]\r\ncheck_on_startup = false\r\n");
         Check(!AutoUpdater.ReadCheckOnStartup(path), "read CRLF config file");
+
+        path = ConfigFile(root, "dotted-false.toml", "updates.check_on_startup = false\n[layout]\nsmart_gaps = true\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read top-level dotted updates.check_on_startup = false");
+        path = ConfigFile(root, "dotted-true.toml", "updates.check_on_startup = true\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "read top-level dotted updates.check_on_startup = true");
+        path = ConfigFile(root, "dotted-quoted.toml", "\"updates\".'check_on_startup' = false # off\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read quoted top-level dotted updates key with comment");
+        path = ConfigFile(root, "dotted-in-section.toml", "[layout]\nupdates.check_on_startup = false\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "ignore dotted updates key inside another section");
+        path = ConfigFile(root, "inline-false.toml", "updates = { check_on_startup = false }\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read top-level inline table updates = { check_on_startup = false }");
+        path = ConfigFile(root, "inline-multi.toml", "updates = { note = \"a,b=c\", \"check_on_startup\" = false }\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read inline table with quoted comma and quoted key");
+        path = ConfigFile(root, "inline-true.toml", "updates = { check_on_startup = true }\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "read top-level inline table updates = { check_on_startup = true }");
+        path = ConfigFile(root, "inline-in-section.toml", "[layout]\nupdates = { check_on_startup = false }\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "ignore inline updates table inside another section");
     }
 
     static void InstallCopyTests(string root)
