@@ -373,6 +373,9 @@ impl LiveSession {
             // Without Explorer, no window can be hidden like that.
             if shell != 0 {
                 self.controller.check_hidden(now_ms);
+                if self.taskbar.is_hidden() {
+                    self.taskbar.rehide_all();
+                }
             }
             let until_ms = changed_ms.saturating_add(BAR_RETURNS_MS);
             if now_ms < until_ms {
@@ -433,16 +436,42 @@ impl LiveSession {
         }
     }
 
+    /// Hides or restores the Windows taskbar and refreshes display work areas immediately.
+    pub(super) fn set_taskbar_hidden(&mut self, hide: bool, now_ns: u64) {
+        let changed = if hide {
+            self.taskbar.hide(None)
+        } else {
+            self.taskbar.restore()
+        };
+        if !changed {
+            return;
+        }
+        let now_ms = now_ns / 1_000_000;
+        self.desktop.taskbar_changed_until_ms = Some(now_ms.saturating_add(1500));
+        if let Ok(report) = inspect_displays(self.config.gap_config()) {
+            self.follow_displays(report.displays, now_ns);
+        }
+        self.desktop.refresh_at = Some(now_ms.saturating_add(150));
+    }
+
     /// Brings the windows, the overlays and the bars in line with the displays.
     pub(super) fn follow_displays(&mut self, displays: Vec<DisplayInfo>, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
-        let bar_left = self.bars.server.as_ref().and_then(|s| s.last_client_left());
-        let bar_left_ms =
-            bar_left.map(|at| at.saturating_duration_since(self.origin).as_millis() as u64);
-        let bar_returns = self.desktop.bar_returns_by(&displays, bar_left_ms, now_ms);
-        if bar_returns.is_some() {
-            self.desktop.refresh_at = bar_returns;
-            return;
+        let ignore_bar_wait = self
+            .desktop
+            .taskbar_changed_until_ms
+            .is_some_and(|until| now_ms < until);
+        if ignore_bar_wait {
+            self.desktop.free_since_ms = None;
+        } else {
+            let bar_left = self.bars.server.as_ref().and_then(|s| s.last_client_left());
+            let bar_left_ms =
+                bar_left.map(|at| at.saturating_duration_since(self.origin).as_millis() as u64);
+            let bar_returns = self.desktop.bar_returns_by(&displays, bar_left_ms, now_ms);
+            if bar_returns.is_some() {
+                self.desktop.refresh_at = bar_returns;
+                return;
+            }
         }
         if displays == self.desktop.displays && !self.desktop.placement_pending {
             if !self.renderer.is_current(&self.config) {
@@ -535,6 +564,9 @@ impl LiveSession {
             self.end_overview();
             self.end_drags(now_ns);
             self.desktop.supersede_reload();
+            if previous.appearance.hide_taskbar != self.config.appearance.hide_taskbar {
+                self.set_taskbar_hidden(self.config.appearance.hide_taskbar, now_ns);
+            }
             if !self.config.appearance.hover_highlight {
                 self.focus.hover.clear();
                 self.focus.hover_dirty = false;
@@ -687,6 +719,10 @@ impl LiveSession {
             IpcRequest::TogglePause => {
                 self.execute_and_animate(ManagerCommand::TogglePause, now_ns);
                 IpcResponse::ok(format!("paused={}", self.controller.model().is_paused()))
+            }
+            IpcRequest::ToggleTaskbar => {
+                self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns);
+                IpcResponse::ok(format!("taskbar_hidden={}", self.taskbar.is_hidden()))
             }
             IpcRequest::Reload | IpcRequest::ReloadChecked { .. } => {
                 match reload_config(self.config_path.as_deref(), req) {

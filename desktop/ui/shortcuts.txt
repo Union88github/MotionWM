@@ -49,6 +49,7 @@ both | Alt+T | toggle-floating | Float or tile the window
 both | Alt+Shift+F | toggle-fullscreen | Full screen, and back
 both | Alt+Shift+E | mode resize | Resize with the arrow keys
 both | Alt+P | wm-toggle-pause | Pause or resume tiling
+both | Alt+Shift+B | toggle-taskbar | Show or hide the taskbar
 both | Alt+Shift+R | wm-redraw | Put all windows in their places again
 both | Alt+Shift+O | wm-reload-config | Read the configuration again
 niri | Win+H | focus --direction left | The window on the left, second shortcut

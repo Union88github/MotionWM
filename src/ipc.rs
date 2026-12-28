@@ -21,6 +21,7 @@ pub enum IpcRequest {
         sha256: String,
     },
     TogglePause,
+    ToggleTaskbar,
     Stop,
     Recover,
 }

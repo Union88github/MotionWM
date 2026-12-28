@@ -77,6 +77,7 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Win</kbd> + mouse wheel | Scroll along the columns |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>W</kbd> | Give a scrolling column another width |
 | <kbd>Alt</kbd> + <kbd>P</kbd> | Pause or resume tiling |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>B</kbd> | Show or hide the Windows taskbar |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Q</kbd> | Stop tiling and restore all windows |
 
 <kbd>Alt</kbd> + <kbd>Tab</kbd> follows the app you pick to its workspace. <kbd>Win</kbd> + <kbd>V</kbd>, <kbd>Win</kbd> + <kbd>Tab</kbd> and other Windows shortcuts stay as they are.

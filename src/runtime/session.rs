@@ -23,6 +23,25 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         println!("Windows has its animations switched off, so nothing moves here either.");
     }
 
+    let session_path = config_path
+        .as_ref()
+        .map(|p| p.with_extension("session.json"))
+        .unwrap_or_else(|| RecoveryJournal::default_journal_path().with_file_name("session.json"));
+    let journal = RecoveryJournal::with_file(RecoveryJournal::default_journal_path());
+    let mut backend = Win32Backend::new();
+    let mut taskbar = crate::win32::taskbar::TaskbarGuard::new(journal.clone());
+    // Discovery excludes cloaked windows left behind by a crashed process.
+    // Apply or restore taskbar state before inspecting displays so rcWork is accurate on frame 0.
+    if config.appearance.hide_taskbar {
+        let inherited = journal.taskbar_recovery();
+        journal.restore_windows_only(&mut backend);
+        backend.restore_left_styles(crate::win32::WindowOrder::now().all());
+        taskbar.hide(inherited);
+    } else {
+        journal.restore_all(&mut backend);
+        backend.restore_left_styles(crate::win32::WindowOrder::now().all());
+    }
+
     let display_report =
         inspect_displays(config.gap_config()).map_err(|e| format!("display inspection: {e}"))?;
     let primary_idx = display_report
@@ -33,15 +52,6 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     let model =
         desktop_model(&display_report.displays, &config).ok_or("No usable display geometry")?;
     let mut disconnected = Disconnected::default();
-    let session_path = config_path
-        .as_ref()
-        .map(|p| p.with_extension("session.json"))
-        .unwrap_or_else(|| RecoveryJournal::default_journal_path().with_file_name("session.json"));
-    let journal = RecoveryJournal::with_file(RecoveryJournal::default_journal_path());
-    let mut backend = Win32Backend::new();
-    // Discovery excludes cloaked windows left behind by a crashed process.
-    journal.restore_all(&mut backend);
-    backend.restore_left_styles(crate::win32::WindowOrder::now().all());
     let mut controller = Controller::new(model, backend, journal.clone());
     controller.set_motion(config.motion);
 
@@ -130,6 +140,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
             shell: Win32Backend::shell_window(),
             ..Default::default()
         },
+        taskbar,
         windows,
         pacer,
         renderer,
@@ -151,6 +162,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         ticks: tick_rx,
     };
     if let Err(err) = session.begin(initial, restored || !routed.is_empty()) {
+        session.taskbar.restore();
         session.controller.recover_windows();
         session.bars.stop();
         return Err(format!("initial placement failed: {err}"));
@@ -342,6 +354,7 @@ impl LiveSession {
         .with_detached(&self.desktop.disconnected);
         let unrestored_styles = self.controller.backend_mut().restore_styles();
         self.renderer.show_cut_offs(&[], &[]);
+        self.taskbar.restore();
         let report = self.controller.emergency_stop_and_restore();
         self.bring_back();
         if let Err(err) = saved.save(session_path) {

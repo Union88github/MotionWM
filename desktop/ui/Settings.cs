@@ -275,6 +275,7 @@ namespace MotionWM.Desktop
                     Toggle("appearance", "rounded_corners", "Rounded corners", true);
                     Toggle("appearance", "hover_highlight", "Highlight the tile under the pointer", true);
                     Toggle("appearance", "hide_title_bars", "Hide title bars", false);
+                    Toggle("appearance", "hide_taskbar", "Hide Windows taskbar", false);
                     break;
                 case 2:
                     Toggle("motion", "enabled", "Animate windows", true);

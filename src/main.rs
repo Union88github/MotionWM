@@ -53,6 +53,7 @@ fn main() -> ExitCode {
             }
         },
         Some("pause") => cmd_ipc(IpcRequest::TogglePause),
+        Some("taskbar") => cmd_ipc(IpcRequest::ToggleTaskbar),
         Some("stop") => cmd_stop(),
         Some("recover") => match &args[1..] {
             [] => cmd_recover(false),
@@ -87,6 +88,7 @@ Usage: motionwm <command>
   status                              Show whether a session runs, and its state
   reload                              Read the configuration file again
   pause                               Pause or resume tiling
+  taskbar                             Show or hide the Windows taskbar
   stop                                Stop tiling and bring all windows back
   recover [--unless-running]          Show windows that a crashed session left hidden
   explain [<window handle>]           Show the rule and the place of the focused window
@@ -381,12 +383,13 @@ fn cmd_recover(unless_running: bool) -> ExitCode {
             changed = backend.restore_styles();
         }
         println!(
-            "Recovery complete ({}): attempted={}, restored={}, skipped_stale={}, failed={}, unrestored_styles={changed}",
+            "Recovery complete ({}): attempted={}, restored={}, skipped_stale={}, failed={}, taskbar_restored={}, unrestored_styles={changed}",
             path.display(),
             report.attempted,
             report.restored,
             report.skipped_stale,
-            report.failed
+            report.failed,
+            report.taskbar_restored
         );
         if changed > 0 {
             eprintln!(

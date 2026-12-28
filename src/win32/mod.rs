@@ -27,6 +27,8 @@ mod previews;
 mod rights;
 #[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+pub(crate) mod taskbar;
 
 use std::fmt;
 
@@ -157,6 +159,13 @@ pub trait PlatformBackend {
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError>;
     fn restore_visibility(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
         self.set_cloaked(fp, false)
+    }
+    /// Restores the Windows taskbar after a session or crash left it hidden.
+    fn restore_taskbar(
+        &mut self,
+        _record: crate::recovery::TaskbarRecovery,
+    ) -> Result<(), PlatformError> {
+        Ok(())
     }
     /// Puts windows this manager has cloaked above all others, where they can paint.
     /// Returns the ones that moved, from top to bottom in their old order.
@@ -1078,6 +1087,13 @@ impl PlatformBackend for Win32Backend {
         // Nothing moves on screen, so every window gets its own time.
         self.waited = None;
         self.set_cloaked(fp, false)
+    }
+
+    fn restore_taskbar(
+        &mut self,
+        record: crate::recovery::TaskbarRecovery,
+    ) -> Result<(), PlatformError> {
+        taskbar::restore_taskbar(record)
     }
 
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError> {

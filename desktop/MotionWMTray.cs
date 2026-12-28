@@ -30,6 +30,7 @@ sealed class MotionWMTray : ApplicationContext
     readonly ContextMenu menu = new ContextMenu();
     readonly MenuItem tiling = new MenuItem();
     readonly MenuItem pause = new MenuItem("Pause / Resume");
+    readonly MenuItem taskbar = new MenuItem("Toggle taskbar");
     readonly MenuItem reload = new MenuItem("Reload config");
     readonly System.Windows.Forms.Timer rest = new System.Windows.Forms.Timer { Interval = 10000 };
     WincastShortcut shortcut;
@@ -114,8 +115,9 @@ sealed class MotionWMTray : ApplicationContext
         rest.Tick += delegate { GiveMemoryBack(); };
         tiling.Click += delegate { if (session == null) StartSession(); else StopSession(false); };
         pause.Click += delegate { Command("pause"); };
+        taskbar.Click += delegate { Command("taskbar"); };
         reload.Click += delegate { Command("reload"); };
-        menu.MenuItems.AddRange(new[] { tiling, pause, reload });
+        menu.MenuItems.AddRange(new[] { tiling, pause, taskbar, reload });
         menu.MenuItems.Add("Settings...", delegate {
             try {
                 Process.Start(Path.Combine(Application.StartupPath, "MotionWMSettings.exe"), "--config \"" + Config + "\"");
@@ -163,7 +165,7 @@ sealed class MotionWMTray : ApplicationContext
         }
         tiling.Text = "Stop tiling";
         tray.Text = "MotionWM";
-        pause.Enabled = reload.Enabled = true;
+        pause.Enabled = taskbar.Enabled = reload.Enabled = true;
         rest.Start();
         session = RunEngine("session --opt-in --config \"" + Config + "\"");
         string failure = null;
@@ -188,7 +190,7 @@ sealed class MotionWMTray : ApplicationContext
 
         tiling.Text = "Start tiling";
         tiling.Enabled = true;
-        pause.Enabled = reload.Enabled = false;
+        pause.Enabled = taskbar.Enabled = reload.Enabled = false;
         tray.Text = "MotionWM - tiling stopped";
         try { shortcut = new WincastShortcut(); }
         catch (Exception ex) { tray.ShowBalloonTip(5000, "Wincast shortcut unavailable", ex.Message, ToolTipIcon.Error); }

@@ -267,6 +267,10 @@ fn compat_command_parser_covers_bar_actions() {
         parse_compat_command(&["toggle-overview"]),
         Some(CompatCommand::ToggleOverview)
     );
+    assert_eq!(
+        parse_compat_command(&["toggle-taskbar"]),
+        Some(CompatCommand::ToggleTaskbar)
+    );
     assert_eq!(parse_compat_command(&["unknown"]), None);
 }
 
