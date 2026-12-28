@@ -440,28 +440,83 @@ impl AuthoritativeWorkspace {
                 SplitAxis::Vertical => height,
             })
         };
-        let mut start = 0;
-        let mut place = |tiles: Range<usize>| {
+        let mut total_share: u32 = 0;
+        let mut entries: Vec<(Range<usize>, i32, i32, bool)> = Vec::with_capacity(columns.len());
+        for tiles in columns {
             let width = self.equal_tiles[tiles.start].width;
             let share = if is_alone {
                 WHOLE
             } else {
                 width.share_or(self.strip.share)
             };
+            total_share += u32::from(share);
             // Rounded down, so columns that fill the display together never need more.
             let wanted = i64::from(space + gap) * i64::from(share) / i64::from(WHOLE);
-            let needed = self.equal_tiles[tiles.clone()].iter().filter_map(least);
-            let length = (wanted as i32 - gap).max(needed.max().unwrap_or(1));
-            let length = length.min(space).max(1);
-            let column = Column {
-                tiles,
-                start,
-                length,
-            };
-            start += length + gap;
-            column
-        };
-        columns.into_iter().map(&mut place).collect()
+            let needed = self.equal_tiles[tiles.clone()]
+                .iter()
+                .filter_map(least)
+                .max()
+                .unwrap_or(1)
+                .min(space)
+                .max(1);
+            let length = (wanted as i32 - gap).max(needed).min(space).max(1);
+            entries.push((tiles, length, needed, !width.fills));
+        }
+
+        // When all columns are intended to fit on one display (sum of shares <= 100%, including
+        // columns explicitly cycled to 50% via column --width) but one or more grew past their
+        // share for an app's minimum size, borrow the excess from sibling columns that still have
+        // slack above their own minimum size.
+        let total_gaps = gap * entries.len().saturating_sub(1) as i32;
+        let total_len: i32 = entries.iter().map(|e| e.1).sum::<i32>() + total_gaps;
+        if entries.len() > 1 && total_share <= u32::from(WHOLE) && total_len > space {
+            let mut overflow = total_len - space;
+            let min_floor =
+                (i64::from(space + gap) * i64::from(NARROWEST) / i64::from(WHOLE)) as i32 - gap;
+            let total_slack: i32 = entries
+                .iter()
+                .filter(|e| e.3)
+                .map(|e| (e.1 - e.2.max(min_floor).max(1)).max(0))
+                .sum();
+            if total_slack >= overflow && total_slack > 0 {
+                let mut remaining_slack = total_slack;
+                for entry in &mut entries {
+                    if !entry.3 || overflow == 0 {
+                        continue;
+                    }
+                    let floor = entry.2.max(min_floor).max(1);
+                    let slack = (entry.1 - floor).max(0);
+                    if slack == 0 {
+                        continue;
+                    }
+                    let take = if slack >= remaining_slack {
+                        overflow
+                    } else {
+                        ((i64::from(overflow) * i64::from(slack)) / i64::from(remaining_slack))
+                            as i32
+                    }
+                    .min(slack)
+                    .min(overflow);
+                    entry.1 -= take;
+                    overflow -= take;
+                    remaining_slack -= slack;
+                }
+            }
+        }
+
+        let mut start = 0;
+        entries
+            .into_iter()
+            .map(|(tiles, length, _, _)| {
+                let column = Column {
+                    tiles,
+                    start,
+                    length,
+                };
+                start += length + gap;
+                column
+            })
+            .collect()
     }
 
     /// Whether this is the same strip as before, except for tiles that are gone.
@@ -631,6 +686,9 @@ impl AuthoritativeWorkspace {
         if next.is_none() && (!at_end || column.end() - at >= space) {
             return false;
         }
+        if wider == 0 && missing == 0 {
+            return true;
+        }
         let mut wanted = vec![(column.tiles.start, column.length + wider)];
         if missing != 0 {
             let Some(next) = next else {
@@ -640,6 +698,13 @@ impl AuthoritativeWorkspace {
         }
         if wanted.iter().any(|&(_, length)| length < 1) {
             return false;
+        }
+        if is_short {
+            for c in &columns {
+                if !wanted.iter().any(|&(head, _)| head == c.tiles.start) {
+                    self.set_share(c.tiles.start, share_of(c.length, space, gap));
+                }
+            }
         }
         for &(head, length) in &wanted {
             self.set_share(head, share_of(length, space, gap));

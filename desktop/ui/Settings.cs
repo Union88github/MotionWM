@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace MotionWM.Desktop
@@ -28,34 +30,190 @@ namespace MotionWM.Desktop
         static readonly string[] Styles = { "hyprland", "niri" };
         static readonly string[] Directions = { "auto", "right", "down" };
         static readonly string[] Curves = { "hyprland", "glide", "ease_out", "balanced", "smooth", "linear" };
+        static readonly string[] TabHints = {
+            "Configure tiling style, default workspace layout, workspace counts, gaps, and bar margins.",
+            "Customize window borders, opacity, rounded corners, stack tabs, taskbar visibility, and status bar access.",
+            "Adjust animation renderer, easing curves, transition durations, and GPU caching.",
+            "Configure pointer focus behavior, Win-drag actions, keyboard resize step, launcher routing, and update checks.",
+            "View and customize keyboard shortcuts for Hyprland and Niri styles.",
+            "Edit the raw config.toml file directly for window rules, workspace overrides, modes, and advanced options."
+        };
+        static readonly Dictionary<string, string> Hints = new Dictionary<string, string> {
+            { "layout.style", "Hyprland tiles windows to fill the display on numbered workspaces. Niri arranges each workspace as a scrollable strip of fixed-width columns." },
+            { "layout.scrolling_columns", "How many new columns fit across the display at once in scrolling or Niri mode (1\u20138)." },
+            { "layout.scrolling_direction", "Direction the scrolling strip expands. Auto scrolls down on portrait displays and right on landscape displays." },
+            { "layout.center_focused_column", "Keep the focused column centered on the display as you move along the strip." },
+            { "layout.default_mode", "Default tiling layout for newly created workspaces. Existing workspace overrides still take priority." },
+            { "layout.local_workspaces_per_monitor", "Number of workspaces created initially on each display (1\u201310)." },
+            { "layout.max_workspaces_per_monitor", "Maximum number of workspaces allowed on each display (1\u201310)." },
+            { "layout.persistent_empty_workspaces", "Keep empty workspaces open instead of closing them when their last window leaves." },
+            { "layout.smart_gaps", "Hide inner and outer gaps when only a single tiled window is open on a workspace." },
+            { "gaps.inner_logical_px", "Space between adjacent tiled windows in logical pixels (scales with display DPI)." },
+            { "gaps.outer_logical_px", "Margin between tiled windows and the edges of the display in logical pixels (scales with display DPI)." },
+            { "gaps.reserved_top_logical_px", "Extra top screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
+            { "gaps.reserved_bottom_logical_px", "Extra bottom screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
+            { "gaps.reserved_left_logical_px", "Extra left screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
+            { "gaps.reserved_right_logical_px", "Extra right screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
+            { "appearance.borders_enabled", "Show colored borders around managed windows. Turn off to disable custom and DWM accent borders." },
+            { "appearance.focused_border_hex", "Border color for the currently focused window. Click to choose a hex color." },
+            { "appearance.unfocused_border_hex", "Border color for unfocused managed windows. Click to choose a hex color." },
+            { "appearance.border_width", "Custom border overlay thickness in logical pixels (1\u201312). Set to 0 to keep native Windows borders." },
+            { "appearance.custom_border_radius", "Override the corner radius of custom border overlays instead of matching Windows' default corners." },
+            { "appearance.border_radius", "Corner radius in logical pixels for custom border overlays (0\u201324)." },
+            { "appearance.grouped_borders", "Use distinct focused and unfocused border colors for windows that belong to a stack." },
+            { "appearance.stacked_focused_border_hex", "Border color for the focused window when it is part of a stack." },
+            { "appearance.stacked_unfocused_border_hex", "Border color for unfocused windows that belong to a stack." },
+            { "appearance.light_mode_borders", "Use alternate border colors automatically while Windows is set to Light app mode." },
+            { "appearance.light_focused_border_hex", "Border color for the focused window in Windows light mode." },
+            { "appearance.light_unfocused_border_hex", "Border color for unfocused windows in Windows light mode." },
+            { "appearance.light_stacked_focused_border_hex", "Border color for a focused stacked window in Windows light mode." },
+            { "appearance.light_stacked_unfocused_border_hex", "Border color for an unfocused stacked window in Windows light mode." },
+            { "appearance.stack_bar_height", "Height of the clickable tab bar drawn above stacked windows in logical pixels (18\u201348)." },
+            { "appearance.stack_bar_rounded", "Round the corners of the stacked window tab bar." },
+            { "appearance.stack_bar_bg_hex", "Background color for inactive tabs on the stacked window tab bar." },
+            { "appearance.stack_bar_active_bg_hex", "Background color for the currently active tab on the stacked window tab bar." },
+            { "appearance.stack_bar_hover_bg_hex", "Background color when hovering over a tab on the stacked window tab bar." },
+            { "appearance.stack_bar_text_hex", "Title text color for tabs on the stacked window tab bar." },
+            { "appearance.focused_opacity", "Opacity percentage for the focused window (10\u2013100%). Lower values let the desktop show through." },
+            { "appearance.unfocused_opacity", "Opacity percentage for unfocused windows (10\u2013100%). Lower values help highlight the active window." },
+            { "appearance.stack_tabs", "Show a clickable tab bar above stacked windows to identify and switch between grouped apps." },
+            { "appearance.rounded_corners", "Use Windows 11 rounded corners on managed windows instead of square corners." },
+            { "appearance.hover_highlight", "Highlight the border of the tile currently under the mouse pointer." },
+            { "appearance.hide_title_bars", "Remove standard Windows title bars from tiled windows to maximize screen space (floating windows keep theirs)." },
+            { "appearance.hide_taskbar", "Hide the Windows taskbar across all displays while MotionWM runs (toggle anytime with Alt+Shift+B)." },
+            { "bar_compat.enabled", "Run the GlazeWM v3 compatible WebSocket server (127.0.0.1:6123) for external bars like Zebar, YASB, and Caelestia. Restart MotionWM after changing." },
+            { "motion.enabled", "Enable smooth window and workspace transitions. Turn off for instant placement everywhere." },
+            { "motion.follow_windows", "Skip animations when Windows 'Animation effects' is turned off in Accessibility settings." },
+            { "motion.renderer", "Hybrid uses the DirectComposition GPU compositor; Legacy uses the older DWM overlay; Native disables transition overlays." },
+            { "motion.workspace_easing", "Easing curve for workspace switches. Glide fades workspaces in place instead of sliding." },
+            { "motion.window_easing", "Easing curve for window moves, swaps, and resizes. Glide crosses tiles directly." },
+            { "motion.workspace_switch_ms", "Duration in milliseconds for switching workspaces (0 skips animation)." },
+            { "motion.move_and_follow_ms", "Duration in milliseconds when moving a window to another workspace and following it (0 skips animation)." },
+            { "motion.monitor_transfer_ms", "Duration in milliseconds when moving a window to another display (0 skips animation)." },
+            { "motion.open_ms", "Duration in milliseconds for newly opened windows animating into place (0 skips animation)." },
+            { "motion.small_adjustment_ms", "Duration in milliseconds for incremental keyboard or drag resizes (0 skips animation)." },
+            { "motion.reflow_or_swap_ms", "Duration in milliseconds when tiles reflow after opening, closing, or changing layout (0 skips animation)." },
+            { "motion.swap_ms", "Duration in milliseconds when swapping two tiles of the same size (0 skips animation)." },
+            { "motion.border_ms", "Duration in milliseconds for fading the border color when focus changes (0 skips animation)." },
+            { "motion.gpu_surface_cache", "Cache captured window textures in GPU memory across transitions for smoother animations." },
+            { "motion.adaptive_repaint_protection", "Hold transition overlays briefly while an app finishes repainting after a resize to avoid visual flashes." },
+            { "layout.focus_follows_cursor", "Automatically focus whichever managed window the mouse pointer moves over." },
+            { "layout.mouse_follows_focus", "Move the mouse pointer to the center of a window whenever focus changes via keyboard." },
+            { "input.drag_with_win", "Hold Left Win and drag anywhere inside a window: left mouse button moves it, right button resizes it." },
+            { "input.resize_step_percent", "Percentage of the display added or removed on each keyboard resize step (1\u201325%)." },
+            { "input.route_launcher_to_cursor_monitor", "Open your launcher on the display where the mouse pointer currently sits." },
+            { "input.bare_win_message", "Registered Windows message sent on a bare Left Win tap when a compatible launcher (such as Wincast) is running." },
+            { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." }
+        };
+
+        const int WM_SETREDRAW = 0x000B;
+        const uint RDW_INVALIDATE = 0x0001, RDW_ERASE = 0x0004, RDW_ALLCHILDREN = 0x0080,
+            RDW_UPDATENOW = 0x0100, RDW_FRAME = 0x0400;
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
 
         readonly string path;
         readonly Document document;
         readonly Button[] tabs = new Button[Pages.Length];
-        readonly Panel scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Canvas };
+        readonly Panel scroll = new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Canvas };
         readonly Label heading, description, status;
         readonly Button save, revert, check;
+        readonly ToolTip chromeTip, pageTip;
         readonly Font small, bold, title, mono, navIcon;
         readonly float ratio;
+        List<Control> pending;
         int page = -1;
         string shownStyle;
         string original;
         PictureBox preview;
+        Control shortcutStylePicker;
         bool busy;
+        bool refreshPending;
 
         int Px(int n) { return (int)Math.Round(n * ratio); }
         Padding Pad(int x, int y) { return new Padding(Px(x), Px(y), Px(x), Px(y)); }
         bool Dirty { get { return original != document.Text; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.Style |= 0x02000000; // WS_CLIPCHILDREN
+                return cp;
+            }
+        }
+
+        static void SetRedraw(Control control, bool enabled)
+        {
+            if (control == null || !control.IsHandleCreated) return;
+            SendMessage(control.Handle, WM_SETREDRAW, enabled ? new IntPtr(1) : IntPtr.Zero, IntPtr.Zero);
+            if (enabled) RedrawWindow(control.Handle, IntPtr.Zero, IntPtr.Zero,
+                RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+
+        static ToolTip CreateToolTip()
+        {
+            return new ToolTip { AutoPopDelay = 12000, InitialDelay = 450, ReshowDelay = 250, ShowAlways = true };
+        }
+
+        static void Hint(ToolTip target, Control control, string text)
+        {
+            if (target == null || control == null || String.IsNullOrEmpty(text)) return;
+            target.SetToolTip(control, text);
+            foreach (Control child in control.Controls) Hint(target, child, text);
+        }
+
+        static string TipFor(string section, string key)
+        {
+            string tip;
+            return Hints.TryGetValue(section + "." + key, out tip) ? tip : null;
+        }
+
+        internal static Rectangle CenteredBounds(Rectangle work, Size desired, Size minimum)
+        {
+            int minW = Math.Min(work.Width, minimum.Width);
+            int minH = Math.Min(work.Height, minimum.Height);
+            int w = Math.Max(minW, Math.Min(work.Width, desired.Width));
+            int h = Math.Max(minH, Math.Min(work.Height, desired.Height));
+            int x = work.Left + Math.Max(0, (work.Width - w) / 2);
+            int y = work.Top + Math.Max(0, (work.Height - h) / 2);
+            return new Rectangle(x, y, w, h);
+        }
+
+        static Rectangle TargetWorkingArea()
+        {
+            Screen target = Screen.FromPoint(Cursor.Position);
+            if (target == null || target.WorkingArea.IsEmpty) target = Screen.PrimaryScreen;
+            return target.WorkingArea;
+        }
+
+        internal void EnsureOnScreen()
+        {
+            int minVisibleW = Math.Min(Width, Px(120));
+            int minVisibleH = Math.Min(Height, Px(60));
+            foreach (var screen in Screen.AllScreens)
+            {
+                Rectangle overlap = Rectangle.Intersect(Bounds, screen.WorkingArea);
+                if (overlap.Width >= minVisibleW && overlap.Height >= minVisibleH) return;
+            }
+            Rectangle work = TargetWorkingArea();
+            MinimumSize = new Size(Math.Min(work.Width, Px(530)), Math.Min(work.Height, Px(440)));
+            Bounds = CenteredBounds(work, Size, MinimumSize);
+        }
 
         public Settings(string config)
         {
             path = config;
             original = ConfigStore.Read(path);
             document = new Document(original);
+            chromeTip = CreateToolTip();
+            pageTip = CreateToolTip();
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             Text = "MotionWM Settings";
             AutoScaleMode = AutoScaleMode.None;
-            StartPosition = FormStartPosition.CenterScreen;
+            StartPosition = FormStartPosition.Manual;
+            DoubleBuffered = true;
             using (var g = CreateGraphics()) ratio = g.DpiX / 96f;
 
             Font = new Font("Segoe UI", 10f);
@@ -65,16 +223,16 @@ namespace MotionWM.Desktop
             mono = new Font("Consolas", 10f);
             navIcon = new Font("Segoe MDL2 Assets", 12f);
             BackColor = Canvas;
-            Rectangle work = Screen.FromHandle(Handle).WorkingArea;
-            MinimumSize = new Size(Math.Min(work.Width, Px(730)), Math.Min(work.Height, Px(500)));
-            Size = new Size(Math.Min(work.Width, Px(932)), Math.Min(work.Height, Px(809)));
+            Rectangle work = TargetWorkingArea();
+            MinimumSize = new Size(Math.Min(work.Width, Px(530)), Math.Min(work.Height, Px(440)));
+            Bounds = CenteredBounds(work, new Size(Px(932), Px(809)), MinimumSize);
 
-            var sidebar = new Panel { Dock = DockStyle.Left, BackColor = Ink, Width = Px(190) };
+            var sidebar = new BufferedPanel { Dock = DockStyle.Left, BackColor = Ink, Width = Px(176) };
             var brand = new PictureBox { Dock = DockStyle.Top, Height = Px(90) };
             brand.Paint += delegate(object sender, PaintEventArgs e)
             {
-                e.Graphics.DrawIcon(Icon, new Rectangle(Px(20), Px(27), Px(34), Px(34)));
-                TextRenderer.DrawText(e.Graphics, "MotionWM", bold, new Point(Px(62), Px(34)), Color.White);
+                e.Graphics.DrawIcon(Icon, new Rectangle(Px(16), Px(27), Px(34), Px(34)));
+                TextRenderer.DrawText(e.Graphics, "MotionWM", bold, new Point(Px(58), Px(34)), Color.White);
             };
             string[] icons = { "\uE8A9", "\uE790", "\uE916", "\uE765", "\uEDA7", "\uE943" };
             for (int i = Pages.Length - 1; i >= 0; i--)
@@ -84,25 +242,32 @@ namespace MotionWM.Desktop
                 tab.Dock = DockStyle.Top;
                 tab.Height = Px(47);
                 tab.TextAlign = ContentAlignment.MiddleLeft;
-                tab.Padding = new Padding(Px(55), 0, 0, 0);
+                tab.Padding = new Padding(Px(50), 0, 0, 0);
                 tab.FlatAppearance.MouseOverBackColor = Color.FromArgb(40, 56, 81);
                 tab.Paint += delegate(object sender, PaintEventArgs e)
                 {
                     TextRenderer.DrawText(e.Graphics, icons[index], navIcon,
-                        new Rectangle(Px(20), 0, Px(25), tab.Height), tab.ForeColor,
+                        new Rectangle(Px(16), 0, Px(25), tab.Height), tab.ForeColor,
                         TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
                     if (page == index) e.Graphics.FillRectangle(Brushes.DeepSkyBlue, 0, Px(8), Px(3), tab.Height - Px(16));
                 };
-                tab.Click += delegate { Navigate(index); };
+                tab.Click += delegate { if (!busy && index != page) Navigate(index); };
+                Hint(chromeTip, tab, TabHints[i]);
                 sidebar.Controls.Add(tab);
                 tabs[i] = tab;
             }
             sidebar.Controls.Add(brand);
-            var footer = new Panel { Dock = DockStyle.Bottom, Height = Px(70), Padding = Pad(18, 16), BackColor = Color.White };
+            var footer = new BufferedPanel { Dock = DockStyle.Bottom, Height = Px(70), Padding = Pad(14, 16), BackColor = Color.White };
             status = LabelFor("", small, Muted, DockStyle.Fill);
             check = ButtonFor("Validate", Canvas, Ink);
+            check.Name = "validate";
             revert = ButtonFor("Reload file", Canvas, Ink);
+            revert.Name = "reload";
             save = ButtonFor("Save && apply", Accent, Color.White);
+            save.Name = "save";
+            Hint(chromeTip, revert, "Discard unsaved edits and reload config.toml from disk.");
+            Hint(chromeTip, check, "Validate the current settings with MotionWM without saving to disk.");
+            Hint(chromeTip, save, "Validate, save config.toml, and live-reload MotionWM (Ctrl+S).");
             save.EnabledChanged += delegate
             {
                 save.BackColor = save.Enabled ? Accent : Canvas;
@@ -111,7 +276,7 @@ namespace MotionWM.Desktop
             save.Click += delegate { ValidateAndSave(true); };
             revert.Click += delegate
             {
-                if (!ConfirmDiscard()) return;
+                if (busy || !ConfirmDiscard()) return;
                 try
                 {
                     original = document.Text = ConfigStore.Read(path);
@@ -123,11 +288,11 @@ namespace MotionWM.Desktop
             foreach (var b in new[] { revert, check, save })
             {
                 b.Dock = DockStyle.Right;
-                b.Width = Px(b == save ? 124 : 100);
+                b.Width = Px(b == save ? 116 : b == check ? 84 : 92);
                 footer.Controls.Add(b);
                 footer.Controls.Add(new Panel { Width = Px(7), Dock = DockStyle.Right });
             }
-            var header = new Panel { Dock = DockStyle.Top, Height = Px(90), Padding = new Padding(Px(26), Px(14), Px(12), Px(9)) };
+            var header = new BufferedPanel { Dock = DockStyle.Top, Height = Px(90), Padding = new Padding(Px(26), Px(14), Px(12), Px(9)) };
             heading = LabelFor("", title, Ink, DockStyle.Top);
             heading.Height = Px(36);
             description = LabelFor("", small, Muted, DockStyle.Fill);
@@ -148,6 +313,8 @@ namespace MotionWM.Desktop
         {
             if (disposing)
             {
+                if (chromeTip != null) chromeTip.Dispose();
+                if (pageTip != null) pageTip.Dispose();
                 foreach (var f in new[] { small, bold, title, mono, navIcon }) if (f != null) f.Dispose();
             }
             base.Dispose(disposing);
@@ -157,6 +324,7 @@ namespace MotionWM.Desktop
         {
             if (!busy && key == (Keys.Control | Keys.S))
             {
+                ValidateChildren();
                 if (Dirty) ValidateAndSave(true);
                 return true;
             }
@@ -174,19 +342,44 @@ namespace MotionWM.Desktop
             MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
+        void SetBusy(bool value)
+        {
+            busy = value;
+            save.Enabled = !value && Dirty;
+            check.Enabled = !value;
+            revert.Enabled = !value;
+            if (shortcutStylePicker != null) shortcutStylePicker.Enabled = !value;
+            Cursor = value ? Cursors.WaitCursor : Cursors.Default;
+            if (!value && refreshPending)
+            {
+                refreshPending = false;
+                Navigate(page);
+            }
+        }
+
         async void ValidateAndSave(bool apply)
         {
-            busy = true;
-            Enabled = false;
-            status.Text = "Checking with MotionWM…";
+            await ValidateAndSaveAsync(apply, ConfigStore.Validate);
+        }
+
+        internal async Task ValidateAndSaveAsync(bool apply, Func<string, string, string, bool, Task<string>> validator)
+        {
+            if (busy) return;
+            ValidateChildren();
+            if (apply && !Dirty) { Changed(); return; }
+            string submitted = document.Text;
+            string baseline = original;
+            SetBusy(true);
+            status.Text = "Checking with MotionWM\u2026";
+            bool succeeded = false;
             try
             {
-                string response = await ConfigStore.Validate(path, original, document.Text, apply);
+                string response = await validator(path, baseline, submitted, apply);
+                succeeded = true;
                 if (!apply) status.Text = "Configuration valid";
                 else
                 {
-                    original = document.Text;
-                    save.Enabled = false;
+                    original = submitted;
                     status.Text = response == null ? "Saved and applied" : "Saved to disk";
                     if (response != null)
                         MessageBox.Show(this, "File saved. MotionWM could not confirm the update.\n\n" + response,
@@ -194,7 +387,11 @@ namespace MotionWM.Desktop
                 }
             }
             catch (Exception ex) { Changed(); Error(ex); }
-            finally { Enabled = true; busy = false; }
+            finally
+            {
+                SetBusy(false);
+                if (succeeded && document.Text != submitted) Changed();
+            }
         }
 
         Label LabelFor(string value, Font font, Color color, DockStyle dock)
@@ -205,7 +402,7 @@ namespace MotionWM.Desktop
 
         Button ButtonFor(string value, Color background, Color text)
         {
-            var b = new Button { FlatStyle = FlatStyle.Flat, Text = value, BackColor = background,
+            var b = new BufferedButton { FlatStyle = FlatStyle.Flat, Text = value, BackColor = background,
                 ForeColor = text, Font = bold, Cursor = Cursors.Hand, UseVisualStyleBackColor = false };
             b.FlatAppearance.BorderSize = 0;
             return b;
@@ -213,37 +410,57 @@ namespace MotionWM.Desktop
 
         void Changed()
         {
-            save.Enabled = Dirty;
-            status.Text = Dirty ? "Unsaved changes" : Path.GetFileName(path);
+            bool dirty = Dirty;
+            if (!busy && save.Enabled != dirty) save.Enabled = dirty;
+            string nextStatus = dirty ? "Unsaved changes" : Path.GetFileName(path);
+            if (status.Text != nextStatus) status.Text = nextStatus;
             if (preview != null) preview.Invalidate();
         }
 
         internal void Navigate(int index)
         {
+            if (busy)
+            {
+                if (index == page) refreshPending = true;
+                return;
+            }
             if (index != TomlPage && !document.CanEdit)
             {
                 if (page != TomlPage) Navigate(TomlPage);
                 status.Text = "Use the TOML editor for this file";
                 return;
             }
+            bool samePage = page == index;
+            Point savedScroll = samePage
+                ? new Point(-scroll.AutoScrollPosition.X, -scroll.AutoScrollPosition.Y)
+                : Point.Empty;
             page = index;
             for (int i = 0; i < tabs.Length; ++i)
             {
-                tabs[i].BackColor = page == i ? Color.FromArgb(31, 54, 84) : Ink;
-                tabs[i].ForeColor = page == i ? Color.FromArgb(127, 207, 255) : Color.FromArgb(214, 224, 240);
+                Color nextBg = page == i ? Color.FromArgb(31, 54, 84) : Ink;
+                Color nextFg = page == i ? Color.FromArgb(127, 207, 255) : Color.FromArgb(214, 224, 240);
+                if (tabs[i].BackColor != nextBg) tabs[i].BackColor = nextBg;
+                if (tabs[i].ForeColor != nextFg) tabs[i].ForeColor = nextFg;
             }
             heading.Text = Pages[page];
             description.Text = Subtitles[page];
+            SetRedraw(scroll, false);
             scroll.SuspendLayout();
-            scroll.AutoScrollPosition = Point.Empty;
-            while (scroll.Controls.Count > 0) scroll.Controls[0].Dispose();
-            scroll.Padding = new Padding(Px(26), 0, Px(26), Px(18));
-            preview = null;
-            switch (page)
+            try
             {
+                scroll.AutoScrollPosition = Point.Empty;
+                pageTip.RemoveAll();
+                while (scroll.Controls.Count > 0) scroll.Controls[0].Dispose();
+                scroll.Padding = new Padding(Px(26), 0, Px(26), Px(18));
+                preview = null;
+                shortcutStylePicker = null;
+                pending = new List<Control>();
+                switch (page)
+                {
                 case 0:
                     preview = new PictureBox { Height = Px(82), BackColor = Ink, Dock = DockStyle.Top };
                     preview.Paint += DrawLayout;
+                    Hint(pageTip, preview, "Live preview of the selected layout mode.");
                     Append(preview);
                     Pick("layout", "style", "Style", Styles);
                     if (Scrolls)
@@ -398,9 +615,9 @@ namespace MotionWM.Desktop
                     Toggle("input", "drag_with_win", "Hold Win and drag to move or resize windows", true);
                     Number("input", "resize_step_percent", "Keyboard resize step (%)", 1, 25, 2);
                     Toggle("input", "route_launcher_to_cursor_monitor", "Open launcher on pointer display", true);
-                    var launcher = new TextBox { Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
+                    var launcher = new TextBox { Name = "bare_win_message", Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
-                    Row("Left Win launcher message", launcher, 205);
+                    Row("Left Win launcher message", launcher, 205, TipFor("input", "bare_win_message"));
                     Toggle("updates", "check_on_startup", "Check for updates on startup", true);
                     break;
                 case ShortcutPage:
@@ -419,22 +636,39 @@ namespace MotionWM.Desktop
                     };
                     scroll.Controls.Add(editor);
                     break;
+                }
+                if (pending.Count > 0)
+                {
+                    pending.Reverse();
+                    scroll.Controls.AddRange(pending.ToArray());
+                }
+                pending = null;
             }
-            scroll.ResumeLayout(true);
+            finally
+            {
+                scroll.ResumeLayout(true);
+                if (samePage && (savedScroll.X != 0 || savedScroll.Y != 0))
+                    scroll.AutoScrollPosition = savedScroll;
+                SetRedraw(scroll, true);
+            }
             Changed();
         }
 
         void Append(Control item)
         {
-            scroll.Controls.Add(item);
-            item.BringToFront();
+            if (pending != null) pending.Add(item);
+            else
+            {
+                scroll.Controls.Add(item);
+                item.BringToFront();
+            }
         }
 
-        void Row(string label, Control field, int width)
+        void Row(string label, Control field, int width, string tipText = null)
         {
             field.AccessibleName = label;
-            var row = new Panel { Height = Px(53), Dock = DockStyle.Top, BackColor = Color.White };
-            var right = new Panel { Width = Px(width + 20), Dock = DockStyle.Right };
+            var row = new BufferedPanel { Height = Px(53), Dock = DockStyle.Top, BackColor = Color.White };
+            var right = new BufferedPanel { Width = Px(width + 20), Dock = DockStyle.Right };
             field.Width = Px(width);
             field.Top = (row.Height - field.Height) / 2;
             right.Controls.Add(field);
@@ -442,6 +676,12 @@ namespace MotionWM.Desktop
             caption.Padding = new Padding(Px(18), 0, 0, 0);
             row.Controls.Add(caption);
             row.Controls.Add(right);
+            if (!String.IsNullOrEmpty(tipText))
+            {
+                pageTip.SetToolTip(row, tipText);
+                pageTip.SetToolTip(caption, tipText);
+                Hint(pageTip, field, tipText);
+            }
             Append(row);
             Append(new Panel { Dock = DockStyle.Top, Height = 1 });
         }
@@ -456,10 +696,31 @@ namespace MotionWM.Desktop
         {
             int number;
             if (!Int32.TryParse(document.Get(section, key, ""), out number)) number = fallback;
+            int current = Math.Min(high, Math.Max(low, number));
             var field = new NumericUpDown { Name = key, Minimum = low, Maximum = high,
-                Value = Math.Min(high, Math.Max(low, number)), TextAlign = HorizontalAlignment.Center };
-            field.ValueChanged += delegate { Set(section, key, ((int)field.Value).ToString()); };
-            Row(label, field, 90);
+                Value = current, TextAlign = HorizontalAlignment.Center };
+            Action<int> commit = delegate(int next)
+            {
+                if (next == current) return;
+                current = next;
+                Set(section, key, current.ToString());
+            };
+            field.ValueChanged += delegate { commit((int)field.Value); };
+            field.TextChanged += delegate
+            {
+                int parsed;
+                if (Int32.TryParse(field.Text.Trim(), out parsed))
+                    commit(Math.Min(high, Math.Max(low, parsed)));
+            };
+            field.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    Validate();
+                }
+            };
+            Row(label, field, 90, TipFor(section, key));
         }
 
         void Choice(string section, string key, string label, string[] values, string fallback)
@@ -483,7 +744,7 @@ namespace MotionWM.Desktop
             {
                 if (field.SelectedIndex >= 0) Set(section, key, Document.Quote(values[field.SelectedIndex]));
             };
-            Row(label, field, 205);
+            Row(label, field, 205, TipFor(section, key));
         }
 
         /// Whether every workspace is a strip of columns, like in Niri.
@@ -492,13 +753,13 @@ namespace MotionWM.Desktop
         void Pick(string section, string key, string label, string[] values)
         {
             Pick(key, label, values, document.Get(section, key, values[0]),
-                own => Set(section, key, Document.Quote(own)));
+                own => Set(section, key, Document.Quote(own)), TipFor(section, key));
         }
 
         /// A few buttons side by side. One of them is on, and the rest of the page depends on it.
-        void Pick(string name, string label, string[] values, string value, Action<string> choose)
+        Control Pick(string name, string label, string[] values, string value, Action<string> choose, string tipText = null)
         {
-            var field = new Panel { Name = name, Height = Px(33), BackColor = Canvas };
+            var field = new BufferedPanel { Name = name, Height = Px(33), BackColor = Canvas };
             for (int i = 0; i < values.Length; i++)
             {
                 string own = values[i];
@@ -518,14 +779,17 @@ namespace MotionWM.Desktop
                 };
                 field.Controls.Add(option);
             }
-            Row(label, field, 205);
+            Row(label, field, 205, tipText);
+            return field;
         }
 
         /// Each style has shortcuts of its own. The page begins with the style in use.
         void ShowShortcuts()
         {
             string style = shownStyle ?? (Scrolls ? Styles[1] : Styles[0]);
-            Pick("shown_style", "Shortcuts for the style", Styles, style, own => shownStyle = own);
+            shortcutStylePicker = Pick("shown_style", "Shortcuts for the style", Styles, style, own => shownStyle = own,
+                "Choose which layout style's keyboard shortcuts to view and edit.");
+            shortcutStylePicker.Enabled = !busy;
             var shortcuts = new Shortcuts(document, style);
             var fields = new Dictionary<Shortcuts.Entry, KeyField>();
             Action refresh = delegate
@@ -551,7 +815,8 @@ namespace MotionWM.Desktop
                     if (lost != null) status.Text = "No shortcut any more: " + lost;
                 };
                 fields.Add(own, field);
-                Row(own.Text, field, 205);
+                Row(own.Text, field, 205,
+                    "Click to record a new shortcut. Press Backspace to unbind or Escape to cancel. Default: " + own.Usual.Replace("+", " + "));
             }
             refresh();
             var reset = ButtonFor("Use the usual shortcuts", Accent, Color.White);
@@ -559,6 +824,7 @@ namespace MotionWM.Desktop
             reset.Height = Px(45);
             reset.Dock = DockStyle.Top;
             reset.Click += delegate { shortcuts.Reset(); refresh(); Changed(); };
+            Hint(pageTip, reset, "Restore all built-in shortcuts for this style to their defaults while keeping custom commands.");
             Append(reset);
         }
 
@@ -567,7 +833,7 @@ namespace MotionWM.Desktop
             var field = new Switch { Name = key, Height = Px(29), Checked =
                 document.Get(section, key, fallback ? "true" : "false") == "true" };
             field.CheckedChanged += delegate { Set(section, key, field.Checked ? "true" : "false"); };
-            Row(label, field, 50);
+            Row(label, field, 50, TipFor(section, key));
         }
 
         void ToggleRefresh(string section, string key, string label, bool fallback)
@@ -579,7 +845,7 @@ namespace MotionWM.Desktop
                 Set(section, key, field.Checked ? "true" : "false");
                 if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
             };
-            Row(label, field, 50);
+            Row(label, field, 50, TipFor(section, key));
         }
 
         void OptionalToggle(string name, string label, bool initial, Action<bool> apply)
@@ -591,7 +857,7 @@ namespace MotionWM.Desktop
                 Changed();
                 if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
             };
-            Row(label, field, 50);
+            Row(label, field, 50, TipFor("appearance", name));
         }
 
         static string DetectZebarPath()
@@ -633,7 +899,7 @@ namespace MotionWM.Desktop
 
         void TrustedBars()
         {
-            var card = new Panel { Height = Px(192), Dock = DockStyle.Top, BackColor = Color.White,
+            var card = new BufferedPanel { Height = Px(192), Dock = DockStyle.Top, BackColor = Color.White,
                 Padding = new Padding(Px(18), Px(12), Px(18), Px(12)) };
             var header = LabelFor("Trusted status bar executables (restart MotionWM after changing)", Font, Ink, DockStyle.Top);
             header.Height = Px(26);
@@ -644,13 +910,18 @@ namespace MotionWM.Desktop
             var list = new ListBox { Name = "trusted_clients", AccessibleName = "Trusted status bars",
                 Dock = DockStyle.Fill, Font = mono, BorderStyle = BorderStyle.FixedSingle,
                 BackColor = Canvas, ForeColor = Ink, IntegralHeight = false };
-            var actions = new Panel { Dock = DockStyle.Right, Width = Px(122), Padding = new Padding(Px(10), 0, 0, 0) };
+            var actions = new BufferedPanel { Dock = DockStyle.Right, Width = Px(122), Padding = new Padding(Px(10), 0, 0, 0) };
             var addZebar = ButtonFor("Add Zebar", Accent, Color.White);
             addZebar.Name = "add_zebar";
             var browse = ButtonFor("Browse\u2026", Canvas, Ink);
             browse.Name = "browse_bar";
             var remove = ButtonFor("Remove", Canvas, Ink);
             remove.Name = "remove_bar";
+            Hint(pageTip, header, "Executable paths allowed to connect to the status bar WebSocket server. Restart MotionWM after changing.");
+            Hint(pageTip, list, "Trusted status bar executables granted access to MotionWM's WebSocket IPC. Restart MotionWM after changing.");
+            Hint(pageTip, addZebar, "Auto-detect an installed Zebar executable and add it to the trusted list (or browse if installed elsewhere).");
+            Hint(pageTip, browse, "Browse for any status bar executable (.exe) to grant WebSocket IPC access.");
+            Hint(pageTip, remove, "Remove the selected executable from the trusted status bar list.");
 
             Action syncList = delegate
             {
@@ -707,7 +978,7 @@ namespace MotionWM.Desktop
                 actions.Controls.Add(b);
                 actions.Controls.Add(new Panel { Dock = DockStyle.Top, Height = Px(6) });
             }
-            var body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0, Px(6), 0, Px(6)) };
+            var body = new BufferedPanel { Dock = DockStyle.Fill, Padding = new Padding(0, Px(6), 0, Px(6)) };
             body.Controls.Add(list);
             body.Controls.Add(actions);
             card.Controls.Add(body);
@@ -745,7 +1016,35 @@ namespace MotionWM.Desktop
                         BeginInvoke((Action)delegate { Navigate(page); });
                 }
             };
-            Row(label, field, 130);
+            Row(label, field, 130, TipFor(section, key));
+        }
+
+        sealed class BufferedPanel : Panel
+        {
+            public BufferedPanel()
+            {
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    var cp = base.CreateParams;
+                    cp.Style |= 0x02000000; // WS_CLIPCHILDREN
+                    return cp;
+                }
+            }
+        }
+
+        sealed class BufferedButton : Button
+        {
+            public BufferedButton()
+            {
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            }
         }
 
         sealed class Switch : CheckBox

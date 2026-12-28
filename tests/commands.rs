@@ -852,14 +852,13 @@ fn route_is_explainable_and_preserves_fixed_size_and_shell_exclusions() {
 }
 
 #[test]
-fn search_shell_and_settings_never_enter_the_tiling_model() {
+fn search_shell_never_enters_tiling_while_settings_tiles_and_its_overlays_stay_ignored() {
     let rules = RuleEngine::default();
     for name in [
         "SearchHost",
         "ShellExperienceHost",
         "StartMenuExperienceHost",
         "ShellHost",
-        "MotionWMSettings",
     ] {
         let id = WindowIdentity {
             process_name: name.into(),
@@ -867,5 +866,47 @@ fn search_shell_and_settings_never_enter_the_tiling_model() {
             ..Default::default()
         };
         assert_eq!(rules.evaluate(&id), WindowRuleAction::Ignore);
+    }
+
+    let settings_window = WindowIdentity {
+        process_name: "MotionWMSettings".into(),
+        title: "MotionWM Settings".into(),
+        is_resizable: true,
+        is_tool_window: false,
+        ..Default::default()
+    };
+    assert_eq!(rules.evaluate(&settings_window), WindowRuleAction::Tile);
+
+    let bar_overlay = WindowIdentity {
+        process_name: "MotionWMSettings".into(),
+        is_resizable: false,
+        is_tool_window: true,
+        ..Default::default()
+    };
+    assert_eq!(rules.evaluate(&bar_overlay), WindowRuleAction::Ignore);
+
+    // Even explicit user Tile / Float rules for MotionWMSettings cannot capture its tool overlays.
+    for action in [
+        WindowRuleAction::Tile,
+        WindowRuleAction::Float {
+            centered: true,
+            topmost: false,
+        },
+    ] {
+        let custom = RuleEngine::with_builtin_defaults(vec![WindowRule {
+            name: "custom-settings".into(),
+            process_equals: Some("MotionWMSettings".into()),
+            process_prefix: None,
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            patterns: Default::default(),
+            action,
+        }])
+        .unwrap();
+        assert_eq!(custom.evaluate(&settings_window), action);
+        assert_eq!(custom.evaluate(&bar_overlay), WindowRuleAction::Ignore);
     }
 }

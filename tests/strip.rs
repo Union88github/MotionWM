@@ -676,13 +676,49 @@ fn a_column_overflowing_into_a_wide_sidebar_is_clipped_at_the_work_area() {
         now: 1,
     };
     desk.open(1..=2);
-    // Window 1's minimum width (1404) exceeds 50% (1354) by 50 px, pushing its left edge to
-    // x = 69 (< 105, inside the shell sidebar) when window 2 is focused.
+    // Window 1's minimum width (1404) exceeds 50% (1354) by 50 px on the 2729 px usable area.
+    // With two default-width columns (50% + 50% <= 100%), window 2 lends 50 px of slack so both
+    // fit side-by-side on screen without scrolling (1404 + 21 + 1304 = 2729).
     desk.run(ManagerCommand::LearnMinimum {
         window: WindowId(1),
         size: (1404, 877),
     });
     assert_eq!(desk.focused(), 2);
+    assert_eq!(desk.at(1), (119, 1404));
+    assert_eq!(desk.at(2), (1544, 1304));
+    assert!(desk.model.strips().pictures.is_empty());
+    assert_eq!(desk.seen(), [1, 2]);
+    // Explicitly cycling window 2 to 50% (Win+Alt+W) keeps total share <= 100%, so both still fit.
+    desk.change(ColumnChange::Width(50));
+    assert_eq!(desk.at(1), (119, 1404));
+    assert_eq!(desk.at(2), (1544, 1304));
+    assert!(desk.model.strips().pictures.is_empty());
+
+    // Dragging the shared edge beside a minimum-expanded column preserves borrowed widths on the
+    // initial zero-distance check and grows column 1 smoothly without overflowing the strip.
+    let edge_before = desk.rect(1).right();
+    desk.model.drag_edge(WindowId(1), Right, edge_before);
+    assert_eq!(desk.at(1), (119, 1404));
+    assert_eq!(desk.at(2), (1544, 1304));
+    desk.model.drag_edge(WindowId(1), Right, edge_before + 40);
+    assert_eq!(desk.at(1), (119, 1444));
+    assert_eq!(desk.at(2), (1584, 1264));
+    assert!(desk.model.strips().pictures.is_empty());
+    // Restore column 1 and 2 to 50% before testing non-flexible overflow below.
+    desk.focus(1);
+    desk.change(ColumnChange::Width(50));
+    desk.focus(2);
+    desk.change(ColumnChange::Width(50));
+    assert_eq!(desk.at(1), (119, 1404));
+    assert_eq!(desk.at(2), (1544, 1304));
+
+    // When window 2 also needs 1354 px (no slack to borrow), the pair overflows by 50 px,
+    // pushing window 1's left edge to x = 69 (< 105, inside the shell sidebar) where it is
+    // clipped cleanly as a picture instead of bleeding over the bar.
+    desk.run(ManagerCommand::LearnMinimum {
+        window: WindowId(2),
+        size: (1354, 600),
+    });
     assert_eq!(desk.at(1), (69, 1404));
     assert_eq!(desk.at(2), (1494, 1354));
     assert_eq!(desk.model.strips().pictures, [WindowId(1)]);
@@ -762,8 +798,17 @@ fn an_app_gets_the_space_that_it_needs() {
     };
     assert!(CommandDispatcher::dispatch(&mut desk.model, narrower, 1).is_err());
     desk.open([2]);
-    assert_eq!(desk.at(2), (515, 495));
-    assert_eq!(desk.at(1), (515 - 10 - 700, 700));
+    // With two columns whose shares sum to <= 100% (even after cycling to 50%), window 2 lends
+    // slack so both fit on screen.
+    assert_eq!(desk.at(1), (10, 700));
+    assert_eq!(desk.at(2), (720, 290));
+    desk.change(ColumnChange::Width(50));
+    assert_eq!(desk.at(1), (10, 700));
+    assert_eq!(desk.at(2), (720, 290));
+    // Once total shares exceed 100% (e.g. widening window 2 to 67%), the strip scrolls normally.
+    desk.change(ColumnChange::Width(67));
+    assert_eq!(desk.at(2), (344, 666));
+    assert_eq!(desk.at(1), (344 - 10 - 700, 700));
     // Within a column as well.
     desk.run(ManagerCommand::LearnMinimum {
         window: WindowId(1),

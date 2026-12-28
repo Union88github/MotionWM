@@ -1,14 +1,16 @@
 //! Native click-through layered border overlays with smooth rounded corners.
 //!
 //! Draws thick custom borders (`border_width` 1..=12 logical px) directly from the engine
-//! using per-pixel alpha (`UpdateLayeredWindow`) so borders work independently of the
-//! optional bar WebSocket helper, never couple cross-thread input queues via `GWLP_HWNDPARENT`,
-//! and follow smooth border color fades, hover highlights, grouped window colors, and light/dark
-//! theme switches in lockstep with native DWM borders.
+//! using per-pixel alpha (`UpdateLayeredWindow`) as unowned `WS_POPUP` surfaces outset
+//! around each managed window's visible frame (`extended_frame_bounds`). Keeping overlays
+//! unowned avoids cross-thread `AttachThreadInput` input-queue coupling while the outset
+//! geometry ensures raising a window on mouse click never covers the border ring, and
+//! relative Z-order placement keeps each border immediately above its own target and below
+//! any covering window.
 
 use std::collections::{HashMap, HashSet};
 use std::ptr::null_mut;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -35,6 +37,33 @@ use crate::model::HandleFingerprint;
 
 const CLASS: PCWSTR = w!("MotionWM.WindowBorder");
 static REGISTERED: OnceLock<bool> = OnceLock::new();
+static ACTIVE_OVERLAYS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+
+fn active_overlays() -> &'static Mutex<HashSet<isize>> {
+    ACTIVE_OVERLAYS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_overlay(hwnd: isize) {
+    if let Ok(mut set) = active_overlays().lock() {
+        set.insert(hwnd);
+    }
+}
+
+fn unregister_overlay(hwnd: isize) {
+    if let Ok(mut set) = active_overlays().lock() {
+        set.remove(&hwnd);
+    }
+}
+
+/// Returns `true` if `hwnd` is one of MotionWM's live native border overlay windows.
+pub(super) fn is_border_overlay_hwnd(hwnd: isize) -> bool {
+    if Win32Backend::current_pid(hwnd) != Some(std::process::id()) {
+        return false;
+    }
+    active_overlays()
+        .lock()
+        .is_ok_and(|set| set.contains(&hwnd))
+}
 
 type Rgb = [u8; 3];
 
@@ -75,6 +104,8 @@ impl BorderSurface {
         }) {
             return None;
         }
+        // Keep the overlay unowned (`hWndParent = None`) so win32k never attaches foreign
+        // application input queues across threads via `AttachThreadInput`.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
@@ -109,6 +140,7 @@ impl BorderSurface {
                 size_of::<u32>() as u32,
             )
         };
+        register_overlay(hwnd.0 as isize);
         Some(Self {
             hwnd,
             visible: false,
@@ -206,6 +238,7 @@ impl BorderSurface {
 
 impl Drop for BorderSurface {
     fn drop(&mut self) {
+        unregister_overlay(self.hwnd.0 as isize);
         if self.is_alive() {
             let _ = unsafe { DestroyWindow(self.hwnd) };
         }
@@ -294,15 +327,28 @@ impl BorderOverlays {
             let thickness_px = (f32::from(target.width_logical_px) * scale)
                 .round()
                 .max(1.0) as i32;
-            if target.bounds.width <= thickness_px * 2 || target.bounds.height <= thickness_px * 2 {
+            if target.bounds.width <= 0 || target.bounds.height <= 0 {
                 self.remove(target.fp);
                 continue;
             }
-            let radius_tenths_px = (f32::from(target.radius_logical_px) * scale * 10.0)
+            // Outset the border ring outside the target window's visible frame so raising the
+            // target on click never covers the ring pixels even for a single composition frame.
+            let outset_bounds = Rect::new(
+                target.bounds.x - thickness_px,
+                target.bounds.y - thickness_px,
+                target.bounds.width + thickness_px * 2,
+                target.bounds.height + thickness_px * 2,
+            );
+            let inner_radius_tenths_px = (f32::from(target.radius_logical_px) * scale * 10.0)
                 .round()
                 .max(0.0) as i32;
+            let radius_tenths_px = if inner_radius_tenths_px == 0 {
+                0
+            } else {
+                inner_radius_tenths_px + thickness_px * 10
+            };
             let state = PaintedState {
-                bounds: target.bounds,
+                bounds: outset_bounds,
                 thickness_px,
                 radius_tenths_px,
                 rgb: target.rgb,
@@ -612,7 +658,70 @@ mod tests {
         overlays.sync(&[target]);
         let overlay_hwnd = overlays.surfaces[&fp].hwnd;
         assert!(overlays.is_overlay(overlay_hwnd.0 as isize));
+        assert!(is_border_overlay_hwnd(overlay_hwnd.0 as isize));
         assert!(unsafe { IsWindowVisible(overlay_hwnd) }.as_bool());
+        // Overlays must remain unowned so foreign application input queues are never attached.
+        assert!(
+            unsafe {
+                GetWindow(
+                    overlay_hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GW_OWNER,
+                )
+            }
+            .ok()
+            .is_none_or(|owner| owner.0.is_null()),
+            "border overlay must stay unowned"
+        );
+        // The ring is outset around target.bounds so raising target never hides the border ring.
+        let painted = overlays.surfaces[&fp].painted.unwrap();
+        assert_eq!(painted.bounds.x, target.bounds.x - painted.thickness_px);
+        assert_eq!(painted.bounds.y, target.bounds.y - painted.thickness_px);
+        assert_eq!(
+            painted.bounds.width,
+            target.bounds.width + painted.thickness_px * 2
+        );
+        assert_eq!(
+            painted.bounds.height,
+            target.bounds.height + painted.thickness_px * 2
+        );
+
+        // When a covering window sits above host, syncing host's overlay must place the overlay
+        // below the covering window and above host rather than jumping above the covering window.
+        let cover = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("border-overlay-test-cover"),
+                WS_POPUP,
+                30_000,
+                30_000,
+                200,
+                150,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let _ = unsafe { ShowWindow(cover, SW_SHOWNOACTIVATE) };
+        let z_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+        unsafe { SetWindowPos(cover, Some(HWND::default()), 0, 0, 0, 0, z_flags) }.unwrap();
+        overlays.remove(fp);
+        overlays.sync(&[target]);
+        let overlay_hwnd = overlays.surfaces[&fp].hwnd;
+        let order = super::super::order::WindowOrder::now();
+        let cover_pos = order.all().iter().position(|&h| h == cover.0 as isize);
+        let overlay_pos = order
+            .all()
+            .iter()
+            .position(|&h| h == overlay_hwnd.0 as isize);
+        let host_pos = order.all().iter().position(|&h| h == host.0 as isize);
+        assert!(
+            matches!((cover_pos, overlay_pos, host_pos), (Some(c), Some(o), Some(h)) if c < o && o < h),
+            "overlay must sit below covering window and above host (cover={cover_pos:?}, overlay={overlay_pos:?}, host={host_pos:?})"
+        );
+        let _ = unsafe { DestroyWindow(cover) };
 
         overlays.recolor(fp, [0x31, 0x32, 0x44]);
         assert_eq!(
@@ -621,7 +730,6 @@ mod tests {
         );
 
         // Promoting and demoting the target must promote and clear WS_EX_TOPMOST on the overlay.
-        let z_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
         unsafe { SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, z_flags) }.unwrap();
         overlays.sync(&[target]);
         assert!(Win32Backend::is_topmost(overlay_hwnd.0 as isize));
@@ -634,6 +742,7 @@ mod tests {
         assert!(!unsafe { IsWindowVisible(overlay_hwnd) }.as_bool());
 
         overlays.remove(fp);
+        assert!(!is_border_overlay_hwnd(overlay_hwnd.0 as isize));
         assert!(!unsafe { IsWindow(Some(overlay_hwnd)) }.as_bool());
         let _ = unsafe { DestroyWindow(host) };
     }
