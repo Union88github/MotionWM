@@ -93,6 +93,7 @@ pub(super) fn frame_look(
         let light = seen.unwrap_or([if dark { 0.0 } else { 1.0 }; 3]);
         light.map(|light| (light.sqrt() * 16.0).round() as u8)
     });
+    let stacked = known.is_stacked(window);
     FrameLook {
         dpi: match corner {
             Some(Corner::Round { dpi }) => dpi,
@@ -103,10 +104,11 @@ pub(super) fn frame_look(
         small: false,
         dark,
         active,
-        border_bgra: if active {
-            config.focused_border_bgra
-        } else {
-            config.unfocused_border_bgra
+        border_bgra: match (active, stacked) {
+            (true, true) => config.stacked_focused_border_bgra,
+            (true, false) => config.focused_border_bgra,
+            (false, true) => config.stacked_unfocused_border_bgra,
+            (false, false) => config.unfocused_border_bgra,
         },
         hdr_page,
         is_glass: known.shows_through(window)
@@ -365,6 +367,8 @@ impl HybridCompositor {
             let mut attached_count = 0usize;
 
             for &target in targets {
+                self.edge_fills
+                    .set_stacked_state(target.window, timeline.is_stacked(target.window));
                 let hwnd = hwnd_by_window.get(&target.window).copied();
                 let active = focused_window == Some(target.window);
                 let mut look = frame_look(

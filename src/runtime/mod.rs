@@ -344,6 +344,7 @@ pub mod live {
         border: LauncherBorder,
         owner: HandleFingerprint,
         bounds: Rect,
+        corners: crate::config::WindowCornerStyle,
         launcher_pid: u32,
         // No expiry while Wincast has focus. Bound both failed opens and returns.
         expires_ms: Option<u64>,
@@ -359,23 +360,70 @@ pub mod live {
         ) -> Option<Self> {
             let owner = meta.fingerprint;
             if controller.model().is_paused()
+                || config.appearance.border_width > 0
                 || controller.model().focused_window() != Some(meta.window_id)
                 || !controller.backend().is_revealed(owner)
             {
                 return None;
             }
             let bounds = controller.backend().extended_frame_bounds(owner.hwnd)?;
-            let color =
-                crate::win32::parse_hex_color_colorref(&config.appearance.focused_border_hex)?;
-            let border =
-                LauncherBorder::show(owner.hwnd, bounds, color, config.appearance.rounded_corners)?;
+            let stacked = controller
+                .model()
+                .stack_members(meta.window_id)
+                .is_some_and(|s| s.len() > 1);
+            let hex = config.appearance.active_border_hex(true, stacked)?;
+            let color = crate::win32::parse_hex_color_colorref(hex)?;
+            let corners = config.appearance.effective_window_corner_style();
+            let border = LauncherBorder::show(owner.hwnd, bounds, color, corners)?;
             Some(Self {
                 border,
                 owner,
                 bounds,
+                corners,
                 launcher_pid,
                 expires_ms: Some(now_ms.saturating_add(FOCUS_GRACE_MS)),
             })
+        }
+
+        fn refresh(
+            &mut self,
+            controller: &Controller<Win32Backend>,
+            windows: &WindowRegistry,
+            config: &MotionConfig,
+        ) -> bool {
+            if controller.model().is_paused() || config.appearance.border_width > 0 {
+                return false;
+            }
+            let Some(meta) = windows.by_hwnd.get(&self.owner.hwnd) else {
+                return false;
+            };
+            let stacked = controller
+                .model()
+                .stack_members(meta.window_id)
+                .is_some_and(|s| s.len() > 1);
+            let Some(hex) = config.appearance.active_border_hex(true, stacked) else {
+                return false;
+            };
+            let Some(color) = crate::win32::parse_hex_color_colorref(hex) else {
+                return false;
+            };
+            let corners = config.appearance.effective_window_corner_style();
+            if self.corners == corners {
+                self.border.set_color(color);
+                return true;
+            }
+            let Some(border) = LauncherBorder::show(self.owner.hwnd, self.bounds, color, corners)
+            else {
+                return false;
+            };
+            self.border = border;
+            self.corners = corners;
+            if let Some(fg) = controller.backend().foreground_hwnd()
+                && Win32Backend::current_pid(fg) == Some(self.launcher_pid)
+            {
+                let _ = self.border.below_launcher(fg);
+            }
+            true
         }
 
         fn keep(&mut self, backend: &Win32Backend, foreground: Option<isize>, now_ms: u64) -> bool {
@@ -732,6 +780,7 @@ pub mod live {
                         self.focus.decorations.schedule(id, now_ms);
                     }
                 }
+                self.sync_border_overlays();
             }
 
             mouse_moved
@@ -750,7 +799,90 @@ pub mod live {
                         self.focus.decorations.schedule(id, now_ms);
                     }
                 }
+                self.sync_border_overlays();
             }
+        }
+
+        pub(super) fn refresh_launcher_border(&mut self) {
+            if let Some(launcher) = self.focus.launcher.as_mut()
+                && !launcher.refresh(&self.controller, &self.windows, &self.config)
+            {
+                self.focus.launcher = None;
+            }
+        }
+
+        pub(super) fn sync_border_overlays(&mut self) {
+            let appearance = &self.config.appearance;
+            if !appearance.borders_enabled || appearance.border_width == 0 {
+                self.controller.backend_mut().clear_border_overlays();
+                return;
+            }
+            if self.controller.model().is_paused()
+                || self.renderer.is_visible()
+                || self.overview.is_shown()
+                || self.edge_drag.is_some()
+            {
+                self.controller.backend_mut().hide_border_overlays();
+                return;
+            }
+            let model = self.controller.model();
+            let dragging = model.dragging_window();
+            let highlighted = self
+                .focus
+                .hover
+                .highlighted(model.focused_window(), appearance.hover_highlight);
+            let mut placements = Vec::with_capacity(16);
+            model.collect_visible_placements(&mut placements);
+
+            let width_logical_px = appearance.border_width;
+            let radius_logical_px = appearance.effective_border_radius_logical_px();
+            let mut targets = Vec::with_capacity(placements.len());
+            for p in placements {
+                if dragging == Some(p.window) {
+                    continue;
+                }
+                let Some(managed) = model.window(p.window) else {
+                    continue;
+                };
+                if matches!(
+                    managed.mode,
+                    WindowMode::NativeFullscreen { .. }
+                        | WindowMode::Fullscreen { .. }
+                        | WindowMode::Minimized { .. }
+                ) {
+                    continue;
+                }
+                let Some(meta) = self.windows.get(p.window) else {
+                    continue;
+                };
+                let fp = meta.fingerprint;
+                if !self.controller.backend().is_revealed(fp) {
+                    continue;
+                }
+                let bounds = self
+                    .controller
+                    .backend()
+                    .extended_frame_bounds(fp.hwnd)
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or(p.rect);
+                let stacked = model.stack_members(p.window).is_some_and(|s| s.len() > 1);
+                let is_highlighted = highlighted == Some(p.window);
+                let rgb = self.controller.backend().border_rgb(fp).or_else(|| {
+                    appearance
+                        .active_border_hex(is_highlighted, stacked)
+                        .and_then(crate::config::parse_hex_rgb)
+                });
+                if let Some(rgb) = rgb {
+                    targets.push(crate::win32::border_overlay::BorderOverlayTarget {
+                        fp,
+                        bounds,
+                        rgb,
+                        width_logical_px,
+                        radius_logical_px,
+                    });
+                }
+            }
+            self.controller.backend_mut().sync_border_overlays(&targets);
         }
     }
 
@@ -843,6 +975,7 @@ pub mod live {
                 None,
                 Duration::ZERO,
                 false,
+                crate::config::WindowCornerStyle::Square,
             );
             return;
         }
@@ -870,16 +1003,17 @@ pub mod live {
             opacity,
             band,
         );
-        let color = if highlighted == Some(meta.window_id) {
-            &config.appearance.focused_border_hex
-        } else {
-            &config.appearance.unfocused_border_hex
-        };
+        let stacked = controller
+            .model()
+            .stack_members(meta.window_id)
+            .is_some_and(|s| s.len() > 1);
+        let color = appearance.active_border_hex(highlighted == Some(meta.window_id), stacked);
         let _ = controller.backend_mut().apply_decorations(
             meta.fingerprint,
-            Some(color),
+            color,
             config.motion.border_fade(),
-            config.appearance.rounded_corners,
+            appearance.border_width == 0,
+            appearance.effective_window_corner_style(),
         );
     }
 
@@ -968,6 +1102,36 @@ pub mod live {
             | ManagerCommand::FloatRefusing { window, .. } = command
             {
                 schedule_decorate(window, &mut self.controller);
+            }
+            if matches!(
+                command,
+                ManagerCommand::Stack(_)
+                    | ManagerCommand::Unstack
+                    | ManagerCommand::CycleStack { .. }
+                    | ManagerCommand::CloseWindow { .. }
+                    | ManagerCommand::SendToWorkspace { .. }
+                    | ManagerCommand::RouteWindow { .. }
+                    | ManagerCommand::ToggleFloating
+                    | ManagerCommand::FloatRefusing { .. }
+                    | ManagerCommand::MoveWorkspace { .. }
+                    | ManagerCommand::MoveAndFollow { .. }
+                    | ManagerCommand::StepWorkspace {
+                        takes_window: true,
+                        ..
+                    }
+                    | ManagerCommand::DropOnWorkspace { .. }
+                    | ManagerCommand::LoadLayout
+            ) {
+                let mut visible = Vec::new();
+                self.controller
+                    .model()
+                    .collect_visible_placements(&mut visible);
+                for p in visible {
+                    if let Some(meta) = self.windows.get(p.window) {
+                        decorate(&mut self.controller, meta, highlighted, &self.config);
+                        self.focus.decorations.schedule(p.window, now_ms);
+                    }
+                }
             }
         }
     }
