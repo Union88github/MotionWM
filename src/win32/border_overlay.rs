@@ -1,11 +1,12 @@
 //! Native click-through layered border overlays with smooth rounded corners.
 //!
 //! Draws thick custom borders (`border_width` 1..=12 logical px) directly from the engine
-//! using per-pixel alpha (`UpdateLayeredWindow`) so borders work independently of the
-//! optional bar WebSocket helper, stay atomically above their target window in Z-order
-//! on clicks (via `WS_POPUP` ownership without `WS_CHILD` input-queue coupling), and
-//! follow smooth border color fades, hover highlights, grouped window colors, and
-//! light/dark theme switches in lockstep with native DWM borders.
+//! using per-pixel alpha (`UpdateLayeredWindow`) as unowned `WS_POPUP` surfaces outset
+//! around each managed window's visible frame (`extended_frame_bounds`). Keeping overlays
+//! unowned avoids cross-thread `AttachThreadInput` input-queue coupling while the outset
+//! geometry ensures raising a window on mouse click never covers the border ring, and
+//! relative Z-order placement keeps each border immediately above its own target and below
+//! any covering window.
 
 use std::collections::{HashMap, HashSet};
 use std::ptr::null_mut;
@@ -24,10 +25,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GW_HWNDPREV, GetWindow,
     HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -87,13 +87,12 @@ struct PaintedState {
 
 struct BorderSurface {
     hwnd: HWND,
-    owned: bool,
     visible: bool,
     painted: Option<PaintedState>,
 }
 
 impl BorderSurface {
-    fn create(owner_hwnd: isize) -> Option<Self> {
+    fn create() -> Option<Self> {
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.ok()?.into();
         if !*REGISTERED.get_or_init(|| unsafe {
             RegisterClassW(&WNDCLASSW {
@@ -105,13 +104,11 @@ impl BorderSurface {
         }) {
             return None;
         }
-        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
-        let owner = HWND(owner_hwnd as *mut _);
-        // An owned WS_POPUP stays atomically above its owner in win32k Z-order on clicks
-        // without WS_CHILD input-queue attachment; fall back to unowned if the owner rejects it.
-        let (hwnd, owned) = match unsafe {
+        // Keep the overlay unowned (`hWndParent = None`) so win32k never attaches foreign
+        // application input queues across threads via `AttachThreadInput`.
+        let hwnd = unsafe {
             CreateWindowExW(
-                ex_style,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 CLASS,
                 PCWSTR::null(),
                 WS_POPUP,
@@ -119,34 +116,13 @@ impl BorderSurface {
                 0,
                 1,
                 1,
-                Some(owner),
+                None,
                 None,
                 Some(instance),
                 None,
             )
-        } {
-            Ok(h) => (h, true),
-            Err(_) => (
-                unsafe {
-                    CreateWindowExW(
-                        ex_style,
-                        CLASS,
-                        PCWSTR::null(),
-                        WS_POPUP,
-                        0,
-                        0,
-                        1,
-                        1,
-                        None,
-                        None,
-                        Some(instance),
-                        None,
-                    )
-                }
-                .ok()?,
-                false,
-            ),
-        };
+        }
+        .ok()?;
         let enabled = 1u32;
         let _ = unsafe {
             DwmSetWindowAttribute(
@@ -167,7 +143,6 @@ impl BorderSurface {
         register_overlay(hwnd.0 as isize);
         Some(Self {
             hwnd,
-            owned,
             visible: false,
             painted: None,
         })
@@ -212,33 +187,7 @@ impl BorderSurface {
         let target = HWND(target_hwnd as *mut _);
         let target_topmost = Win32Backend::is_topmost(target_hwnd);
 
-        // Owned WS_POPUP overlays are kept above their owner atomically by win32k (including on
-        // mouse clicks and activation), so only sync visibility or topmost band changes.
-        if self.owned {
-            let own_topmost = Win32Backend::is_topmost(self.hwnd.0 as isize);
-            if self.visible && own_topmost == target_topmost {
-                return;
-            }
-            if own_topmost != target_topmost {
-                let band = if target_topmost {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                };
-                let flags =
-                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
-                if unsafe { SetWindowPos(self.hwnd, Some(band), 0, 0, 0, 0, flags) }.is_ok() {
-                    self.visible = true;
-                }
-                return;
-            }
-            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
-            self.visible = true;
-            return;
-        }
-
-        // Unowned fallback: if already visible and immediately above target with matching topmost
-        // band, avoid churn.
+        // If already visible and immediately above target with matching topmost band, avoid churn.
         if self.visible
             && Win32Backend::is_topmost(self.hwnd.0 as isize) == target_topmost
             && unsafe { GetWindow(self.hwnd, GW_HWNDNEXT) }.ok() == Some(target)
@@ -378,15 +327,28 @@ impl BorderOverlays {
             let thickness_px = (f32::from(target.width_logical_px) * scale)
                 .round()
                 .max(1.0) as i32;
-            if target.bounds.width <= thickness_px * 2 || target.bounds.height <= thickness_px * 2 {
+            if target.bounds.width <= 0 || target.bounds.height <= 0 {
                 self.remove(target.fp);
                 continue;
             }
-            let radius_tenths_px = (f32::from(target.radius_logical_px) * scale * 10.0)
+            // Outset the border ring outside the target window's visible frame so raising the
+            // target on click never covers the ring pixels even for a single composition frame.
+            let outset_bounds = Rect::new(
+                target.bounds.x - thickness_px,
+                target.bounds.y - thickness_px,
+                target.bounds.width + thickness_px * 2,
+                target.bounds.height + thickness_px * 2,
+            );
+            let inner_radius_tenths_px = (f32::from(target.radius_logical_px) * scale * 10.0)
                 .round()
                 .max(0.0) as i32;
+            let radius_tenths_px = if inner_radius_tenths_px == 0 {
+                0
+            } else {
+                inner_radius_tenths_px + thickness_px * 10
+            };
             let state = PaintedState {
-                bounds: target.bounds,
+                bounds: outset_bounds,
                 thickness_px,
                 radius_tenths_px,
                 rgb: target.rgb,
@@ -395,7 +357,7 @@ impl BorderOverlays {
             let surface = match self.surfaces.entry(target.fp) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let Some(created) = BorderSurface::create(target.fp.hwnd) else {
+                    let Some(created) = BorderSurface::create() else {
                         continue;
                     };
                     self.own_hwnds.insert(created.hwnd.0 as isize);
@@ -698,27 +660,68 @@ mod tests {
         assert!(overlays.is_overlay(overlay_hwnd.0 as isize));
         assert!(is_border_overlay_hwnd(overlay_hwnd.0 as isize));
         assert!(unsafe { IsWindowVisible(overlay_hwnd) }.as_bool());
+        // Overlays must remain unowned so foreign application input queues are never attached.
+        assert!(
+            unsafe {
+                GetWindow(
+                    overlay_hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GW_OWNER,
+                )
+            }
+            .ok()
+            .is_none_or(|owner| owner.0.is_null()),
+            "border overlay must stay unowned"
+        );
+        // The ring is outset around target.bounds so raising target never hides the border ring.
+        let painted = overlays.surfaces[&fp].painted.unwrap();
+        assert_eq!(painted.bounds.x, target.bounds.x - painted.thickness_px);
+        assert_eq!(painted.bounds.y, target.bounds.y - painted.thickness_px);
+        assert_eq!(
+            painted.bounds.width,
+            target.bounds.width + painted.thickness_px * 2
+        );
+        assert_eq!(
+            painted.bounds.height,
+            target.bounds.height + painted.thickness_px * 2
+        );
 
-        // Raising the host to HWND_TOP (as happens on a mouse click inside the app) must keep
-        // the owned border overlay above the host without requiring another sync.
-        let z_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
-        unsafe { SetWindowPos(host, Some(HWND::default()), 0, 0, 0, 0, z_flags) }.unwrap();
+        // When a covering window sits above host, syncing host's overlay must place the overlay
+        // below the covering window and above host rather than jumping above the covering window.
+        let cover = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("border-overlay-test-cover"),
+                WS_POPUP,
+                30_000,
+                30_000,
+                200,
+                150,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let _ = unsafe { ShowWindow(cover, SW_SHOWNOACTIVATE) };
+        let z_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+        unsafe { SetWindowPos(cover, Some(HWND::default()), 0, 0, 0, 0, z_flags) }.unwrap();
+        overlays.remove(fp);
+        overlays.sync(&[target]);
+        let overlay_hwnd = overlays.surfaces[&fp].hwnd;
         let order = super::super::order::WindowOrder::now();
+        let cover_pos = order.all().iter().position(|&h| h == cover.0 as isize);
         let overlay_pos = order
             .all()
             .iter()
             .position(|&h| h == overlay_hwnd.0 as isize);
         let host_pos = order.all().iter().position(|&h| h == host.0 as isize);
         assert!(
-            matches!((overlay_pos, host_pos), (Some(o), Some(h)) if o < h),
-            "owned border overlay must remain above host when host is raised (overlay={overlay_pos:?}, host={host_pos:?})"
+            matches!((cover_pos, overlay_pos, host_pos), (Some(c), Some(o), Some(h)) if c < o && o < h),
+            "overlay must sit below covering window and above host (cover={cover_pos:?}, overlay={overlay_pos:?}, host={host_pos:?})"
         );
-        assert!(
-            !order
-                .dialogs_of(host.0 as isize)
-                .contains(&(overlay_hwnd.0 as isize)),
-            "border overlay must never be misclassified as an app dialog"
-        );
+        let _ = unsafe { DestroyWindow(cover) };
 
         overlays.recolor(fp, [0x31, 0x32, 0x44]);
         assert_eq!(
@@ -727,12 +730,11 @@ mod tests {
         );
 
         // Promoting and demoting the target must promote and clear WS_EX_TOPMOST on the overlay.
-        let no_owner_z = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
-        unsafe { SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, no_owner_z) }.unwrap();
+        unsafe { SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, z_flags) }.unwrap();
         overlays.sync(&[target]);
         assert!(Win32Backend::is_topmost(overlay_hwnd.0 as isize));
 
-        unsafe { SetWindowPos(host, Some(HWND_NOTOPMOST), 0, 0, 0, 0, no_owner_z) }.unwrap();
+        unsafe { SetWindowPos(host, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_flags) }.unwrap();
         overlays.sync(&[target]);
         assert!(!Win32Backend::is_topmost(overlay_hwnd.0 as isize));
 
@@ -743,65 +745,5 @@ mod tests {
         assert!(!is_border_overlay_hwnd(overlay_hwnd.0 as isize));
         assert!(!unsafe { IsWindow(Some(overlay_hwnd)) }.as_bool());
         let _ = unsafe { DestroyWindow(host) };
-    }
-
-    #[test]
-    fn owned_border_overlay_does_not_block_on_hung_cross_thread_owner() {
-        use std::sync::mpsc;
-        use std::time::{Duration, Instant};
-
-        let (tx, rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            let host = unsafe {
-                CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                    w!("STATIC"),
-                    w!("border-overlay-hung-host"),
-                    WS_POPUP,
-                    30_000,
-                    30_000,
-                    200,
-                    150,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap()
-            };
-            let _ = unsafe { ShowWindow(host, SW_SHOWNOACTIVATE) };
-            tx.send(host.0 as isize).unwrap();
-            // Intentionally stop pumping messages to simulate a hung third-party app.
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
-            let _ = unsafe { DestroyWindow(host) };
-        });
-
-        let host_raw = rx.recv().unwrap();
-        let fp = HandleFingerprint {
-            hwnd: host_raw,
-            pid: std::process::id(),
-        };
-        let target = BorderOverlayTarget {
-            fp,
-            bounds: Rect::new(30_000, 30_000, 200, 150),
-            rgb: [0x89, 0xB4, 0xFA],
-            width_logical_px: 2,
-            radius_logical_px: 8,
-        };
-        let started = Instant::now();
-        let mut overlays = BorderOverlays::default();
-        overlays.sync(&[target]);
-        overlays.recolor(fp, [0x11, 0x22, 0x33]);
-        overlays.hide_all();
-        overlays.sync(&[target]);
-        overlays.remove(fp);
-        let elapsed = started.elapsed();
-        let _ = done_tx.send(());
-        let _ = thread.join();
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "overlay lifecycle blocked on hung owner thread: {elapsed:?}"
-        );
     }
 }

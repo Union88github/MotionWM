@@ -126,6 +126,7 @@ namespace MotionWM.Desktop
         string shownStyle;
         string original;
         PictureBox preview;
+        Control shortcutStylePicker;
         bool busy;
         bool refreshPending;
 
@@ -347,6 +348,7 @@ namespace MotionWM.Desktop
             save.Enabled = !value && Dirty;
             check.Enabled = !value;
             revert.Enabled = !value;
+            if (shortcutStylePicker != null) shortcutStylePicker.Enabled = !value;
             Cursor = value ? Cursors.WaitCursor : Cursors.Default;
             if (!value && refreshPending)
             {
@@ -451,6 +453,7 @@ namespace MotionWM.Desktop
                 while (scroll.Controls.Count > 0) scroll.Controls[0].Dispose();
                 scroll.Padding = new Padding(Px(26), 0, Px(26), Px(18));
                 preview = null;
+                shortcutStylePicker = null;
                 pending = new List<Control>();
                 switch (page)
                 {
@@ -754,7 +757,7 @@ namespace MotionWM.Desktop
         }
 
         /// A few buttons side by side. One of them is on, and the rest of the page depends on it.
-        void Pick(string name, string label, string[] values, string value, Action<string> choose, string tipText = null)
+        Control Pick(string name, string label, string[] values, string value, Action<string> choose, string tipText = null)
         {
             var field = new BufferedPanel { Name = name, Height = Px(33), BackColor = Canvas };
             for (int i = 0; i < values.Length; i++)
@@ -777,14 +780,16 @@ namespace MotionWM.Desktop
                 field.Controls.Add(option);
             }
             Row(label, field, 205, tipText);
+            return field;
         }
 
         /// Each style has shortcuts of its own. The page begins with the style in use.
         void ShowShortcuts()
         {
             string style = shownStyle ?? (Scrolls ? Styles[1] : Styles[0]);
-            Pick("shown_style", "Shortcuts for the style", Styles, style, own => shownStyle = own,
+            shortcutStylePicker = Pick("shown_style", "Shortcuts for the style", Styles, style, own => shownStyle = own,
                 "Choose which layout style's keyboard shortcuts to view and edit.");
+            shortcutStylePicker.Enabled = !busy;
             var shortcuts = new Shortcuts(document, style);
             var fields = new Dictionary<Shortcuts.Entry, KeyField>();
             Action refresh = delegate

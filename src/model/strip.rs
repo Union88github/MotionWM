@@ -686,6 +686,9 @@ impl AuthoritativeWorkspace {
         if next.is_none() && (!at_end || column.end() - at >= space) {
             return false;
         }
+        if wider == 0 && missing == 0 {
+            return true;
+        }
         let mut wanted = vec![(column.tiles.start, column.length + wider)];
         if missing != 0 {
             let Some(next) = next else {
@@ -695,6 +698,13 @@ impl AuthoritativeWorkspace {
         }
         if wanted.iter().any(|&(_, length)| length < 1) {
             return false;
+        }
+        if is_short {
+            for c in &columns {
+                if !wanted.iter().any(|&(head, _)| head == c.tiles.start) {
+                    self.set_share(c.tiles.start, share_of(c.length, space, gap));
+                }
+            }
         }
         for &(head, length) in &wanted {
             self.set_share(head, share_of(length, space, gap));

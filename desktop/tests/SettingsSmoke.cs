@@ -224,6 +224,11 @@ static class SettingsSmoke
                 "check_on_startup" });
             f.Navigate(4);
             checkTips(new[] { "shown_style", "Win+Q", "reset_shortcuts" });
+            var stylePicker = Find<Control>(f, "shown_style");
+            setBusy.Invoke(f, new object[] { true });
+            Check(!stylePicker.Enabled, "shortcut style selector disables while save/validation is busy");
+            setBusy.Invoke(f, new object[] { false });
+            Check(stylePicker.Enabled, "shortcut style selector re-enables after busy finishes");
 
             // Edits made while Save is in flight must stay dirty, and same-page refreshes must not be dropped.
             f.Navigate(1);

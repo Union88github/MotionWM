@@ -694,6 +694,24 @@ fn a_column_overflowing_into_a_wide_sidebar_is_clipped_at_the_work_area() {
     assert_eq!(desk.at(2), (1544, 1304));
     assert!(desk.model.strips().pictures.is_empty());
 
+    // Dragging the shared edge beside a minimum-expanded column preserves borrowed widths on the
+    // initial zero-distance check and grows column 1 smoothly without overflowing the strip.
+    let edge_before = desk.rect(1).right();
+    desk.model.drag_edge(WindowId(1), Right, edge_before);
+    assert_eq!(desk.at(1), (119, 1404));
+    assert_eq!(desk.at(2), (1544, 1304));
+    desk.model.drag_edge(WindowId(1), Right, edge_before + 40);
+    assert_eq!(desk.at(1), (119, 1444));
+    assert_eq!(desk.at(2), (1584, 1264));
+    assert!(desk.model.strips().pictures.is_empty());
+    // Restore column 1 and 2 to 50% before testing non-flexible overflow below.
+    desk.focus(1);
+    desk.change(ColumnChange::Width(50));
+    desk.focus(2);
+    desk.change(ColumnChange::Width(50));
+    assert_eq!(desk.at(1), (119, 1404));
+    assert_eq!(desk.at(2), (1544, 1304));
+
     // When window 2 also needs 1354 px (no slack to borrow), the pair overflows by 50 px,
     // pushing window 1's left edge to x = 69 (< 105, inside the shell sidebar) where it is
     // clipped cleanly as a picture instead of bleeding over the bar.
