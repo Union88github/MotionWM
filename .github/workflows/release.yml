@@ -32,6 +32,12 @@ jobs:
           shared-key: motionwm-release-v1
           workspaces: '. -> target/dist/build'
 
+      - name: Speed up Windows build (Defender exclusions)
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $cargoHome -ErrorAction SilentlyContinue } catch {}
+
       - name: Verify tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
