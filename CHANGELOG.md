@@ -12,6 +12,8 @@ Fixed:
 
 - With `layout.mouse_follows_focus` enabled, **Win + Alt + C** (`column --center`) moves the pointer to the focused window when centering moves its column.
 - Maximized windows are un-maximized before tiling placement so they no longer get stuck or misaligned.
+- Scrolling-strip columns that overhang into a wide shell sidebar or bar (or an adjacent display's bar edge) are clipped cleanly at the work area instead of bleeding behind or over the shell.
+- Cut-off scrolling-strip columns stay visible on the stand-by overlay when a new window opens.
 
 ## 0.2.1
 
