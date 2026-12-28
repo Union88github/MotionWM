@@ -141,12 +141,18 @@ static class SettingsSmoke
             Find<CheckBox>(f, "mouse_follows_focus").Checked = true;
             Find<CheckBox>(f, "drag_with_win").Checked = false;
             Find<NumericUpDown>(f, "resize_step_percent").Value = 4;
+            Find<CheckBox>(f, "check_on_startup").Checked = false;
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("appearance","hide_taskbar","") == "true" &&
                 doc.Get("motion","workspace_switch_ms","") == "177" &&
                 doc.Get("layout","mouse_follows_focus","") == "true" &&
                 doc.Get("input","drag_with_win","") == "false" &&
                 doc.Get("input","resize_step_percent","") == "4", "appearance, motion and input controls edit the expected fields");
+            int updates = doc.Text.IndexOf("[updates]");
+            int toggled = updates < 0 ? -1 : doc.Text.IndexOf("check_on_startup = false", updates);
+            int next = updates < 0 ? -1 : doc.Text.IndexOf("\n[", updates + 1);
+            Check(doc.Get("updates","check_on_startup","") == "false" && toggled > updates &&
+                (next < 0 || toggled < next), "the update toggle writes check_on_startup = false under [updates]");
             Check(doc.Text.Contains("[[rules]]") && doc.Text.Contains("#"), "preserve rules and comments");
             System.Threading.SynchronizationContext.SetSynchronizationContext(null);
             ConfigStore.Validate(path, original, doc.Text, false).GetAwaiter().GetResult();

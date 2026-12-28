@@ -12,6 +12,21 @@ An update or removal first asks the running copy to restore your windows and exi
 
 To go back to an older version, run its installer. An older version does not start if the configuration has something that it does not know. Before you go back to 0.1.2, remove `[hyprland.bindings]` and `[niri.bindings]`, and shortcuts for commands that came with 0.2.0.
 
+## Updates
+
+MotionWM checks GitHub Releases when the tray starts. If a newer version is out, it downloads the installer and `SHA256SUMS.txt` from that release. It starts the installer only when the file's SHA-256 matches the checksum, so a damaged or replaced download stays unopened. The installer then closes MotionWM, replaces the files and starts the tray again.
+
+For a portable copy, the update falls back to the ZIP from the same release and checks it against `SHA256SUMS.txt` the same way. To update by hand, unpack the new ZIP over your copy. Your configuration in `%APPDATA%\MotionWM` stays as it is.
+
+To turn the startup check off, clear **Check for updates on startup** under **Settings → Input**, or set this in `%APPDATA%\MotionWM\config.toml`:
+
+```toml
+[updates]
+check_on_startup = false
+```
+
+You can still update by hand at any time by running the installer from the release page.
+
 ## Install from source
 
 Build the release, exit any running session, then run:
