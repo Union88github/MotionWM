@@ -53,9 +53,26 @@ namespace MotionWM.Desktop
             { "gaps.reserved_bottom_logical_px", "Extra bottom screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
             { "gaps.reserved_left_logical_px", "Extra left screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
             { "gaps.reserved_right_logical_px", "Extra right screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
+            { "appearance.borders_enabled", "Show colored borders around managed windows. Turn off to disable custom and DWM accent borders." },
             { "appearance.focused_border_hex", "Border color for the currently focused window. Click to choose a hex color." },
             { "appearance.unfocused_border_hex", "Border color for unfocused managed windows. Click to choose a hex color." },
             { "appearance.border_width", "Custom border overlay thickness in logical pixels (1\u201312). Set to 0 to keep native Windows borders." },
+            { "appearance.custom_border_radius", "Override the corner radius of custom border overlays instead of matching Windows' default corners." },
+            { "appearance.border_radius", "Corner radius in logical pixels for custom border overlays (0\u201324)." },
+            { "appearance.grouped_borders", "Use distinct focused and unfocused border colors for windows that belong to a stack." },
+            { "appearance.stacked_focused_border_hex", "Border color for the focused window when it is part of a stack." },
+            { "appearance.stacked_unfocused_border_hex", "Border color for unfocused windows that belong to a stack." },
+            { "appearance.light_mode_borders", "Use alternate border colors automatically while Windows is set to Light app mode." },
+            { "appearance.light_focused_border_hex", "Border color for the focused window in Windows light mode." },
+            { "appearance.light_unfocused_border_hex", "Border color for unfocused windows in Windows light mode." },
+            { "appearance.light_stacked_focused_border_hex", "Border color for a focused stacked window in Windows light mode." },
+            { "appearance.light_stacked_unfocused_border_hex", "Border color for an unfocused stacked window in Windows light mode." },
+            { "appearance.stack_bar_height", "Height of the clickable tab bar drawn above stacked windows in logical pixels (18\u201348)." },
+            { "appearance.stack_bar_rounded", "Round the corners of the stacked window tab bar." },
+            { "appearance.stack_bar_bg_hex", "Background color for inactive tabs on the stacked window tab bar." },
+            { "appearance.stack_bar_active_bg_hex", "Background color for the currently active tab on the stacked window tab bar." },
+            { "appearance.stack_bar_hover_bg_hex", "Background color when hovering over a tab on the stacked window tab bar." },
+            { "appearance.stack_bar_text_hex", "Title text color for tabs on the stacked window tab bar." },
             { "appearance.focused_opacity", "Opacity percentage for the focused window (10\u2013100%). Lower values let the desktop show through." },
             { "appearance.unfocused_opacity", "Opacity percentage for unfocused windows (10\u2013100%). Lower values help highlight the active window." },
             { "appearance.stack_tabs", "Show a clickable tab bar above stacked windows to identify and switch between grouped apps." },
@@ -387,6 +404,10 @@ namespace MotionWM.Desktop
                 status.Text = "Use the TOML editor for this file";
                 return;
             }
+            bool samePage = page == index;
+            Point savedScroll = samePage
+                ? new Point(-scroll.AutoScrollPosition.X, -scroll.AutoScrollPosition.Y)
+                : Point.Empty;
             page = index;
             for (int i = 0; i < tabs.Length; ++i)
             {
@@ -599,6 +620,8 @@ namespace MotionWM.Desktop
             finally
             {
                 scroll.ResumeLayout(true);
+                if (samePage && (savedScroll.X != 0 || savedScroll.Y != 0))
+                    scroll.AutoScrollPosition = savedScroll;
                 SetRedraw(scroll, true);
             }
             Changed();
@@ -793,7 +816,7 @@ namespace MotionWM.Desktop
                 Set(section, key, field.Checked ? "true" : "false");
                 if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
             };
-            Row(label, field, 50);
+            Row(label, field, 50, TipFor(section, key));
         }
 
         void OptionalToggle(string name, string label, bool initial, Action<bool> apply)
@@ -805,7 +828,7 @@ namespace MotionWM.Desktop
                 Changed();
                 if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
             };
-            Row(label, field, 50);
+            Row(label, field, 50, TipFor("appearance", name));
         }
 
         static string DetectZebarPath()

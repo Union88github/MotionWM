@@ -206,8 +206,11 @@ static class SettingsSmoke
                 "inner_logical_px", "outer_logical_px", "reserved_top_logical_px",
                 "reserved_bottom_logical_px", "reserved_left_logical_px", "reserved_right_logical_px" });
             f.Navigate(1);
-            checkTips(new[] { "focused_border_hex", "unfocused_border_hex", "border_width",
-                "focused_opacity", "unfocused_opacity", "stack_tabs", "rounded_corners",
+            checkTips(new[] { "borders_enabled", "focused_border_hex", "unfocused_border_hex", "border_width",
+                "rounded_corners", "custom_border_radius", "grouped_borders", "light_mode_borders",
+                "stack_tabs", "stack_bar_height", "stack_bar_rounded", "stack_bar_bg_hex",
+                "stack_bar_active_bg_hex", "stack_bar_hover_bg_hex", "stack_bar_text_hex",
+                "focused_opacity", "unfocused_opacity",
                 "hover_highlight", "hide_title_bars", "hide_taskbar", "enabled",
                 "trusted_clients", "add_zebar", "browse_bar", "remove_bar" });
             f.Navigate(2);
@@ -286,7 +289,11 @@ static class SettingsSmoke
             Find<NumericUpDown>(f, "border_width").Value = 3;
             Find<CheckBox>(f, "custom_border_radius").Checked = true;
             f.Navigate(1);
-            Find<NumericUpDown>(f, "border_radius").Value = 10;
+            var radiusField = Find<NumericUpDown>(f, "border_radius");
+            Check(!String.IsNullOrEmpty(pageTip.GetToolTip(radiusField)), "tooltip present on border_radius");
+            radiusField.Controls[1].Text = "10";
+            Check(saveBtn.Enabled && doc.Get("appearance", "border_radius", "") == "10",
+                "typing border_radius enables Save immediately");
             Find<CheckBox>(f, "grouped_borders").Checked = true;
             Find<CheckBox>(f, "light_mode_borders").Checked = true;
             f.Navigate(1);
