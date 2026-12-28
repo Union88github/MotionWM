@@ -1,0 +1,54 @@
+# Contributing to MotionWM
+
+Thanks for your interest in contributing to MotionWM! Follow these rules so changes stay safe for users' desktops and easy to review.
+
+## Prerequisites
+
+- **OS:** Windows 11, x64 (build 22000 or newer)
+- **Toolchain:** [Git](https://git-scm.com/download/win), [stable Rust](https://rustup.rs/) (`x86_64-pc-windows-msvc`), and [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** and a Windows SDK
+- **Desktop helpers:** Built-in Windows .NET Framework 4.x compiler (`csc.exe`) for `MotionWMTray.exe` and `MotionWMSettings.exe`
+
+## Workflow & Pull Request Rules
+
+1. **Branch from `main`** using a descriptive branch name (for example `feat/my-feature`, `fix/my-bug`, or `docs/update-guide`). Do not push directly to `main`.
+2. **Keep PRs focused** on one feature or fix. Open an issue first before starting large architectural changes or breaking config/IPC changes.
+3. **Commit messages:** Use clear, concise conventional prefixes (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`).
+4. **Privacy:** Remove private window titles, usernames, tokens, and personal messages from logs, screenshots, and recordings before attaching them to issues or PRs.
+5. **Licensing:** By submitting a PR, you agree that your contribution is dual-licensed under `MIT OR Apache-2.0` (see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)).
+
+## Engineering & Desktop Safety Rules
+
+- **Always restore OS state:** Any mutation to windows, styles, borders, hooks, overlays, or Windows shell surfaces (such as the taskbar) must be cleanly reversed on normal exit (`Alt + Shift + Q` / `motionwm stop`), emergency stop, and crash recovery (`motionwm recover` via `RecoveryJournal`). Never leave user windows or shell UI stuck hidden.
+- **Keep config, Settings UI, and shortcuts in sync:**
+  - New TOML options in [src/config.rs](src/config.rs) must preserve backward compatibility (`#[serde(default)]`), be documented in [config.example.toml](config.example.toml), and use matching defaults in [desktop/ui/Settings.cs](desktop/ui/Settings.cs) (verified by `tests/settings.rs`).
+  - New default shortcuts in [src/input.rs](src/input.rs) and [src/input/bindings.rs](src/input/bindings.rs) must be added to [desktop/ui/shortcuts.txt](desktop/ui/shortcuts.txt) (verified by `the_settings_show_what_the_shortcuts_do`).
+- **Keep the animation path fast:** Do not put config parsing, file I/O, or blocking Win32 calls inside the animation frame loop.
+- **Follow Rust lints:** `unsafe_op_in_unsafe_fn` and `unused_must_use` are denied in [Cargo.toml](Cargo.toml). Keep `unsafe` blocks narrow and documented, and avoid `dbg!`, `todo!`, or `unimplemented!`.
+- **Add tests:** Include unit or integration tests for new logic, config parsing, bindings, IPC, or recovery paths.
+
+## Required Checks Before Opening a PR
+
+Run these checks from the repository root and confirm they pass:
+
+```powershell
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets --all-features -- -D warnings
+```
+
+If you changed anything under `desktop/`, `config.example.toml`, config defaults, or shortcuts, also build and test the desktop helpers:
+
+```powershell
+cargo build --release --locked --bin motionwm
+.\desktop\test-settings.ps1
+.\desktop\build-tray.ps1
+.\desktop\build-settings.ps1
+```
+
+## Live Desktop Verification
+
+For changes that touch tiling, motion, input hooks, or Win32 shell behavior:
+
+1. Exit any running MotionWM instance (**Alt + Shift + Q** or tray → **Exit**).
+2. Build and install locally with `cargo build --release --locked --bin motionwm` followed by `.\desktop\install.ps1` (or run `.\target\release\motionwm.exe session --opt-in` directly).
+3. Verify the feature on your desktop, confirm **Alt + Shift + Q** restores everything cleanly, and mention what you tested in your PR description (include Windows build, refresh rate, and scaling for motion changes).

@@ -157,6 +157,10 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 When you report a motion problem, include the Windows build, refresh rates, scaling, the layout and the exact steps. Remove private window titles and messages from recordings first.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for branching, desktop safety rules, and required checks before opening a pull request.
+
 ## License
 
 [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.
