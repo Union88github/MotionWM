@@ -269,6 +269,22 @@ impl Default for InputSection {
     }
 }
 
+/// Automatic update checks of the tray.
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdatesSection {
+    /// Checks GitHub Releases when the tray starts.
+    pub check_on_startup: bool,
+}
+
+impl Default for UpdatesSection {
+    fn default() -> Self {
+        Self {
+            check_on_startup: true,
+        }
+    }
+}
+
 /// How the desktop as a whole behaves.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -504,6 +520,8 @@ pub struct MotionConfig {
     pub input: InputSection,
     #[serde(default)]
     pub bar_compat: BarCompatSection,
+    #[serde(default)]
+    pub updates: UpdatesSection,
     #[serde(default)]
     pub rules: Vec<WindowRule>,
     #[serde(default)]
@@ -807,4 +825,21 @@ pub(crate) fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
     let g = u8::from_str_radix(&s[3..5], 16).ok()?;
     let b = u8::from_str_radix(&s[5..7], 16).ok()?;
     Some([r, g, b])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_section_defaults_to_checks_and_rejects_unknown_fields() {
+        let default = MotionConfig::from_toml_str("").expect("empty config parses");
+        assert!(default.updates.check_on_startup);
+
+        let disabled = MotionConfig::from_toml_str("[updates]\ncheck_on_startup = false")
+            .expect("explicit false parses");
+        assert!(!disabled.updates.check_on_startup);
+
+        assert!(MotionConfig::from_toml_str("[updates]\nunknown_option = true").is_err());
+    }
 }
