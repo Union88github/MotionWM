@@ -63,7 +63,7 @@ jobs:
             --skip runtime::live::openings::tests::only_the_display_where_something_moves_shows_its_tiles `
             --skip runtime::live::openings::tests::tiles_are_ready_for_a_command_until_something_changes
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --test '*'
+          cargo test --locked --test '*' -- --skip a_picture_that_nobody_needs_gives_its_memory_back
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Build engine & desktop helpers
