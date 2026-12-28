@@ -10,7 +10,7 @@ use crate::displays::GapConfig;
 use crate::input::Bindings;
 use crate::layout::{
     DEFAULT_INNER_GAP_LOGICAL_PX, DEFAULT_OUTER_GAP_LOGICAL_PX, LOCAL_WORKSPACES,
-    MAX_LOCAL_WORKSPACES, Rect, SplitAxis,
+    MAX_LOCAL_WORKSPACES, Rect, SplitAxis, scale_logical_px,
 };
 use crate::model::LayoutMode;
 use crate::rules::{RuleEngine, RuleError, WindowRule};
@@ -21,6 +21,26 @@ pub struct GapsSection {
     pub inner_logical_px: u32,
     #[serde(default = "default_outer")]
     pub outer_logical_px: u32,
+    #[serde(default)]
+    pub reserved_top_logical_px: u32,
+    #[serde(default)]
+    pub reserved_right_logical_px: u32,
+    #[serde(default)]
+    pub reserved_bottom_logical_px: u32,
+    #[serde(default)]
+    pub reserved_left_logical_px: u32,
+}
+
+impl GapsSection {
+    /// Returns per-edge reserved margins scaled to physical pixels as `(left, top, right, bottom)`.
+    pub fn reserved_px(&self, dpi: u32) -> (i32, i32, i32, i32) {
+        (
+            scale_logical_px(self.reserved_left_logical_px, dpi),
+            scale_logical_px(self.reserved_top_logical_px, dpi),
+            scale_logical_px(self.reserved_right_logical_px, dpi),
+            scale_logical_px(self.reserved_bottom_logical_px, dpi),
+        )
+    }
 }
 
 const fn default_inner() -> u32 {
@@ -36,6 +56,10 @@ impl Default for GapsSection {
         Self {
             inner_logical_px: DEFAULT_INNER_GAP_LOGICAL_PX,
             outer_logical_px: DEFAULT_OUTER_GAP_LOGICAL_PX,
+            reserved_top_logical_px: 0,
+            reserved_right_logical_px: 0,
+            reserved_bottom_logical_px: 0,
+            reserved_left_logical_px: 0,
         }
     }
 }
@@ -708,6 +732,27 @@ impl MotionConfig {
                 "logical gap values must be <= 128 px".to_owned(),
             ));
         }
+        for (name, value) in [
+            ("reserved_top_logical_px", self.gaps.reserved_top_logical_px),
+            (
+                "reserved_right_logical_px",
+                self.gaps.reserved_right_logical_px,
+            ),
+            (
+                "reserved_bottom_logical_px",
+                self.gaps.reserved_bottom_logical_px,
+            ),
+            (
+                "reserved_left_logical_px",
+                self.gaps.reserved_left_logical_px,
+            ),
+        ] {
+            if value > 512 {
+                return Err(ConfigError::Validation(format!(
+                    "gaps.{name} must be <= 512 px (got {value})"
+                )));
+            }
+        }
         if self.input.bare_win_message.trim().is_empty() {
             return Err(ConfigError::Validation(
                 "input.bare_win_message must not be empty".to_owned(),
@@ -804,6 +849,10 @@ impl MotionConfig {
         GapConfig {
             inner_logical_px: self.gaps.inner_logical_px,
             outer_logical_px: self.gaps.outer_logical_px,
+            reserved_top_logical_px: self.gaps.reserved_top_logical_px,
+            reserved_right_logical_px: self.gaps.reserved_right_logical_px,
+            reserved_bottom_logical_px: self.gaps.reserved_bottom_logical_px,
+            reserved_left_logical_px: self.gaps.reserved_left_logical_px,
         }
     }
 
