@@ -127,6 +127,10 @@ bind_addr = "127.0.0.1:6123"
 # Restart MotionWM after changing this section. The built-in bar needs no grant.
 # trusted_clients = ['C:\Program Files\glzr.io\Zebar\zebar.exe']
 
+[updates]
+# Check GitHub Releases for a newer MotionWM when the tray starts.
+check_on_startup = true
+
 # Example application rules (Caelestia, Wincast, League of Legends / Riot, and MotionWM lab
 # surfaces are already excluded by built-in safety rules).
 # Available matchers (case-insensitive; trailing ".exe" is stripped automatically):

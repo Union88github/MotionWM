@@ -312,6 +312,7 @@ namespace MotionWM.Desktop
                     var launcher = new TextBox { Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
                     Row("Left Win launcher message", launcher, 205);
+                    Toggle("updates", "check_on_startup", "Check for updates on startup", true);
                     break;
                 case ShortcutPage:
                     ShowShortcuts();

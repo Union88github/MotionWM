@@ -10,7 +10,24 @@ MotionWM also keeps the colors of your apps in `%LOCALAPPDATA%\MotionWM`, and th
 
 An update or removal first asks the running copy to restore your windows and exit. If MotionWM runs as administrator or was built before 0.1.0, that is not possible. Choose **Exit** in the tray yourself, then run the installer again.
 
-To go back to an older version, run its installer. An older version does not start if the configuration has something that it does not know. Before you go back to 0.1.2, remove `[hyprland.bindings]` and `[niri.bindings]`, and shortcuts for commands that came with 0.2.0.
+To go back to an older version, run its installer. An older version does not start if the configuration has something that it does not know. Before you go back to 0.2.2 or earlier, remove `[updates]`. Before you go back to 0.1.2, also remove `[hyprland.bindings]` and `[niri.bindings]`, and shortcuts for commands that came with 0.2.0.
+
+## Updates
+
+MotionWM checks GitHub Releases when the tray starts and notifies you when a newer version is out. You can also check at any time with **Check for updates** in the tray menu. If an update is available, click the notification or choose **Install update** in the tray menu. MotionWM downloads the installer and `SHA256SUMS.txt` from that release and starts the installer only when the file's SHA-256 matches the checksum, so a damaged or replaced download stays unopened. The installer then closes MotionWM, replaces the files and starts the tray again.
+
+For a portable ZIP copy, clicking the notification or choosing **Download update** opens the release page on GitHub so you can download the new ZIP. Choose **Exit** in the tray menu and close Settings if it is open, then unpack the new ZIP over your existing copy and start `MotionWMTray.exe` again. Your configuration in `%APPDATA%\MotionWM` stays as it is.
+
+MotionWM does not run the installer automatically when it is running as administrator. Clicking the notification or choosing **Download update** then opens the release page instead, so you can exit MotionWM and run the installer yourself.
+
+To turn the startup check off, clear **Check for updates on startup** under **Settings → Input**, or set this in `%APPDATA%\MotionWM\config.toml`:
+
+```toml
+[updates]
+check_on_startup = false
+```
+
+You can still update by hand at any time by running the installer from the release page.
 
 ## Install from source
 
