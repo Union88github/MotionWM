@@ -284,6 +284,19 @@ static class SettingsSmoke
             Check(doc.Get("hyprland.bindings","Win+Alt+X","") == "swap --direction left", "and has a list of its own");
             f.Navigate(1);
             Find<NumericUpDown>(f, "border_width").Value = 3;
+            Find<CheckBox>(f, "custom_border_radius").Checked = true;
+            f.Navigate(1);
+            Find<NumericUpDown>(f, "border_radius").Value = 10;
+            Find<CheckBox>(f, "grouped_borders").Checked = true;
+            Find<CheckBox>(f, "light_mode_borders").Checked = true;
+            f.Navigate(1);
+            Check(Find<Button>(f, "light_stacked_focused_border_hex").Text == "#f9e2af" &&
+                Find<Button>(f, "light_stacked_unfocused_border_hex").Text == "#585b70" &&
+                doc.Get("appearance", "light_stacked_focused_border_hex", "") == "" &&
+                doc.Get("appearance", "light_stacked_unfocused_border_hex", "") == "",
+                "omitted light stacked swatches show inherited dark stacked colors without writing");
+            Find<NumericUpDown>(f, "stack_bar_height").Value = 30;
+            Find<CheckBox>(f, "stack_bar_rounded").Checked = false;
             Find<CheckBox>(f, "hide_taskbar").Checked = true;
             Check(f.AddTrustedBar(@"C:\Program Files\glzr.io\Zebar\zebar.exe") &&
                 !f.AddTrustedBar(@"c:\program files\glzr.io\zebar\zebar.exe"),
@@ -311,6 +324,11 @@ static class SettingsSmoke
             Find<NumericUpDown>(f, "resize_step_percent").Value = 4;
             Find<CheckBox>(f, "check_on_startup").Checked = false;
             Check(doc.Get("appearance","border_width","") == "3" &&
+                doc.Get("appearance","border_radius","") == "10" &&
+                doc.Get("appearance","stacked_focused_border_hex","") == "#f9e2af" &&
+                doc.Get("appearance","light_focused_border_hex","") == "#1e66f5" &&
+                doc.Get("appearance","stack_bar_height","") == "30" &&
+                doc.Get("appearance","stack_bar_rounded","") == "false" &&
                 doc.Get("appearance","hide_taskbar","") == "true" &&
                 doc.Get("motion","workspace_switch_ms","") == "177" &&
                 doc.Get("layout","mouse_follows_focus","") == "true" &&
@@ -373,6 +391,18 @@ static class SettingsSmoke
             }).GetAwaiter().GetResult();
             Check(warning == "placement failed" && File.ReadAllText(path) == original &&
                 File.ReadAllText(path + ".bak") == "# \u2603", "surface failed placement after a successful save");
+
+            string lightOnlyPath = Path.Combine(Path.GetDirectoryName(path), "light-stacked-only.toml");
+            File.WriteAllText(lightOnlyPath, "[appearance]\nlight_stacked_focused_border_hex = \"#123456\"\n");
+            using (var lightOnly = new Settings(lightOnlyPath))
+            {
+                lightOnly.Navigate(1);
+                Check(Find<CheckBox>(lightOnly, "grouped_borders").Checked &&
+                    Find<CheckBox>(lightOnly, "light_mode_borders").Checked &&
+                    Find<Button>(lightOnly, "light_stacked_focused_border_hex").Text == "#123456",
+                    "light_stacked_* alone enables grouped and light switches");
+            }
+            File.Delete(lightOnlyPath);
         }
     }
 }
