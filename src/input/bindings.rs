@@ -234,7 +234,7 @@ impl Bindings {
                     delta_percent,
                 },
                 C::ResizeStep { axis, grow } => {
-                    let step = cfg.input.resize_step_percent;
+                    let step = cfg.input.resize_step_percent.clamp(1, 25);
                     M::Resize {
                         axis,
                         delta_percent: if grow { step } else { -step },
@@ -535,6 +535,9 @@ mod tests {
         assert_eq!(press(&config, "Ctrl+Alt+F12"), step(ResizeAxis::Height, -5));
         assert_eq!(press(&config, "Ctrl+Alt+F9"), step(ResizeAxis::Width, 5));
         assert_eq!(press(&config, "Ctrl+Alt+F10"), step(ResizeAxis::Width, -5));
+        // An out-of-range resize_step_percent is rejected cleanly without overflow on -step.
+        let overflow = "[input]\nresize_step_percent = -2147483648\n[bindings]\n\"Alt+Minus\" = \"resize --width -step\"\n";
+        assert!(MotionConfig::from_toml_str(overflow).is_err());
     }
 
     #[test]

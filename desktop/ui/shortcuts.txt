@@ -49,7 +49,7 @@ both | Alt+T | toggle-floating | Float or tile the window
 both | Alt+Shift+T | focus --toggle-floating | Switch focus between tiled and floating windows
 both | Alt+Shift+F | toggle-fullscreen | Full screen, and back
 both | Alt+Shift+E | mode resize | Resize with the arrow keys
-both | Alt+Plus | resize --width step | Wider, one step
+both | Alt+Plus | resize --width step | Wider, one step (=/+ key without Shift)
 both | Alt+Minus | resize --width -step | Narrower, one step
 both | Alt+Shift+Plus | resize --height step | Taller, one step
 both | Alt+Shift+Minus | resize --height -step | Shorter, one step

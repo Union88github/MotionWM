@@ -70,7 +70,7 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Win</kbd> + left mouse button | Move the window under the pointer |
 | <kbd>Win</kbd> + right mouse button | Resize it |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd> | Resize with the arrow keys, <kbd>Esc</kbd> to finish |
-| <kbd>Alt</kbd> + <kbd>+</kbd> / <kbd>-</kbd> | Resize the window wider or narrower |
+| <kbd>Alt</kbd> + <kbd>=</kbd> / <kbd>-</kbd> | Resize the window wider or narrower (unshifted `=/+` key, where the layout supports horizontal resizing) |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>+</kbd> / <kbd>-</kbd> | Resize it taller or shorter, also inside a column |
 | <kbd>Alt</kbd> + <kbd>T</kbd> | Float or tile the app |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> | Switch focus between tiled and floating windows |
