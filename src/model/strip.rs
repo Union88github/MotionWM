@@ -700,19 +700,31 @@ fn share_of(length: i32, space: i32, gap: i32) -> i32 {
 }
 
 impl WorkspaceModel {
-    /// How one sees a tile that its strip puts here. A window may hang over the edge of a
-    /// display, and a bar there covers it. But it must not reach another display.
+    /// Whether this side of a strip must clip hanging tiles at `work_rect` instead of letting
+    /// a real window cross into an adjacent display or a wide bar.
+    fn clips_edge(&self, monitor: usize, side: Direction) -> bool {
+        let mon = &self.monitors[monitor];
+        let (work, screen) = (mon.spec.work_rect, mon.spec.monitor_rect);
+        let widest = crate::layout::scale_logical_px(FRAME_LOGICAL_PX, mon.spec.dpi);
+        self.adjacent_monitor(monitor, side).is_some()
+            || work.edge(side).abs_diff(screen.edge(side)) > widest.unsigned_abs()
+    }
+
+    /// How one sees a tile that its strip puts here. A window may hang over a free edge of a
+    /// display, or below a thin frame there. At an edge next to another display or a wide bar,
+    /// it stays hidden and a clipped live picture stands in for it.
     fn part_of(&self, monitor: usize, axis: SplitAxis, area: Rect, tile: Rect) -> Part {
         let (from, to) = area.span(axis);
         let (start, end) = tile.span(axis);
         if end.min(to) - start.max(from) < LEAST_PART_PX.min(end - start) {
             return Part::Nothing;
         }
-        let screen = self.monitors[monitor].spec.monitor_rect;
-        let (first, last) = screen.span(axis);
+        let work = self.monitors[monitor].spec.work_rect;
+        let (first, last) = work.span(axis);
         let [before, behind] = ends(axis);
-        let is_closed = |side| self.adjacent_monitor(monitor, side).is_some();
-        if (start < first && is_closed(before)) || (end > last && is_closed(behind)) {
+        if (start < first && self.clips_edge(monitor, before))
+            || (end > last && self.clips_edge(monitor, behind))
+        {
             Part::Picture
         } else {
             Part::Window
@@ -954,11 +966,9 @@ impl WorkspaceModel {
             return area;
         }
         let ends = ends(ws.strip.axis);
-        let widest = crate::layout::scale_logical_px(FRAME_LOGICAL_PX, mon.spec.dpi);
         let edge = |side: Direction| {
             let (near, far) = (area.edge(side), screen.edge(side));
-            let is_free = ends.contains(&side) && self.adjacent_monitor(monitor, side).is_none();
-            let goes_on = is_free && near.abs_diff(far) <= widest.unsigned_abs();
+            let goes_on = ends.contains(&side) && !self.clips_edge(monitor, side);
             if goes_on { far } else { near }
         };
         Rect::from_ltrb(
