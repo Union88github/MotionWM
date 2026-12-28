@@ -147,6 +147,15 @@ static class SettingsSmoke
                 !String.IsNullOrEmpty(chromeTip.GetToolTip(reloadBtn)),
                 "sidebar tabs and footer buttons have tooltips");
 
+            // Busy state disables footer actions without disabling the form itself (avoids focus/repaint blink).
+            var setBusy = typeof(Settings).GetMethod("SetBusy", BindingFlags.Instance | BindingFlags.NonPublic);
+            setBusy.Invoke(f, new object[] { true });
+            Check(f.Enabled && !saveBtn.Enabled && !checkBtn.Enabled && !reloadBtn.Enabled,
+                "busy state keeps form enabled while disabling footer actions");
+            setBusy.Invoke(f, new object[] { false });
+            Check(f.Enabled && !saveBtn.Enabled && checkBtn.Enabled && reloadBtn.Enabled,
+                "clearing busy state restores footer actions cleanly");
+
             for (int i = 0; i < 6; i++) f.Navigate(i);
             Check(doc.Text == original, "opening all six pages is read-only");
 

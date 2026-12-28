@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace MotionWM.Desktop
@@ -87,15 +88,22 @@ namespace MotionWM.Desktop
             { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." }
         };
 
+        const int WM_SETREDRAW = 0x000B;
+        const uint RDW_INVALIDATE = 0x0001, RDW_ERASE = 0x0004, RDW_ALLCHILDREN = 0x0080,
+            RDW_UPDATENOW = 0x0100, RDW_FRAME = 0x0400;
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
+
         readonly string path;
         readonly Document document;
         readonly Button[] tabs = new Button[Pages.Length];
-        readonly Panel scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Canvas };
+        readonly Panel scroll = new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Canvas };
         readonly Label heading, description, status;
         readonly Button save, revert, check;
         readonly ToolTip chromeTip, pageTip;
         readonly Font small, bold, title, mono, navIcon;
         readonly float ratio;
+        List<Control> pending;
         int page = -1;
         string shownStyle;
         string original;
@@ -106,9 +114,27 @@ namespace MotionWM.Desktop
         Padding Pad(int x, int y) { return new Padding(Px(x), Px(y), Px(x), Px(y)); }
         bool Dirty { get { return original != document.Text; } }
 
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.Style |= 0x02000000; // WS_CLIPCHILDREN
+                return cp;
+            }
+        }
+
+        static void SetRedraw(Control control, bool enabled)
+        {
+            if (control == null || !control.IsHandleCreated) return;
+            SendMessage(control.Handle, WM_SETREDRAW, enabled ? new IntPtr(1) : IntPtr.Zero, IntPtr.Zero);
+            if (enabled) RedrawWindow(control.Handle, IntPtr.Zero, IntPtr.Zero,
+                RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+
         static ToolTip CreateToolTip()
         {
-            return new ToolTip { AutoPopDelay = 12000, InitialDelay = 350, ReshowDelay = 150, ShowAlways = true };
+            return new ToolTip { AutoPopDelay = 12000, InitialDelay = 450, ReshowDelay = 250, ShowAlways = true };
         }
 
         static void Hint(ToolTip target, Control control, string text)
@@ -167,6 +193,7 @@ namespace MotionWM.Desktop
             Text = "MotionWM Settings";
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.Manual;
+            DoubleBuffered = true;
             using (var g = CreateGraphics()) ratio = g.DpiX / 96f;
 
             Font = new Font("Segoe UI", 10f);
@@ -180,7 +207,7 @@ namespace MotionWM.Desktop
             MinimumSize = new Size(Math.Min(work.Width, Px(530)), Math.Min(work.Height, Px(440)));
             Bounds = CenteredBounds(work, new Size(Px(932), Px(809)), MinimumSize);
 
-            var sidebar = new Panel { Dock = DockStyle.Left, BackColor = Ink, Width = Px(176) };
+            var sidebar = new BufferedPanel { Dock = DockStyle.Left, BackColor = Ink, Width = Px(176) };
             var brand = new PictureBox { Dock = DockStyle.Top, Height = Px(90) };
             brand.Paint += delegate(object sender, PaintEventArgs e)
             {
@@ -204,13 +231,13 @@ namespace MotionWM.Desktop
                         TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
                     if (page == index) e.Graphics.FillRectangle(Brushes.DeepSkyBlue, 0, Px(8), Px(3), tab.Height - Px(16));
                 };
-                tab.Click += delegate { Navigate(index); };
+                tab.Click += delegate { if (!busy && index != page) Navigate(index); };
                 Hint(chromeTip, tab, TabHints[i]);
                 sidebar.Controls.Add(tab);
                 tabs[i] = tab;
             }
             sidebar.Controls.Add(brand);
-            var footer = new Panel { Dock = DockStyle.Bottom, Height = Px(70), Padding = Pad(14, 16), BackColor = Color.White };
+            var footer = new BufferedPanel { Dock = DockStyle.Bottom, Height = Px(70), Padding = Pad(14, 16), BackColor = Color.White };
             status = LabelFor("", small, Muted, DockStyle.Fill);
             check = ButtonFor("Validate", Canvas, Ink);
             check.Name = "validate";
@@ -229,7 +256,7 @@ namespace MotionWM.Desktop
             save.Click += delegate { ValidateAndSave(true); };
             revert.Click += delegate
             {
-                if (!ConfirmDiscard()) return;
+                if (busy || !ConfirmDiscard()) return;
                 try
                 {
                     original = document.Text = ConfigStore.Read(path);
@@ -245,7 +272,7 @@ namespace MotionWM.Desktop
                 footer.Controls.Add(b);
                 footer.Controls.Add(new Panel { Width = Px(7), Dock = DockStyle.Right });
             }
-            var header = new Panel { Dock = DockStyle.Top, Height = Px(90), Padding = new Padding(Px(26), Px(14), Px(12), Px(9)) };
+            var header = new BufferedPanel { Dock = DockStyle.Top, Height = Px(90), Padding = new Padding(Px(26), Px(14), Px(12), Px(9)) };
             heading = LabelFor("", title, Ink, DockStyle.Top);
             heading.Height = Px(36);
             description = LabelFor("", small, Muted, DockStyle.Fill);
@@ -295,13 +322,22 @@ namespace MotionWM.Desktop
             MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
+        void SetBusy(bool value)
+        {
+            busy = value;
+            save.Enabled = !value && Dirty;
+            check.Enabled = !value;
+            revert.Enabled = !value;
+            Cursor = value ? Cursors.WaitCursor : Cursors.Default;
+        }
+
         async void ValidateAndSave(bool apply)
         {
+            if (busy) return;
             ValidateChildren();
             if (apply && !Dirty) { Changed(); return; }
-            busy = true;
-            Enabled = false;
-            status.Text = "Checking with MotionWM…";
+            SetBusy(true);
+            status.Text = "Checking with MotionWM\u2026";
             try
             {
                 string response = await ConfigStore.Validate(path, original, document.Text, apply);
@@ -309,7 +345,6 @@ namespace MotionWM.Desktop
                 else
                 {
                     original = document.Text;
-                    save.Enabled = false;
                     status.Text = response == null ? "Saved and applied" : "Saved to disk";
                     if (response != null)
                         MessageBox.Show(this, "File saved. MotionWM could not confirm the update.\n\n" + response,
@@ -317,7 +352,7 @@ namespace MotionWM.Desktop
                 }
             }
             catch (Exception ex) { Changed(); Error(ex); }
-            finally { Enabled = true; busy = false; }
+            finally { SetBusy(false); }
         }
 
         Label LabelFor(string value, Font font, Color color, DockStyle dock)
@@ -328,7 +363,7 @@ namespace MotionWM.Desktop
 
         Button ButtonFor(string value, Color background, Color text)
         {
-            var b = new Button { FlatStyle = FlatStyle.Flat, Text = value, BackColor = background,
+            var b = new BufferedButton { FlatStyle = FlatStyle.Flat, Text = value, BackColor = background,
                 ForeColor = text, Font = bold, Cursor = Cursors.Hand, UseVisualStyleBackColor = false };
             b.FlatAppearance.BorderSize = 0;
             return b;
@@ -336,13 +371,16 @@ namespace MotionWM.Desktop
 
         void Changed()
         {
-            save.Enabled = Dirty;
-            status.Text = Dirty ? "Unsaved changes" : Path.GetFileName(path);
+            bool dirty = Dirty;
+            if (!busy && save.Enabled != dirty) save.Enabled = dirty;
+            string nextStatus = dirty ? "Unsaved changes" : Path.GetFileName(path);
+            if (status.Text != nextStatus) status.Text = nextStatus;
             if (preview != null) preview.Invalidate();
         }
 
         internal void Navigate(int index)
         {
+            if (busy) return;
             if (index != TomlPage && !document.CanEdit)
             {
                 if (page != TomlPage) Navigate(TomlPage);
@@ -352,19 +390,25 @@ namespace MotionWM.Desktop
             page = index;
             for (int i = 0; i < tabs.Length; ++i)
             {
-                tabs[i].BackColor = page == i ? Color.FromArgb(31, 54, 84) : Ink;
-                tabs[i].ForeColor = page == i ? Color.FromArgb(127, 207, 255) : Color.FromArgb(214, 224, 240);
+                Color nextBg = page == i ? Color.FromArgb(31, 54, 84) : Ink;
+                Color nextFg = page == i ? Color.FromArgb(127, 207, 255) : Color.FromArgb(214, 224, 240);
+                if (tabs[i].BackColor != nextBg) tabs[i].BackColor = nextBg;
+                if (tabs[i].ForeColor != nextFg) tabs[i].ForeColor = nextFg;
             }
             heading.Text = Pages[page];
             description.Text = Subtitles[page];
+            SetRedraw(scroll, false);
             scroll.SuspendLayout();
-            scroll.AutoScrollPosition = Point.Empty;
-            pageTip.RemoveAll();
-            while (scroll.Controls.Count > 0) scroll.Controls[0].Dispose();
-            scroll.Padding = new Padding(Px(26), 0, Px(26), Px(18));
-            preview = null;
-            switch (page)
+            try
             {
+                scroll.AutoScrollPosition = Point.Empty;
+                pageTip.RemoveAll();
+                while (scroll.Controls.Count > 0) scroll.Controls[0].Dispose();
+                scroll.Padding = new Padding(Px(26), 0, Px(26), Px(18));
+                preview = null;
+                pending = new List<Control>();
+                switch (page)
+                {
                 case 0:
                     preview = new PictureBox { Height = Px(82), BackColor = Ink, Dock = DockStyle.Top };
                     preview.Paint += DrawLayout;
@@ -455,22 +499,37 @@ namespace MotionWM.Desktop
                     };
                     scroll.Controls.Add(editor);
                     break;
+                }
+                if (pending.Count > 0)
+                {
+                    pending.Reverse();
+                    scroll.Controls.AddRange(pending.ToArray());
+                }
+                pending = null;
             }
-            scroll.ResumeLayout(true);
+            finally
+            {
+                scroll.ResumeLayout(true);
+                SetRedraw(scroll, true);
+            }
             Changed();
         }
 
         void Append(Control item)
         {
-            scroll.Controls.Add(item);
-            item.BringToFront();
+            if (pending != null) pending.Add(item);
+            else
+            {
+                scroll.Controls.Add(item);
+                item.BringToFront();
+            }
         }
 
         void Row(string label, Control field, int width, string tipText = null)
         {
             field.AccessibleName = label;
-            var row = new Panel { Height = Px(53), Dock = DockStyle.Top, BackColor = Color.White };
-            var right = new Panel { Width = Px(width + 20), Dock = DockStyle.Right };
+            var row = new BufferedPanel { Height = Px(53), Dock = DockStyle.Top, BackColor = Color.White };
+            var right = new BufferedPanel { Width = Px(width + 20), Dock = DockStyle.Right };
             field.Width = Px(width);
             field.Top = (row.Height - field.Height) / 2;
             right.Controls.Add(field);
@@ -478,7 +537,12 @@ namespace MotionWM.Desktop
             caption.Padding = new Padding(Px(18), 0, 0, 0);
             row.Controls.Add(caption);
             row.Controls.Add(right);
-            if (!String.IsNullOrEmpty(tipText)) Hint(pageTip, row, tipText);
+            if (!String.IsNullOrEmpty(tipText))
+            {
+                pageTip.SetToolTip(row, tipText);
+                pageTip.SetToolTip(caption, tipText);
+                Hint(pageTip, field, tipText);
+            }
             Append(row);
             Append(new Panel { Dock = DockStyle.Top, Height = 1 });
         }
@@ -556,7 +620,7 @@ namespace MotionWM.Desktop
         /// A few buttons side by side. One of them is on, and the rest of the page depends on it.
         void Pick(string name, string label, string[] values, string value, Action<string> choose, string tipText = null)
         {
-            var field = new Panel { Name = name, Height = Px(33), BackColor = Canvas };
+            var field = new BufferedPanel { Name = name, Height = Px(33), BackColor = Canvas };
             for (int i = 0; i < values.Length; i++)
             {
                 string own = values[i];
@@ -670,7 +734,7 @@ namespace MotionWM.Desktop
 
         void TrustedBars()
         {
-            var card = new Panel { Height = Px(192), Dock = DockStyle.Top, BackColor = Color.White,
+            var card = new BufferedPanel { Height = Px(192), Dock = DockStyle.Top, BackColor = Color.White,
                 Padding = new Padding(Px(18), Px(12), Px(18), Px(12)) };
             var header = LabelFor("Trusted status bar executables (restart MotionWM after changing)", Font, Ink, DockStyle.Top);
             header.Height = Px(26);
@@ -681,7 +745,7 @@ namespace MotionWM.Desktop
             var list = new ListBox { Name = "trusted_clients", AccessibleName = "Trusted status bars",
                 Dock = DockStyle.Fill, Font = mono, BorderStyle = BorderStyle.FixedSingle,
                 BackColor = Canvas, ForeColor = Ink, IntegralHeight = false };
-            var actions = new Panel { Dock = DockStyle.Right, Width = Px(122), Padding = new Padding(Px(10), 0, 0, 0) };
+            var actions = new BufferedPanel { Dock = DockStyle.Right, Width = Px(122), Padding = new Padding(Px(10), 0, 0, 0) };
             var addZebar = ButtonFor("Add Zebar", Accent, Color.White);
             addZebar.Name = "add_zebar";
             var browse = ButtonFor("Browse\u2026", Canvas, Ink);
@@ -749,7 +813,7 @@ namespace MotionWM.Desktop
                 actions.Controls.Add(b);
                 actions.Controls.Add(new Panel { Dock = DockStyle.Top, Height = Px(6) });
             }
-            var body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0, Px(6), 0, Px(6)) };
+            var body = new BufferedPanel { Dock = DockStyle.Fill, Padding = new Padding(0, Px(6), 0, Px(6)) };
             body.Controls.Add(list);
             body.Controls.Add(actions);
             card.Controls.Add(body);
@@ -786,6 +850,34 @@ namespace MotionWM.Desktop
                 }
             };
             Row(label, field, 130, TipFor(section, key));
+        }
+
+        sealed class BufferedPanel : Panel
+        {
+            public BufferedPanel()
+            {
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    var cp = base.CreateParams;
+                    cp.Style |= 0x02000000; // WS_CLIPCHILDREN
+                    return cp;
+                }
+            }
+        }
+
+        sealed class BufferedButton : Button
+        {
+            public BufferedButton()
+            {
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            }
         }
 
         sealed class Switch : CheckBox
