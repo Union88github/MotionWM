@@ -1057,13 +1057,23 @@ fn detect_bar_insets_handles_non_appbar_bars_appbars_pills_and_ignores_dialogs()
         (0, 70, 0, 0)
     );
 
-    // Centered Settings dialog or tall window must never be treated as a bar.
+    // Centered Settings dialog, tall window, or near-edge dialogs (> 96 logical px thick)
+    // must never be treated as a bar.
     assert_eq!(
         detect_bar_insets(primary, 168, &[Rect::new(900, 400, 1000, 800)]),
         (0, 0, 0, 0)
     );
     assert_eq!(
         detect_bar_insets(primary, 168, &[Rect::new(0, 0, 2880, 600)]),
+        (0, 0, 0, 0)
+    );
+    let fhd = Rect::new(0, 0, 1920, 1080);
+    assert_eq!(
+        detect_bar_insets(fhd, 96, &[Rect::new(400, 10, 1000, 150)]),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        detect_bar_insets(fhd, 96, &[Rect::new(10, 200, 150, 700)]),
         (0, 0, 0, 0)
     );
 }

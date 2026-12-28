@@ -191,7 +191,11 @@ namespace MotionWM.Desktop
             return Quote(s);
         }
 
-        // Locates a `key = [...]` value span (single-line or multi-line) within `section`.
+        static readonly Regex ArrayStart = new Regex(
+            @"(?m)^[ \t]*(?<field>[\w-]+|""(?:\\.|[^""\\\r\n])*""|'[^'\r\n]*')[ \t]*=[ \t]*\[");
+
+        // Locates a `key = [...]` value span (single-line or multi-line) within `section`,
+        // matching both bare and quoted TOML keys while preserving original key spelling.
         bool FindArraySpan(string section, string key, out int valueStart, out int valueEnd)
         {
             valueStart = -1;
@@ -201,10 +205,17 @@ namespace MotionWM.Desktop
             int secStart = head.Index + head.Length;
             Match next = Header.Match(Text, secStart);
             int secEnd = next.Success ? next.Index : Text.Length;
-            var keyRx = new Regex(@"(?m)^[ \t]*" + Regex.Escape(key) + @"[ \t]*=[ \t]*\[");
-            Match m = keyRx.Match(Text, secStart, secEnd - secStart);
-            if (!m.Success) return false;
-            int open = m.Index + m.Length - 1;
+            Match matched = null;
+            for (Match m = ArrayStart.Match(Text, secStart, secEnd - secStart); m.Success && m.Index < secEnd; m = m.NextMatch())
+            {
+                if (Plain(m.Groups["field"].Value) == key)
+                {
+                    matched = m;
+                    break;
+                }
+            }
+            if (matched == null) return false;
+            int open = matched.Index + matched.Length - 1;
             char quote = '\0';
             bool escape = false;
             bool inComment = false;

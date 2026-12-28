@@ -437,16 +437,22 @@ impl LiveSession {
     /// Measures visible top-level windows of connected external `trusted_clients`
     /// bars to reserve space automatically for non-AppBar bars (such as Zebar)
     /// without double-padding AppBars (such as Caelestia or docked Zebar).
-    pub(super) fn bar_insets_for(&self, raw_displays: &[DisplayInfo]) -> Vec<(i32, i32, i32, i32)> {
-        let pids = self
+    pub(super) fn bar_insets_for(
+        &mut self,
+        raw_displays: &[DisplayInfo],
+    ) -> Vec<(i32, i32, i32, i32)> {
+        let hosts = self
             .bars
             .server
             .as_ref()
-            .map_or_else(Vec::new, CompatWsServer::connected_bar_pids);
-        if pids.is_empty() {
+            .map_or_else(Vec::new, CompatWsServer::connected_bar_hosts);
+        if hosts.is_empty() {
+            self.desktop.tracked_bar_hwnds.clear();
             return vec![(0, 0, 0, 0); raw_displays.len()];
         }
-        let rects = Win32Backend::visible_window_rects_for_pids(&pids);
+        let bar_windows = Win32Backend::visible_bar_windows_for_hosts(&hosts);
+        self.desktop.tracked_bar_hwnds = bar_windows.iter().map(|&(hwnd, _)| hwnd).collect();
+        let rects: Vec<Rect> = bar_windows.into_iter().map(|(_, rect)| rect).collect();
         raw_displays
             .iter()
             .map(|d| detect_bar_insets(d.work_rect, d.dpi_x, &rects))
@@ -455,13 +461,13 @@ impl LiveSession {
 
     pub(super) fn refresh_displays(&mut self, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
-        let pids = self
+        let hosts = self
             .bars
             .server
             .as_ref()
-            .map_or_else(Vec::new, CompatWsServer::connected_bar_pids);
-        if pids != self.desktop.connected_bar_pids {
-            self.desktop.connected_bar_pids = pids;
+            .map_or_else(Vec::new, CompatWsServer::connected_bar_hosts);
+        if hosts != self.desktop.connected_bar_hosts {
+            self.desktop.connected_bar_hosts = hosts;
             self.desktop.noticed_ms = now_ms;
             self.desktop.refresh_at = Some(now_ms);
         }

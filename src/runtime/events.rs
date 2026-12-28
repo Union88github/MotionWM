@@ -36,7 +36,7 @@ impl PendingHides {
         }
         while let Some(event) = self.batch.pop() {
             let hwnd = match event {
-                SystemEvent::WindowHidden { hwnd } => hwnd,
+                SystemEvent::WindowHidden { hwnd } if managed.contains_key(&hwnd) => hwnd,
                 // A destroy callback can run while the HWND is still valid.
                 // Never detach a live replacement based on an old event.
                 SystemEvent::WindowDestroyed { hwnd }
@@ -183,12 +183,23 @@ impl LiveSession {
         if let SystemEvent::WindowShown { hwnd }
         | SystemEvent::WindowUncloaked { hwnd }
         | SystemEvent::WindowHidden { hwnd }
+        | SystemEvent::WindowDestroyed { hwnd }
+        | SystemEvent::Minimized { hwnd }
+        | SystemEvent::Unminimized { hwnd }
         | SystemEvent::LocationChanged { hwnd } = ev
-            && !self.desktop.connected_bar_pids.is_empty()
             && !self.windows.by_hwnd.contains_key(&hwnd)
-            && Win32Backend::current_pid(hwnd)
-                .is_some_and(|pid| self.desktop.connected_bar_pids.contains(&pid))
+            && (self.desktop.tracked_bar_hwnds.contains(&hwnd)
+                || (!self.desktop.connected_bar_hosts.is_empty()
+                    && Win32Backend::current_pid(hwnd).is_some_and(|pid| {
+                        self.desktop
+                            .connected_bar_hosts
+                            .iter()
+                            .any(|host| host.pid == pid)
+                    })))
         {
+            if matches!(ev, SystemEvent::WindowDestroyed { .. }) {
+                self.desktop.tracked_bar_hwnds.retain(|&h| h != hwnd);
+            }
             let due = now_ms.saturating_add(150);
             self.desktop.noticed_ms = now_ms;
             self.desktop.refresh_at = Some(
@@ -898,9 +909,16 @@ impl LiveSession {
         while let Some(action) = bar_commands.next() {
             self.activity.last_wm_tick = unsafe { GetTickCount64() };
             let model = self.controller.model();
+            let (subject_id, action) = action.into_subject_and_command();
+            if let Some(expected_subject) = subject_id.as_deref()
+                && !matches_live_focused_container(model, expected_subject)
+            {
+                continue;
+            }
             let monitor = model.focused_monitor();
             let workspace = model.active_workspace(monitor).expect("focused monitor");
             let command = match action {
+                CompatCommand::WithSubject { .. } => unreachable!("unwrapped above"),
                 CompatCommand::Direct(command) => command,
                 CompatCommand::SendToWorkspace { ref name }
                 | CompatCommand::FocusWorkspace { ref name }
@@ -1043,6 +1061,7 @@ impl LiveSession {
         dragged: Option<WindowId>,
         workspace_motion: bool,
         previous_layout: crate::model::LayoutMode,
+        affected_workspaces: &[(usize, u8)],
     ) {
         if matches!(command, ManagerCommand::DragEdges { .. }) {
             // The drag tells them once it is over.
@@ -1068,14 +1087,146 @@ impl LiveSession {
                 .flatten()
                 .map(|event| (event, snap.event_payload(event)))
                 .collect();
-            let payload = snap.event_payload(event_name);
+            let primary_payloads = primary_event_payloads(&snap, event_name, affected_workspaces);
             ws.update_snapshot(snap);
             for (event, event_payload) in extra_payloads {
                 ws.publish_event(event, event_payload);
             }
-            ws.publish_event(event_name, payload);
+            for payload in primary_payloads {
+                ws.publish_event(event_name, payload);
+            }
         }
     }
+}
+
+/// Checks whether `subject_id` (`win-<id>`, `ws-<mon>-<ws>`, or `mon-<mon>`) matches
+/// the currently focused container in the live `WorkspaceModel`.
+pub(super) fn matches_live_focused_container(model: &WorkspaceModel, subject_id: &str) -> bool {
+    if let Some(win) = model.focused_window()
+        && format!("win-{}", win.0) == subject_id
+    {
+        return true;
+    }
+    let mon = model.focused_monitor();
+    if format!("mon-{mon}") == subject_id {
+        return true;
+    }
+    model
+        .active_workspace(mon)
+        .is_some_and(|ws| format!("ws-{mon}-{ws}") == subject_id)
+}
+
+fn push_unique_ws(out: &mut Vec<(usize, u8)>, pair: (usize, u8)) {
+    if !out.contains(&pair) {
+        out.push(pair);
+    }
+}
+
+/// Captures `(monitor, workspace)` pairs directly referenced by `command` before it runs,
+/// so removals (such as `CloseWindow` on a background monitor) still identify the exact
+/// workspace whose window list changed.
+pub(super) fn workspaces_affected_before(
+    command: ManagerCommand,
+    model: &WorkspaceModel,
+) -> Vec<(usize, u8)> {
+    let mut out = Vec::new();
+    let window_id = match command {
+        ManagerCommand::CloseWindow { window } | ManagerCommand::MoveAndFollow { window, .. } => {
+            window.or_else(|| model.focused_window())
+        }
+        ManagerCommand::MinimizeWindow { window }
+        | ManagerCommand::SetNativeFullscreen { window, .. }
+        | ManagerCommand::LearnMinimum { window, .. }
+        | ManagerCommand::DropOnWorkspace { window, .. } => Some(window),
+        ManagerCommand::DropTile { .. } => {
+            model.dragging_window().or_else(|| model.focused_window())
+        }
+        ManagerCommand::SendToWorkspace { .. } | ManagerCommand::MoveToSlot { .. } => {
+            model.focused_window()
+        }
+        _ => None,
+    };
+    if let Some(id) = window_id
+        && let Some(w) = model.window(id)
+    {
+        push_unique_ws(&mut out, (w.monitor, w.workspace));
+    }
+    match command {
+        ManagerCommand::OpenWindow {
+            monitor, workspace, ..
+        } => {
+            let mon = monitor.unwrap_or_else(|| model.focused_monitor());
+            if let Some(ws) = workspace.or_else(|| model.active_workspace(mon)) {
+                push_unique_ws(&mut out, (mon, ws));
+            }
+        }
+        ManagerCommand::RouteWindow {
+            monitor, workspace, ..
+        }
+        | ManagerCommand::SetLayoutMode {
+            monitor, workspace, ..
+        } => push_unique_ws(&mut out, (monitor, workspace)),
+        ManagerCommand::SendToWorkspace { monitor, workspace }
+        | ManagerCommand::MoveAndFollow {
+            monitor, workspace, ..
+        } => {
+            let mon = monitor.unwrap_or_else(|| model.focused_monitor());
+            push_unique_ws(&mut out, (mon, workspace));
+        }
+        ManagerCommand::DropOnWorkspace {
+            monitor, workspace, ..
+        } => push_unique_ws(&mut out, (monitor, workspace)),
+        _ => {}
+    }
+    out
+}
+
+/// Merges `before_workspaces` with post-transition workspaces for `command`.
+pub(super) fn affected_workspaces_for(
+    command: ManagerCommand,
+    before_workspaces: &[(usize, u8)],
+    model: &WorkspaceModel,
+) -> Vec<(usize, u8)> {
+    let mut out = before_workspaces.to_vec();
+    let window_id = match command {
+        ManagerCommand::OpenWindow { window, .. }
+        | ManagerCommand::RouteWindow { window, .. }
+        | ManagerCommand::MinimizeWindow { window }
+        | ManagerCommand::SetNativeFullscreen { window, .. }
+        | ManagerCommand::LearnMinimum { window, .. }
+        | ManagerCommand::DropOnWorkspace { window, .. } => Some(window),
+        ManagerCommand::MoveAndFollow { window, .. } => window.or_else(|| model.focused_window()),
+        ManagerCommand::DropTile { .. } | ManagerCommand::MoveToSlot { .. } => {
+            model.focused_window()
+        }
+        _ => None,
+    };
+    if let Some(id) = window_id
+        && let Some(w) = model.window(id)
+    {
+        push_unique_ws(&mut out, (w.monitor, w.workspace));
+    }
+    out
+}
+
+pub(super) fn primary_event_payloads(
+    snap: &BarStateSnapshot,
+    event_name: &str,
+    affected_workspaces: &[(usize, u8)],
+) -> Vec<serde_json::Value> {
+    if event_name == "workspace_updated" && !affected_workspaces.is_empty() {
+        let payloads: Vec<_> = affected_workspaces
+            .iter()
+            .filter_map(|&(mon, ws)| {
+                snap.workspace_json(mon, ws)
+                    .map(|updated| json!({ "updatedWorkspace": updated }))
+            })
+            .collect();
+        if !payloads.is_empty() {
+            return payloads;
+        }
+    }
+    vec![snap.event_payload(event_name)]
 }
 
 pub(super) fn bar_events(

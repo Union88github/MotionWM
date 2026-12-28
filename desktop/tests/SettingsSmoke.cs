@@ -83,6 +83,23 @@ static class SettingsSmoke
         Check(updatedBars.Length == 1 && updatedBars[0] == @"C:\Program Files\glzr.io\Zebar\zebar.exe" &&
             barDoc.Get("bar_compat", "enabled", "") == "true",
             "replace multiline trusted_clients while keeping sibling keys");
+        var quotedSingle = new Document("[bar_compat]\n\"trusted_clients\" = ['C:\\Program Files\\glzr.io\\Zebar\\zebar.exe']\n");
+        string[] parsedQuoted = quotedSingle.GetStringArray("bar_compat", "trusted_clients");
+        Check(quotedSingle.CanEdit && parsedQuoted.Length == 1 &&
+            parsedQuoted[0] == @"C:\Program Files\glzr.io\Zebar\zebar.exe",
+            "read quoted single-line trusted_clients key");
+        quotedSingle.SetStringArray("bar_compat", "trusted_clients", new[] { @"D:\bar\caelestia.exe" });
+        Check(quotedSingle.Text.Contains("\"trusted_clients\" = ['D:\\bar\\caelestia.exe']") &&
+            quotedSingle.Text.IndexOf("trusted_clients", quotedSingle.Text.IndexOf("trusted_clients") + 1) < 0,
+            "replace quoted single-line trusted_clients without duplicating key");
+        var quotedMulti = new Document("[bar_compat]\n'trusted_clients' = [\n  'D:\\bar\\caelestia.exe',\n]\nenabled = true\n");
+        quotedMulti.SetStringArray("bar_compat", "trusted_clients", new[] { @"C:\Program Files\glzr.io\Zebar\zebar.exe", @"D:\bar\caelestia.exe" });
+        string[] parsedMultiQuoted = quotedMulti.GetStringArray("bar_compat", "trusted_clients");
+        Check(parsedMultiQuoted.Length == 2 &&
+            quotedMulti.Text.Contains("'trusted_clients' = [") &&
+            quotedMulti.Text.IndexOf("trusted_clients", quotedMulti.Text.IndexOf("trusted_clients") + 1) < 0 &&
+            quotedMulti.Get("bar_compat", "enabled", "") == "true",
+            "replace quoted multiline trusted_clients while preserving key spelling");
         ShortcutLists();
         using (var f = new Settings(path))
         {

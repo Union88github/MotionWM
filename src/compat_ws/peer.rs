@@ -60,9 +60,9 @@ impl Drop for ProcessHandle {
     }
 }
 
-/// Returns the trusted host PID (`leaf_pid` for direct matches, or the trusted
-/// ancestor host PID for verified WebView2 helper chains).
-pub(super) fn trusted(stream: &TcpStream, allowed: &[PathBuf]) -> Option<u32> {
+/// Returns the trusted host identity (`leaf_pid` + creation time for direct matches,
+/// or the trusted ancestor host identity for verified WebView2 helper chains).
+pub(super) fn trusted(stream: &TcpStream, allowed: &[PathBuf]) -> Option<super::BarHostId> {
     if allowed.is_empty() {
         return None;
     }
@@ -77,7 +77,11 @@ pub(super) fn trusted(stream: &TcpStream, allowed: &[PathBuf]) -> Option<u32> {
     let leaf_path = leaf_handle.image_path()?;
     // Recheck while handles pin each process in case a PID was recycled.
     if matches_allowed(&leaf_path, allowed) {
-        return (owner(client, server) == Some(leaf_pid)).then_some(leaf_pid);
+        let creation_time = leaf_handle.creation_time()?;
+        return (owner(client, server) == Some(leaf_pid)).then_some(super::BarHostId {
+            pid: leaf_pid,
+            creation_time,
+        });
     }
     let ops = Win32ProcessOps { client, server };
     ancestor_chain_trusted(leaf_pid, leaf_handle, leaf_path, allowed, &ops)
@@ -209,7 +213,7 @@ fn ancestor_chain_trusted<O: ProcessOps>(
     leaf_path: PathBuf,
     allowed: &[PathBuf],
     ops: &O,
-) -> Option<u32> {
+) -> Option<super::BarHostId> {
     // Keep every opened handle pinned until verification finishes so no PID in
     // the chain can be recycled before the final socket-owner recheck.
     let mut pinned = vec![leaf_handle];
@@ -238,7 +242,10 @@ fn ancestor_chain_trusted<O: ProcessOps>(
         let parent_path = ops.image_path(&parent_handle)?;
         pinned.push(parent_handle);
         if matches_allowed(&parent_path, allowed) {
-            return ops.owner_matches(leaf_pid).then_some(parent);
+            return ops.owner_matches(leaf_pid).then_some(super::BarHostId {
+                pid: parent,
+                creation_time: parent_created,
+            });
         }
         cur_pid = parent;
         cur_path = parent_path;
@@ -455,12 +462,18 @@ mod tests {
             let listener = TcpListener::bind(address).unwrap();
             let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().unwrap();
-            let self_pid = Some(std::process::id());
-            assert_eq!(trusted(&stream, std::slice::from_ref(&exe)), self_pid);
-            assert_eq!(trusted(&stream, std::slice::from_ref(&upper)), self_pid);
-            assert_eq!(trusted(&stream, std::slice::from_ref(&lower)), self_pid);
-            assert_eq!(trusted(&stream, std::slice::from_ref(&verbatim)), self_pid);
-            assert_eq!(trusted(&stream, std::slice::from_ref(&slashed)), self_pid);
+            let self_host = ProcessHandle::open(std::process::id())
+                .and_then(|h| h.creation_time())
+                .map(|creation_time| crate::compat_ws::BarHostId {
+                    pid: std::process::id(),
+                    creation_time,
+                });
+            assert!(self_host.is_some());
+            assert_eq!(trusted(&stream, std::slice::from_ref(&exe)), self_host);
+            assert_eq!(trusted(&stream, std::slice::from_ref(&upper)), self_host);
+            assert_eq!(trusted(&stream, std::slice::from_ref(&lower)), self_host);
+            assert_eq!(trusted(&stream, std::slice::from_ref(&verbatim)), self_host);
+            assert_eq!(trusted(&stream, std::slice::from_ref(&slashed)), self_host);
             assert_eq!(trusted(&stream, &[PathBuf::from(name)]), None);
             assert_eq!(
                 trusted(&stream, &[exe.with_file_name("other").join(name)]),
@@ -548,7 +561,13 @@ mod tests {
             true,
         );
         let (h, p) = ops.open_leaf(10);
-        assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), Some(30));
+        assert_eq!(
+            ancestor_chain_trusted(10, h, p, &allowed, &ops),
+            Some(crate::compat_ws::BarHostId {
+                pid: 30,
+                creation_time: 100
+            })
+        );
         assert_eq!(
             ops.pinned_at_owner_check.borrow().as_deref(),
             Some(&[10, 20, 30][..])
@@ -617,7 +636,13 @@ mod tests {
             true,
         );
         let (h, p) = ops.open_leaf(10);
-        assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), Some(40));
+        assert_eq!(
+            ancestor_chain_trusted(10, h, p, &allowed, &ops),
+            Some(crate::compat_ws::BarHostId {
+                pid: 40,
+                creation_time: 100
+            })
+        );
         assert!(ops.live.borrow().is_empty());
 
         // Depth > 3 (4 hops) rejected.

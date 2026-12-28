@@ -240,8 +240,12 @@ pub mod live {
     #[derive(Default)]
     struct DesktopState {
         displays: Vec<DisplayInfo>,
-        /// Host PIDs of connected external bars seen at the last display check.
-        connected_bar_pids: Vec<u32>,
+        /// Verified host identities (PID + creation time) of connected external bars
+        /// seen at the last display check.
+        connected_bar_hosts: Vec<crate::compat_ws::BarHostId>,
+        /// Top-level HWNDs observed on connected external bars so hide/destroy/minimize
+        /// events can schedule a rescan even when the HWND's PID is no longer queryable.
+        tracked_bar_hwnds: Vec<isize>,
         disconnected: Disconnected,
         refresh_at: Option<u64>,
         /// When Windows last told that something about the displays has changed.

@@ -91,6 +91,10 @@ fn a_bar_without_header_support_needs_an_exact_executable_grant() {
     );
     assert!(granted.has_external_client());
     assert_eq!(granted.connected_bar_pids(), vec![std::process::id()]);
+    let hosts = granted.connected_bar_hosts();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].pid, std::process::id());
+    assert!(hosts[0].creation_time > 0);
     drop(client);
     let disconnected = (0..200).any(|_| {
         if !granted.has_external_client() {
@@ -706,7 +710,8 @@ fn zebar_initial_queries_metadata_events_and_commands() {
     assert_eq!(wrong_target["success"], false);
     assert!(cmd_rx.try_recv().is_err());
 
-    // Targeting the actually focused window (win-2) succeeds.
+    // Targeting the actually focused window (win-2) succeeds and carries the subject ID
+    // through the queue so the runtime can revalidate against live focus before executing.
     let right_target = ws_roundtrip(
         &mut client,
         "command --subject-container-id win-2 toggle-minimized",
@@ -715,7 +720,10 @@ fn zebar_initial_queries_metadata_events_and_commands() {
     assert_eq!(right_target["data"]["subjectContainerId"], "win-2");
     assert_eq!(
         cmd_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-        CompatCommand::ToggleMinimized
+        CompatCommand::WithSubject {
+            subject_id: "win-2".to_owned(),
+            command: Box::new(CompatCommand::ToggleMinimized),
+        }
     );
 
     // Background window workspace lookup returns the window's actual workspace, not focused.

@@ -138,7 +138,8 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         overview: Default::default(),
         desktop: DesktopState {
             displays: last_displays,
-            connected_bar_pids: Vec::new(),
+            connected_bar_hosts: Vec::new(),
+            tracked_bar_hwnds: Vec::new(),
             disconnected,
             shell: Win32Backend::shell_window(),
             ..Default::default()
@@ -1121,6 +1122,8 @@ impl LiveSession {
         }
         let previous_layout = active_layout(self.controller.model());
         let dragged = self.controller.model().dragging_window();
+        let before_workspaces =
+            events::workspaces_affected_before(command, self.controller.model());
         let overlay = Overlay {
             renderer: &mut self.renderer,
             pacer: &self.pacer,
@@ -1160,12 +1163,15 @@ impl LiveSession {
         let was_paused = matches!(command, ManagerCommand::TogglePause);
         self.finish_placement(was_paused, &transition, workspace_area);
         self.decorate_transition(command, &transition, prev_hovered, now_ns / 1_000_000);
+        let affected_workspaces =
+            events::affected_workspaces_for(command, &before_workspaces, self.controller.model());
         self.publish_transition(
             command,
             &transition,
             dragged,
             workspace_area.is_some(),
             previous_layout,
+            &affected_workspaces,
         );
 
         if FocusPolicy::after(command, &transition).suppress_foreground(background_route) {

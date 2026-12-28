@@ -98,8 +98,8 @@ pub fn detect_bar_insets(work_rect: Rect, dpi: u32, bar_rects: &[Rect]) -> (i32,
         return (0, 0, 0, 0);
     }
     let min_px = scale_logical_px(8, dpi).max(1);
-    let max_x = scale_logical_px(160, dpi).min(work_rect.width / 4);
-    let max_y = scale_logical_px(160, dpi).min(work_rect.height / 4);
+    let max_x = scale_logical_px(96, dpi).min(work_rect.width / 4);
+    let max_y = scale_logical_px(96, dpi).min(work_rect.height / 4);
     let edge_snap = scale_logical_px(24, dpi);
 
     let (mut left, mut top, mut right, mut bottom) = (0, 0, 0, 0);

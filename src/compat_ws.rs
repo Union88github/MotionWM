@@ -58,7 +58,20 @@ pub enum CompatCommand {
     DisableBindingMode {
         name: String,
     },
+    /// A focused-container command guarded by the subject container ID that was
+    /// explicitly supplied via `--id` / `--subject-container-id` at receipt time.
+    WithSubject {
+        subject_id: String,
+        command: Box<CompatCommand>,
+    },
     Exit,
+}
+
+/// Verified host process identity for a connected external `trusted_clients` bar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct BarHostId {
+    pub pid: u32,
+    pub creation_time: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +294,15 @@ impl BarStateSnapshot {
 
     pub fn monitor_json(&self, monitor_index: usize) -> Option<Value> {
         self.monitors.get(monitor_index).map(monitor_to_json)
+    }
+
+    pub fn workspace_json(&self, monitor_index: usize, local_ws: u8) -> Option<Value> {
+        self.monitors
+            .get(monitor_index)?
+            .workspaces
+            .iter()
+            .find(|ws| ws.local_index == local_ws)
+            .map(workspace_to_json)
     }
 
     pub fn is_focused_container(&self, id: &str) -> bool {
@@ -652,8 +674,9 @@ struct SharedHub {
     cmd_tx: Option<Sender<CompatCommand>>,
     wake: Box<dyn Fn() + Send + Sync>,
     next_sub_id: AtomicU64,
-    /// Host PIDs of connected external bar clients authorized via `trusted_clients`.
-    external_hosts: Mutex<Vec<u32>>,
+    /// Host identities (PID + creation time) of connected external bar clients
+    /// authorized via `trusted_clients`.
+    external_hosts: Mutex<Vec<BarHostId>>,
     /// When the last client that quit did so.
     left_at: Mutex<Option<Instant>>,
     shutdown: AtomicBool,
@@ -772,14 +795,26 @@ impl CompatWsServer {
             .is_empty()
     }
 
-    /// Sorted, deduplicated host PIDs of currently connected `trusted_clients` bars.
-    pub fn connected_bar_pids(&self) -> Vec<u32> {
-        let mut pids = self
+    /// Sorted, deduplicated host identities of currently connected `trusted_clients` bars.
+    pub fn connected_bar_hosts(&self) -> Vec<BarHostId> {
+        let mut hosts = self
             .hub
             .external_hosts
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        hosts.sort_unstable();
+        hosts.dedup();
+        hosts
+    }
+
+    /// Sorted, deduplicated host PIDs of currently connected `trusted_clients` bars.
+    pub fn connected_bar_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .connected_bar_hosts()
+            .into_iter()
+            .map(|h| h.pid)
+            .collect();
         pids.sort_unstable();
         pids.dedup();
         pids
@@ -860,17 +895,17 @@ impl Drop for CompatWsServer {
 
 struct ExternalClientGuard {
     hub: Arc<SharedHub>,
-    host_pid: u32,
+    host: BarHostId,
 }
 
 impl ExternalClientGuard {
-    fn enter(hub: Arc<SharedHub>, host_pid: u32) -> Self {
+    fn enter(hub: Arc<SharedHub>, host: BarHostId) -> Self {
         hub.external_hosts
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(host_pid);
+            .push(host);
         (hub.wake)();
-        Self { hub, host_pid }
+        Self { hub, host }
     }
 }
 
@@ -881,7 +916,7 @@ impl Drop for ExternalClientGuard {
             .external_hosts
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(pos) = hosts.iter().position(|&pid| pid == self.host_pid) {
+        if let Some(pos) = hosts.iter().position(|&h| h == self.host) {
             hosts.swap_remove(pos);
         }
         drop(hosts);
@@ -894,13 +929,13 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     #[cfg(windows)]
-    let trusted_host_pid = if hub.trusted_clients.is_empty() {
+    let trusted_host = if hub.trusted_clients.is_empty() {
         None
     } else {
         peer::trusted(&stream, &hub.trusted_clients)
     };
     #[cfg(not(windows))]
-    let trusted_host_pid: Option<u32> = None;
+    let trusted_host: Option<BarHostId> = None;
     let external_host = std::cell::Cell::new(None);
     let authorize = |request: &Request, response: Response| {
         let authorized = request
@@ -911,8 +946,8 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
             .is_some_and(|token| token == hub.bearer);
         if authorized {
             Ok(response)
-        } else if let Some(host_pid) = trusted_host_pid {
-            external_host.set(Some(host_pid));
+        } else if let Some(host) = trusted_host {
+            external_host.set(Some(host));
             Ok(response)
         } else {
             Err(tungstenite::http::Response::builder()
@@ -926,7 +961,7 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
     };
     let _external_guard = external_host
         .get()
-        .map(|host_pid| ExternalClientGuard::enter(Arc::clone(&hub), host_pid));
+        .map(|host| ExternalClientGuard::enter(Arc::clone(&hub), host));
 
     let _ = ws.get_ref().set_nodelay(true);
     #[cfg(windows)]
@@ -1167,7 +1202,7 @@ fn process_client_message(
             }
             match parse_compat_command(cmd_args) {
                 Some(cmd) => {
-                    if let Some(id) = subject_id
+                    let queued = if let Some(id) = subject_id
                         && cmd.targets_focused_container()
                     {
                         let snap = hub.snapshot.read().expect("bar snapshot lock poisoned");
@@ -1179,9 +1214,15 @@ fn process_client_message(
                                 ),
                             );
                         }
-                    }
+                        CompatCommand::WithSubject {
+                            subject_id: id.to_owned(),
+                            command: Box::new(cmd),
+                        }
+                    } else {
+                        cmd
+                    };
                     if let Some(sender) = &hub.cmd_tx {
-                        if sender.send(cmd).is_err() {
+                        if sender.send(queued).is_err() {
                             return client_error(raw, "session shutting down");
                         }
                         (hub.wake)();
@@ -1196,32 +1237,46 @@ fn process_client_message(
 }
 
 impl CompatCommand {
+    /// Unwraps an explicit `--id` / `--subject-container-id` guard if present.
+    pub fn into_subject_and_command(self) -> (Option<String>, Self) {
+        match self {
+            Self::WithSubject {
+                subject_id,
+                command,
+            } => (Some(subject_id), *command),
+            other => (None, other),
+        }
+    }
+
     /// Whether executing this command mutates or targets the currently focused container
     /// (rather than being global or explicitly targeting a workspace/window by name/id).
-    const fn targets_focused_container(&self) -> bool {
+    fn targets_focused_container(&self) -> bool {
         use crate::commands::ManagerCommand as M;
-        !matches!(
-            self,
-            Self::FocusWorkspace { .. }
-                | Self::TogglePause
-                | Self::ReloadConfig
-                | Self::Redraw
-                | Self::ToggleOverview
-                | Self::ToggleTaskbar
-                | Self::DisableBindingMode { .. }
-                | Self::Exit
-                | Self::Direct(
-                    M::FocusWindow { .. }
-                        | M::SwitchWorkspace { .. }
-                        | M::RecentWorkspace
-                        | M::StepWorkspace {
-                            takes_window: false,
-                            ..
-                        }
-                        | M::SaveLayout
-                        | M::LoadLayout,
-                )
-        )
+        match self {
+            Self::WithSubject { command, .. } => command.targets_focused_container(),
+            other => !matches!(
+                other,
+                Self::FocusWorkspace { .. }
+                    | Self::TogglePause
+                    | Self::ReloadConfig
+                    | Self::Redraw
+                    | Self::ToggleOverview
+                    | Self::ToggleTaskbar
+                    | Self::DisableBindingMode { .. }
+                    | Self::Exit
+                    | Self::Direct(
+                        M::FocusWindow { .. }
+                            | M::SwitchWorkspace { .. }
+                            | M::RecentWorkspace
+                            | M::StepWorkspace {
+                                takes_window: false,
+                                ..
+                            }
+                            | M::SaveLayout
+                            | M::LoadLayout,
+                    )
+            ),
+        }
     }
 }
 

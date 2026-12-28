@@ -500,24 +500,66 @@ impl Win32Backend {
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
     }
 
-    /// Returns physical-pixel rectangles of visible, uncloaked, non-minimized
-    /// top-level windows belonging to any PID in `pids`. Read-only.
-    pub fn visible_window_rects_for_pids(pids: &[u32]) -> Vec<Rect> {
-        use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    /// Returns `(hwnd, physical_rect)` for visible, uncloaked, non-minimized,
+    /// unowned, non-dialog top-level windows belonging to verified connected bar hosts
+    /// (matching both PID and process creation time while pinning handles). Read-only.
+    pub fn visible_bar_windows_for_hosts(
+        hosts: &[crate::compat_ws::BarHostId],
+    ) -> Vec<(isize, Rect)> {
+        use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT};
         use windows::Win32::Graphics::Dwm::{
             DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
         };
+        use windows::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW,
+            GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            WS_EX_DLGMODALFRAME,
         };
         use windows::core::BOOL;
 
-        if pids.is_empty() {
+        if hosts.is_empty() {
+            return Vec::new();
+        }
+        struct PinnedHandle(HANDLE);
+        impl Drop for PinnedHandle {
+            fn drop(&mut self) {
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+        let mut pinned: Vec<PinnedHandle> = Vec::with_capacity(hosts.len());
+        let mut verified_pids: Vec<u32> = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            let Ok(handle) =
+                (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, host.pid) })
+            else {
+                continue;
+            };
+            if handle.is_invalid() {
+                continue;
+            }
+            let guard = PinnedHandle(handle);
+            let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+            if unsafe { GetProcessTimes(guard.0, &mut created, &mut exit, &mut kernel, &mut user) }
+                .is_err()
+            {
+                continue;
+            }
+            let creation_time =
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+            if creation_time == host.creation_time {
+                verified_pids.push(host.pid);
+                pinned.push(guard);
+            }
+        }
+        if verified_pids.is_empty() {
             return Vec::new();
         }
         struct Ctx<'a> {
             pids: &'a [u32],
-            out: Vec<Rect>,
+            out: Vec<(isize, Rect)>,
         }
         unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = unsafe { &mut *(lparam.0 as *mut Ctx<'_>) };
@@ -527,6 +569,29 @@ impl Win32Backend {
             let mut pid = 0u32;
             let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
             if pid == 0 || !ctx.pids.contains(&pid) {
+                return BOOL(1);
+            }
+            // Skip owned dialogs/popups and standard modal dialogs (bars are unowned top-level windows).
+            if unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null()) {
+                return BOOL(1);
+            }
+            let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            if (ex_style & WS_EX_DLGMODALFRAME.0) != 0 {
+                return BOOL(1);
+            }
+            let mut class_buf = [0u16; 32];
+            let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) } as usize;
+            if class_len == 6
+                && class_buf[..6]
+                    == [
+                        b'#' as u16,
+                        b'3' as u16,
+                        b'2' as u16,
+                        b'7' as u16,
+                        b'7' as u16,
+                        b'0' as u16,
+                    ]
+            {
                 return BOOL(1);
             }
             let mut cloaked = 0u32;
@@ -557,16 +622,17 @@ impl Win32Backend {
             if ok {
                 let rect = Rect::from_ltrb(r.left, r.top, r.right, r.bottom);
                 if !rect.is_empty() {
-                    ctx.out.push(rect);
+                    ctx.out.push((hwnd.0 as isize, rect));
                 }
             }
             BOOL(1)
         }
         let mut ctx = Ctx {
-            pids,
+            pids: &verified_pids,
             out: Vec::new(),
         };
         let _ = unsafe { EnumWindows(Some(cb), LPARAM((&mut ctx as *mut Ctx<'_>) as isize)) };
+        drop(pinned);
         ctx.out
     }
 
