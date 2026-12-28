@@ -1,0 +1,406 @@
+using System;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+
+static class UpdaterTests
+{
+    const string AbcHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const string EmptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const string OtherHash = "0000000000000000000000000000000000000000000000000000000000000000";
+    const string InstallerName = "MotionWM-0.2.3-x64-setup.exe";
+    const string InstallerUrl = "https://github.com/braces157/MotionWM/releases/download/v0.2.3/MotionWM-0.2.3-x64-setup.exe";
+    const string ChecksumsUrl = "https://github.com/braces157/MotionWM/releases/download/v0.2.3/SHA256SUMS.txt";
+    const string ReleaseUrl = "https://github.com/braces157/MotionWM/releases/tag/v0.2.3";
+
+    static int passed;
+
+    static void Check(bool ok, string label)
+    {
+        if (!ok) throw new Exception(label);
+        ++passed;
+        Console.WriteLine("PASS " + label);
+    }
+
+    static void EqualVersion(Version actual, int major, int minor, int build, string label)
+    {
+        Check(actual != null && actual.Major == major && actual.Minor == minor && actual.Build == build, label);
+    }
+
+    static string Quote(string value)
+    {
+        if (value == null) return "null";
+        return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+    }
+
+    static string ReleaseJson(string tag, bool draft, bool prerelease, string htmlUrl,
+        string installerName, string installerUrl, string checksumsName, string checksumsUrl)
+    {
+        var text = new StringBuilder();
+        text.Append("{");
+        text.Append("\"tag_name\":").Append(Quote(tag)).Append(",");
+        text.Append("\"draft\":").Append(draft ? "true" : "false").Append(",");
+        text.Append("\"prerelease\":").Append(prerelease ? "true" : "false").Append(",");
+        text.Append("\"html_url\":").Append(Quote(htmlUrl)).Append(",");
+        text.Append("\"assets\":[");
+        bool first = true;
+        if (installerName != null)
+        {
+            text.Append("{\"name\":").Append(Quote(installerName))
+                .Append(",\"browser_download_url\":").Append(Quote(installerUrl)).Append("}");
+            first = false;
+        }
+        if (checksumsName != null)
+        {
+            if (!first) text.Append(",");
+            text.Append("{\"name\":").Append(Quote(checksumsName))
+                .Append(",\"browser_download_url\":").Append(Quote(checksumsUrl)).Append("}");
+        }
+        text.Append("]}");
+        return text.ToString();
+    }
+
+    static void VersionTests()
+    {
+        EqualVersion(AutoUpdater.ParseVersion("v0.2.3"), 0, 2, 3, "parse v-prefixed release tag");
+        EqualVersion(AutoUpdater.ParseVersion("0.2.3"), 0, 2, 3, "parse plain version");
+        EqualVersion(AutoUpdater.ParseVersion("0.2.3.0"), 0, 2, 3, "normalize four-part version");
+        EqualVersion(AutoUpdater.ParseVersion("v1.10.20"), 1, 10, 20, "parse multi-digit version parts");
+        EqualVersion(AutoUpdater.ParseVersion("V2.0.1"), 2, 0, 1, "parse uppercase v prefix");
+
+        string[] rejected = {
+            null, "", " ", "v", "0.2", "0.2.x", "v0.2.3-beta", "0.2.3+build", "0.2.3-rc1",
+            "1.2.3.4.5", "1..3", "abc", "0.2.3 ", " 0.2.3", "1.2.3.4x", "0.2.-3"
+        };
+        foreach (string raw in rejected)
+            Check(AutoUpdater.ParseVersion(raw) == null, "reject invalid version: " + (raw == null ? "<null>" : "\"" + raw + "\""));
+
+        Version current = new Version(0, 2, 3);
+        Check(AutoUpdater.IsNewer(current, new Version(0, 2, 4)), "newer patch is newer");
+        Check(AutoUpdater.IsNewer(current, new Version(0, 3, 0)), "newer minor is newer");
+        Check(AutoUpdater.IsNewer(current, new Version(1, 0, 0)), "newer major is newer");
+        Check(AutoUpdater.IsNewer(new Version(1, 2, 3), new Version(1, 10, 0)), "compare version parts numerically");
+        Check(!AutoUpdater.IsNewer(current, new Version(0, 2, 3, 5)), "ignore revision when build is equal");
+        Check(AutoUpdater.IsNewer(current, new Version(0, 2, 4, 0)), "newer four-part version is newer");
+        Check(!AutoUpdater.IsNewer(current, new Version(0, 2, 3)), "equal version is not newer");
+        Check(!AutoUpdater.IsNewer(current, new Version(0, 2, 2)), "older patch is not newer");
+        Check(!AutoUpdater.IsNewer(current, new Version(0, 1, 99)), "older minor is not newer");
+        Check(!AutoUpdater.IsNewer(current, new Version(0, 0, 9)), "older major is not newer");
+        Check(!AutoUpdater.IsNewer(new Version(0, 2, 0), new Version(0, 2)), "missing build counts as zero");
+        Check(AutoUpdater.IsNewer(new Version(0, 2, 0), new Version(0, 2, 1)), "newer build beats missing build");
+        Check(!AutoUpdater.IsNewer(null, current), "missing current version is not newer");
+        Check(!AutoUpdater.IsNewer(current, null), "missing candidate version is not newer");
+        Check(!AutoUpdater.IsNewer(null, null), "two missing versions are not newer");
+    }
+
+    static void UrlTests()
+    {
+        string[] allowed = {
+            AutoUpdater.ReleaseApiUrl,
+            "https://github.com/braces157/MotionWM/releases/tag/v0.2.3",
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123?sig=abc",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123",
+            "https://GITHUB.COM/braces157/MotionWM",
+            "https://api.github.com:443/repos/braces157/MotionWM/releases/latest"
+        };
+        foreach (string url in allowed)
+            Check(AutoUpdater.IsAllowedUrl(url), "allow url: " + url);
+
+        string[] rejected = {
+            null, "", " ", "not a url", "github.com/braces157/MotionWM",
+            "http://github.com/braces157/MotionWM",
+            "ftp://github.com/file",
+            "javascript:alert(1)",
+            "https://evil.com/MotionWM",
+            "https://github.com.evil.com/MotionWM",
+            "https://evilgithub.com/MotionWM",
+            "https://sub.github.com/MotionWM",
+            "https://api.github.com.evil.com/repos",
+            "https://user@github.com/MotionWM",
+            "https://user:pass@github.com/MotionWM",
+            "https://github.com@evil.com/MotionWM",
+            "https://evil.com@github.com/MotionWM",
+            "https://@github.com/MotionWM",
+            "https://github.com:bad/MotionWM",
+            "https://github.com\\@evil.com/MotionWM",
+            " https://github.com/MotionWM",
+            "https://github.com/MotionWM ",
+            "//github.com/MotionWM",
+            "https:///github.com/MotionWM"
+        };
+        foreach (string url in rejected)
+            Check(!AutoUpdater.IsAllowedUrl(url), "reject url: " + (url == null ? "<null>" : "\"" + url + "\""));
+    }
+
+    static void ReleaseTests()
+    {
+        Version current = new Version(0, 2, 2);
+        string good = ReleaseJson("v0.2.3", false, false, ReleaseUrl, InstallerName, InstallerUrl, "SHA256SUMS.txt", ChecksumsUrl);
+        UpdateInfo info = AutoUpdater.ParseReleaseJson(good, current);
+        Check(info != null && info.Version.Equals(new Version(0, 2, 3)) && info.Tag == "v0.2.3"
+            && info.ReleaseUrl == ReleaseUrl && info.InstallerUrl == InstallerUrl
+            && info.InstallerName == InstallerName && info.ChecksumsUrl == ChecksumsUrl,
+            "parse a newer release with its installer and checksums");
+
+        Check(AutoUpdater.ParseReleaseJson(good, new Version(0, 2, 3)) == null, "ignore release equal to current version");
+        string older = ReleaseJson("v0.2.2", false, false, "https://github.com/braces157/MotionWM/releases/tag/v0.2.2",
+            "MotionWM-0.2.2-x64-setup.exe",
+            "https://github.com/braces157/MotionWM/releases/download/v0.2.2/MotionWM-0.2.2-x64-setup.exe",
+            "SHA256SUMS.txt",
+            "https://github.com/braces157/MotionWM/releases/download/v0.2.2/SHA256SUMS.txt");
+        Check(AutoUpdater.ParseReleaseJson(older, new Version(0, 2, 3)) == null, "ignore older release");
+
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", true, false, ReleaseUrl, InstallerName, InstallerUrl, "SHA256SUMS.txt", ChecksumsUrl), current) == null,
+            "skip draft release");
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", false, true, ReleaseUrl, InstallerName, InstallerUrl, "SHA256SUMS.txt", ChecksumsUrl), current) == null,
+            "skip prerelease");
+
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", false, false, ReleaseUrl, InstallerName, InstallerUrl, null, null), current) == null,
+            "reject release without SHA256SUMS.txt");
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", false, false, ReleaseUrl, InstallerName, InstallerUrl, "SHA256SUMS.txt.sig", ChecksumsUrl), current) == null,
+            "reject release with wrong checksum asset name");
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", false, false, ReleaseUrl, null, null, "SHA256SUMS.txt", ChecksumsUrl), current) == null,
+            "reject release without installer asset");
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", false, false, ReleaseUrl, "MotionWM-0.2.3-x64-setup.exe.sig", InstallerUrl, "SHA256SUMS.txt", ChecksumsUrl), current) == null,
+            "reject release with wrong installer asset name");
+
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", false, false, ReleaseUrl, InstallerName,
+            "http://github.com/braces157/MotionWM/releases/download/v0.2.3/MotionWM-0.2.3-x64-setup.exe",
+            "SHA256SUMS.txt", ChecksumsUrl), current) == null, "reject insecure installer asset url");
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", false, false, ReleaseUrl, InstallerName,
+            "https://evil.example/MotionWM-0.2.3-x64-setup.exe",
+            "SHA256SUMS.txt", ChecksumsUrl), current) == null, "reject untrusted installer asset url");
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", false, false, ReleaseUrl, InstallerName, InstallerUrl,
+            "SHA256SUMS.txt", "https://evil.example/SHA256SUMS.txt"), current) == null, "reject untrusted checksums asset url");
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3", false, false, "https://evil.example/release", InstallerName, InstallerUrl,
+            "SHA256SUMS.txt", ChecksumsUrl), current) == null, "reject untrusted release url");
+
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("v0.2.3-beta", false, false, ReleaseUrl, InstallerName, InstallerUrl, "SHA256SUMS.txt", ChecksumsUrl), current) == null,
+            "reject prerelease tag");
+        Check(AutoUpdater.ParseReleaseJson(ReleaseJson("not-a-version", false, false, ReleaseUrl, InstallerName, InstallerUrl, "SHA256SUMS.txt", ChecksumsUrl), current) == null,
+            "reject invalid tag");
+        Check(AutoUpdater.ParseReleaseJson("{ not json", current) == null, "reject malformed json");
+        Check(AutoUpdater.ParseReleaseJson("[]", current) == null, "reject non-object json");
+        Check(AutoUpdater.ParseReleaseJson(null, current) == null, "reject missing json");
+        Check(AutoUpdater.ParseReleaseJson(good, null) == null, "reject missing current version");
+
+        string fourPart = ReleaseJson("v0.2.3.0", false, false, ReleaseUrl, InstallerName, InstallerUrl, "SHA256SUMS.txt", ChecksumsUrl);
+        UpdateInfo normalized = AutoUpdater.ParseReleaseJson(fourPart, current);
+        Check(normalized != null && normalized.Version.Equals(new Version(0, 2, 3)) && normalized.Tag == "v0.2.3.0",
+            "normalize four-part tag and match its three-part installer");
+        string fourPartWrongName = ReleaseJson("v0.2.3.0", false, false, ReleaseUrl,
+            "MotionWM-0.2.3.0-x64-setup.exe", InstallerUrl, "SHA256SUMS.txt", ChecksumsUrl);
+        Check(AutoUpdater.ParseReleaseJson(fourPartWrongName, current) == null, "require exact normalized installer name");
+    }
+
+    static void ChecksumTests(string root)
+    {
+        Check(AutoUpdater.ParseExpectedSha256(AbcHash.ToUpperInvariant() + "  " + InstallerName + "\r\n", InstallerName) == AbcHash,
+            "parse checksum from CRLF line and lowercase it");
+        string lf = OtherHash + "  MotionWM-0.2.2-x64-setup.exe\n\n" + AbcHash + " *" + InstallerName + "\n";
+        Check(AutoUpdater.ParseExpectedSha256(lf, InstallerName) == AbcHash, "parse checksum from LF and binary * line");
+        string crlf = OtherHash + "  other.exe\r\n" + AbcHash + "  *motionwm-0.2.3-x64-setup.exe\r\n";
+        Check(AutoUpdater.ParseExpectedSha256(crlf, InstallerName) == AbcHash, "match checksum filename case-insensitively");
+        Check(AutoUpdater.ParseExpectedSha256(AbcHash + "  " + InstallerName + "\n", "MotionWM-0.2.4-x64-setup.exe") == null,
+            "return null for wrong filename");
+        Check(AutoUpdater.ParseExpectedSha256(AbcHash.Substring(1) + "  " + InstallerName + "\n", InstallerName) == null,
+            "reject short checksum");
+        Check(AutoUpdater.ParseExpectedSha256(AbcHash + "0  " + InstallerName + "\n", InstallerName) == null,
+            "reject long checksum");
+        Check(AutoUpdater.ParseExpectedSha256("g" + AbcHash.Substring(1) + "  " + InstallerName + "\n", InstallerName) == null,
+            "reject non-hex checksum");
+        Check(AutoUpdater.ParseExpectedSha256(null, InstallerName) == null && AutoUpdater.ParseExpectedSha256("", InstallerName) == null,
+            "reject empty checksum text");
+        Check(AutoUpdater.ParseExpectedSha256(AbcHash + "  " + InstallerName, null) == null, "reject missing checksum filename");
+        Check(AutoUpdater.ParseExpectedSha256(AbcHash + "\n", InstallerName) == null, "reject checksum line without filename");
+
+        string file = Path.Combine(root, "payload.bin");
+        File.WriteAllBytes(file, Encoding.UTF8.GetBytes("abc"));
+        Check(AutoUpdater.VerifyFileSha256(file, AbcHash), "verify matching file sha256");
+        Check(AutoUpdater.VerifyFileSha256(file, AbcHash.ToUpperInvariant()), "verify uppercase expected sha256");
+        File.WriteAllBytes(file, Encoding.UTF8.GetBytes("abd"));
+        Check(!AutoUpdater.VerifyFileSha256(file, AbcHash), "reject file with one tampered byte");
+        File.WriteAllBytes(file, new byte[0]);
+        Check(AutoUpdater.VerifyFileSha256(file, EmptyHash), "verify empty file sha256");
+        Check(!AutoUpdater.VerifyFileSha256(Path.Combine(root, "missing.bin"), AbcHash), "reject missing file for sha256");
+        Check(!AutoUpdater.VerifyFileSha256(file, "not-a-checksum"), "reject invalid expected sha256");
+        Check(!AutoUpdater.VerifyFileSha256(file, AbcHash.Substring(0, 63)), "reject short expected sha256");
+        Check(!AutoUpdater.VerifyFileSha256(file, null), "reject null expected sha256");
+        Check(!AutoUpdater.VerifyFileSha256(null, AbcHash), "reject null file path for sha256");
+    }
+
+    static string ConfigFile(string root, string name, string text)
+    {
+        string path = Path.Combine(root, name);
+        File.WriteAllText(path, text, new UTF8Encoding(false));
+        return path;
+    }
+
+    static void ConfigTests(string root)
+    {
+        Check(AutoUpdater.ReadCheckOnStartup(Path.Combine(root, "missing.toml")), "missing config defaults to true");
+        Check(AutoUpdater.ReadCheckOnStartup(null) && AutoUpdater.ReadCheckOnStartup(""), "empty config path defaults to true");
+        Check(AutoUpdater.ReadCheckOnStartup(root), "directory config path defaults to true");
+
+        string path = ConfigFile(root, "no-section.toml", "[layout]\nstyle = \"niri\"\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "config without updates section defaults to true");
+
+        path = ConfigFile(root, "disabled.toml", "[updates]\ncheck_on_startup = false\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read check_on_startup = false");
+
+        path = ConfigFile(root, "enabled.toml", "[updates]\ncheck_on_startup = true\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "read check_on_startup = true");
+
+        path = ConfigFile(root, "default-key.toml", "[updates]\nother = 1\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "updates section without key defaults to true");
+
+        path = ConfigFile(root, "comments.toml", "# [updates]\n# check_on_startup = false\n[layout]\nstyle = \"niri\" # comment\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "ignore commented section and key");
+
+        path = ConfigFile(root, "inline-comments.toml", "[updates] # section comment\ncheck_on_startup = false # disabled\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "strip inline comments outside quotes");
+
+        path = ConfigFile(root, "quoted-hash.toml", "[updates]\nnote = \"a # b\"\ncheck_on_startup = false\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "keep hash inside double-quoted value");
+        path = ConfigFile(root, "quoted-hash-single.toml", "[updates]\nnote = 'a # b'\ncheck_on_startup = false\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "keep hash inside single-quoted value");
+
+        path = ConfigFile(root, "other-section.toml", "[other]\ncheck_on_startup = false\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "ignore key in another section");
+        path = ConfigFile(root, "after-section.toml", "[updates]\n[other]\ncheck_on_startup = false\n");
+        Check(AutoUpdater.ReadCheckOnStartup(path), "ignore key after leaving updates section");
+        path = ConfigFile(root, "stay-false.toml", "[updates]\ncheck_on_startup = false\n[other]\ncheck_on_startup = true\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "keep updates value when another section follows");
+        path = ConfigFile(root, "leave-false.toml", "[updates]\ncheck_on_startup = false\n[layout]\ncheck_on_startup = true\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "ignore later key in a non-updates section");
+
+        path = ConfigFile(root, "case-space.toml", "[updates]\n  CHECK_ON_STARTUP   =   FALSE  \n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read key and value case-insensitively with whitespace");
+        path = ConfigFile(root, "no-spaces.toml", "[updates]\ncheck_on_startup=false\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read key and value without spaces");
+        path = ConfigFile(root, "spaced-section.toml", "[ updates ]\ncheck_on_startup = false\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read updates section with inner whitespace");
+        path = ConfigFile(root, "quoted-key.toml", "[updates]\n\"check_on_startup\" = false\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read quoted check_on_startup key");
+        path = ConfigFile(root, "quoted-section.toml", "[\"updates\"]\ncheck_on_startup = false\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read quoted updates section");
+        path = ConfigFile(root, "crlf-config.toml", "[updates]\r\ncheck_on_startup = false\r\n");
+        Check(!AutoUpdater.ReadCheckOnStartup(path), "read CRLF config file");
+    }
+
+    static void InstallCopyTests(string root)
+    {
+        string installed = Path.Combine(root, "installed");
+        string portable = Path.Combine(root, "portable");
+        Directory.CreateDirectory(installed);
+        Directory.CreateDirectory(portable);
+        Check(!AutoUpdater.IsInstalledCopy(installed), "directory without uninstaller is not an installed copy");
+        File.WriteAllText(Path.Combine(installed, "unins000.exe"), "");
+        Check(AutoUpdater.IsInstalledCopy(installed), "directory with uninstaller is an installed copy");
+        Check(!AutoUpdater.IsInstalledCopy(portable), "empty directory is not an installed copy");
+        Check(!AutoUpdater.IsInstalledCopy(null), "null directory is not an installed copy");
+        Check(!AutoUpdater.IsInstalledCopy(""), "empty directory is not an installed copy");
+        Check(!AutoUpdater.IsInstalledCopy(Path.Combine(root, "missing-dir")), "missing directory is not an installed copy");
+    }
+
+    static void ApiAndAsyncTests()
+    {
+        Check(AutoUpdater.ReleaseApiUrl == "https://api.github.com/repos/braces157/MotionWM/releases/latest", "release api url");
+        Version current = AutoUpdater.CurrentVersion();
+        Version assembly = Assembly.GetExecutingAssembly().GetName().Version;
+        Check(current != null && current.Major == assembly.Major && current.Minor == assembly.Minor
+            && current.Build == (assembly.Build < 0 ? 0 : assembly.Build) && current.Revision == -1,
+            "current version is normalized to three components");
+
+        UpdateCheckResult nullResult = AutoUpdater.CheckAsync(null, CancellationToken.None).GetAwaiter().GetResult();
+        Check(nullResult != null && nullResult.Status == UpdateCheckStatus.Error
+            && !String.IsNullOrEmpty(nullResult.ErrorMessage) && nullResult.Update == null,
+            "check with unknown version reports a clean error");
+
+        using (var cts = new CancellationTokenSource())
+        {
+            cts.Cancel();
+            UpdateCheckResult cancelled = AutoUpdater.CheckAsync(new Version(0, 2, 3), cts.Token).GetAwaiter().GetResult();
+            Check(cancelled != null && cancelled.Status == UpdateCheckStatus.Error
+                && !String.IsNullOrEmpty(cancelled.ErrorMessage),
+                "cancelled update check reports an error instead of throwing");
+        }
+
+        bool threw = false;
+        try { AutoUpdater.DownloadAndVerifyInstallerAsync(null, CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (Exception) { threw = true; }
+        Check(threw, "download rejects missing update information");
+
+        UpdateInfo badChecksums = new UpdateInfo();
+        badChecksums.Version = new Version(0, 2, 3);
+        badChecksums.InstallerName = InstallerName;
+        badChecksums.ChecksumsUrl = "http://github.com/braces157/MotionWM/releases/download/v0.2.3/SHA256SUMS.txt";
+        badChecksums.InstallerUrl = InstallerUrl;
+        threw = false;
+        try { AutoUpdater.DownloadAndVerifyInstallerAsync(badChecksums, CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (Exception) { threw = true; }
+        Check(threw, "download rejects disallowed checksums url");
+
+        UpdateInfo badInstaller = new UpdateInfo();
+        badInstaller.Version = new Version(0, 2, 3);
+        badInstaller.InstallerName = InstallerName;
+        badInstaller.ChecksumsUrl = ChecksumsUrl;
+        badInstaller.InstallerUrl = "https://evil.example/MotionWM-0.2.3-x64-setup.exe";
+        threw = false;
+        try { AutoUpdater.DownloadAndVerifyInstallerAsync(badInstaller, CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (Exception) { threw = true; }
+        Check(threw, "download rejects disallowed installer url");
+
+        UpdateInfo badName = new UpdateInfo();
+        badName.Version = new Version(0, 2, 3);
+        badName.InstallerName = "..\\evil.exe";
+        badName.ChecksumsUrl = ChecksumsUrl;
+        badName.InstallerUrl = InstallerUrl;
+        threw = false;
+        try { AutoUpdater.DownloadAndVerifyInstallerAsync(badName, CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (Exception) { threw = true; }
+        Check(threw, "download rejects unsafe installer name");
+
+        UpdateInfo valid = new UpdateInfo();
+        valid.Version = new Version(0, 2, 3);
+        valid.InstallerName = InstallerName;
+        valid.ChecksumsUrl = ChecksumsUrl;
+        valid.InstallerUrl = InstallerUrl;
+        using (var cts = new CancellationTokenSource())
+        {
+            cts.Cancel();
+            threw = false;
+            try { AutoUpdater.DownloadAndVerifyInstallerAsync(valid, cts.Token).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) { threw = true; }
+            Check(threw, "download cancels before touching the network");
+        }
+
+        bool launchThrew = false;
+        try { AutoUpdater.LaunchInstaller(null); }
+        catch (Exception) { launchThrew = true; }
+        Check(launchThrew, "launch rejects missing installer path");
+    }
+
+    public static void Main(string[] args)
+    {
+        string root = Path.Combine(Path.GetTempPath(), "MotionWM-UpdaterTests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            VersionTests();
+            UrlTests();
+            ReleaseTests();
+            ChecksumTests(root);
+            ConfigTests(root);
+            InstallCopyTests(root);
+            ApiAndAsyncTests();
+            Console.WriteLine("All " + passed + " updater checks passed.");
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); }
+            catch (Exception) { }
+        }
+    }
+}
