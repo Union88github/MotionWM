@@ -86,6 +86,21 @@ pub struct DisplayInfo {
 }
 
 impl DisplayInfo {
+    /// Returns a copy whose `work_rect` and `usable_rect_from_work_area` exclude
+    /// the configured DPI-scaled reserved edge margins (clamping oversubscribed
+    /// margins rather than silently dropping the reservation).
+    pub fn with_reserved_margins(&self, gaps: GapConfig) -> Self {
+        let (l, t, r, b) = gaps.reserved_px(self.dpi_x);
+        let work_rect = self.work_rect.reserve_edges(l, t, r, b);
+        let outer_gap_px = scale_logical_px(gaps.outer_logical_px, self.dpi_x);
+        Self {
+            work_rect,
+            outer_gap_px,
+            usable_rect_from_work_area: work_rect.inset(outer_gap_px),
+            ..self.clone()
+        }
+    }
+
     pub fn to_monitor_spec(&self, initial_workspace: u8, gaps: GapConfig) -> MonitorSpec {
         MonitorSpec {
             id: self.device_name.clone(),
@@ -403,12 +418,7 @@ fn inspect_displays_windows(gaps: GapConfig) -> Result<DisplayReport, DisplayErr
         };
 
         let (l, t, r, b) = gaps.reserved_px(dpi_x);
-        let reserved_work = work_rect.inset_edges(l, t, r, b);
-        let effective_work = if reserved_work.is_empty() {
-            work_rect
-        } else {
-            reserved_work
-        };
+        let effective_work = work_rect.reserve_edges(l, t, r, b);
         let inner_gap_px = scale_logical_px(gaps.inner_logical_px, dpi_x);
         let outer_gap_px = scale_logical_px(gaps.outer_logical_px, dpi_x);
         let usable_rect_from_work_area = effective_work.inset(outer_gap_px);

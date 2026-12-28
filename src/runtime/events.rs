@@ -110,11 +110,17 @@ impl LiveSession {
         let wid = meta.window_id;
         meta.bar_meta.title = new_title;
         self.renderer.invalidate_user_content(wid);
-        self.tell_bars(if self.controller.model().focused_window() == Some(wid) {
-            "focus_changed"
-        } else {
-            "workspace_updated"
-        });
+        if self.controller.model().focused_window() == Some(wid) {
+            self.tell_bars("focus_changed");
+        } else if let Some(server) = &self.bars.server {
+            let snap = build_bar_snapshot(self.controller.model(), &self.windows);
+            let payload = snap.workspace_json_for_window(wid).map_or_else(
+                || snap.event_payload("workspace_updated"),
+                |ws| json!({ "updatedWorkspace": ws }),
+            );
+            server.update_snapshot(snap);
+            server.publish_event("workspace_updated", payload);
+        }
         true
     }
 

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -269,6 +269,28 @@ impl BarStateSnapshot {
             .flat_map(|ws| ws.windows.iter())
             .find(|w| w.window_id == window_id)
             .map(window_to_json)
+    }
+
+    pub fn workspace_json_for_window(&self, window_id: WindowId) -> Option<Value> {
+        self.monitors
+            .iter()
+            .flat_map(|m| m.workspaces.iter())
+            .find(|ws| ws.windows.iter().any(|w| w.window_id == window_id))
+            .map(workspace_to_json)
+    }
+
+    pub fn monitor_json(&self, monitor_index: usize) -> Option<Value> {
+        self.monitors.get(monitor_index).map(monitor_to_json)
+    }
+
+    pub fn is_focused_container(&self, id: &str) -> bool {
+        self.monitors.iter().any(|m| {
+            (m.has_focus && m.id == id)
+                || m.workspaces.iter().any(|ws| {
+                    (ws.has_focus && ws.id == id)
+                        || ws.windows.iter().any(|w| w.has_focus && w.id == id)
+                })
+        })
     }
 
     pub fn focused_json(&self) -> Value {
@@ -630,6 +652,8 @@ struct SharedHub {
     cmd_tx: Option<Sender<CompatCommand>>,
     wake: Box<dyn Fn() + Send + Sync>,
     next_sub_id: AtomicU64,
+    /// Connected external bar clients authorized via `trusted_clients`.
+    external_clients: AtomicUsize,
     /// When the last client that quit did so.
     left_at: Mutex<Option<Instant>>,
     shutdown: AtomicBool,
@@ -690,6 +714,7 @@ impl CompatWsServer {
             cmd_tx,
             wake: Box::new(wake),
             next_sub_id: AtomicU64::new(1),
+            external_clients: AtomicUsize::new(0),
             left_at: Mutex::new(None),
             shutdown: AtomicBool::new(false),
         });
@@ -735,6 +760,11 @@ impl CompatWsServer {
     /// When a bar has quit or lost its connection, most recently.
     pub fn last_client_left(&self) -> Option<Instant> {
         *self.hub.left_at.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether at least one external `trusted_clients` bar is currently connected.
+    pub fn has_external_client(&self) -> bool {
+        self.hub.external_clients.load(Ordering::Acquire) > 0
     }
 
     pub fn set_appearance(&self, a: &crate::config::AppearanceSection) {
@@ -810,6 +840,24 @@ impl Drop for CompatWsServer {
     }
 }
 
+struct ExternalClientGuard(Arc<SharedHub>);
+
+impl ExternalClientGuard {
+    fn enter(hub: Arc<SharedHub>) -> Self {
+        hub.external_clients.fetch_add(1, Ordering::AcqRel);
+        (hub.wake)();
+        Self(hub)
+    }
+}
+
+impl Drop for ExternalClientGuard {
+    fn drop(&mut self) {
+        self.0.external_clients.fetch_sub(1, Ordering::AcqRel);
+        *self.0.left_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        (self.0.wake)();
+    }
+}
+
 fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -818,6 +866,7 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
         !hub.trusted_clients.is_empty() && peer::trusted(&stream, &hub.trusted_clients);
     #[cfg(not(windows))]
     let trusted_peer = false;
+    let is_external = std::cell::Cell::new(false);
     let authorize = |request: &Request, response: Response| {
         let authorized = request
             .headers()
@@ -825,7 +874,10 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
             .and_then(|header| header.to_str().ok())
             .and_then(|header| header.strip_prefix("Bearer "))
             .is_some_and(|token| token == hub.bearer);
-        if authorized || trusted_peer {
+        if authorized {
+            Ok(response)
+        } else if trusted_peer {
+            is_external.set(true);
             Ok(response)
         } else {
             Err(tungstenite::http::Response::builder()
@@ -837,6 +889,9 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
     let Ok(mut ws) = accept_hdr(stream, authorize) else {
         return;
     };
+    let _external_guard = is_external
+        .get()
+        .then(|| ExternalClientGuard::enter(Arc::clone(&hub)));
 
     let _ = ws.get_ref().set_nodelay(true);
     #[cfg(windows)]
@@ -1077,6 +1132,19 @@ fn process_client_message(
             }
             match parse_compat_command(cmd_args) {
                 Some(cmd) => {
+                    if let Some(id) = subject_id
+                        && cmd.targets_focused_container()
+                    {
+                        let snap = hub.snapshot.read().expect("bar snapshot lock poisoned");
+                        if !snap.is_focused_container(id) {
+                            return client_error(
+                                raw,
+                                &format!(
+                                    "subject container '{id}' is not focused; targeting non-focused containers is not supported"
+                                ),
+                            );
+                        }
+                    }
                     if let Some(sender) = &hub.cmd_tx {
                         if sender.send(cmd).is_err() {
                             return client_error(raw, "session shutting down");
@@ -1089,6 +1157,36 @@ fn process_client_message(
             }
         }
         other => client_error(raw, &format!("unknown message verb '{other}'")),
+    }
+}
+
+impl CompatCommand {
+    /// Whether executing this command mutates or targets the currently focused container
+    /// (rather than being global or explicitly targeting a workspace/window by name/id).
+    const fn targets_focused_container(&self) -> bool {
+        use crate::commands::ManagerCommand as M;
+        !matches!(
+            self,
+            Self::FocusWorkspace { .. }
+                | Self::TogglePause
+                | Self::ReloadConfig
+                | Self::Redraw
+                | Self::ToggleOverview
+                | Self::ToggleTaskbar
+                | Self::DisableBindingMode { .. }
+                | Self::Exit
+                | Self::Direct(
+                    M::FocusWindow { .. }
+                        | M::SwitchWorkspace { .. }
+                        | M::RecentWorkspace
+                        | M::StepWorkspace {
+                            takes_window: false,
+                            ..
+                        }
+                        | M::SaveLayout
+                        | M::LoadLayout,
+                )
+        )
     }
 }
 

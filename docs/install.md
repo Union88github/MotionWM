@@ -67,7 +67,7 @@ Bars that register a Windows AppBar (such as Caelestia, or Zebar with `dockToEdg
 reserved_top_logical_px = 40
 ```
 
-Reserved margins scale with each display's DPI and stay reserved even when `smart_gaps = true`.
+Reserved margins scale with each display's DPI and stay reserved even when `smart_gaps = true`. When `bar_compat.trusted_clients` is configured, reserved margins apply only while a trusted bar is connected and automatically release after the restart grace when the bar closes.
 
 You can restart the bar at any time. The windows wait for it and [stay in place](motion.md#when-a-bar-explorer-or-the-graphics-driver-starts-again). If it does not come back, they use its room after about 4 seconds.
 

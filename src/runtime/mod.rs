@@ -240,6 +240,8 @@ pub mod live {
     #[derive(Default)]
     struct DesktopState {
         displays: Vec<DisplayInfo>,
+        /// Whether configured reserved bar margins are currently applied to `displays`.
+        bar_margins_active: bool,
         disconnected: Disconnected,
         refresh_at: Option<u64>,
         /// When Windows last told that something about the displays has changed.

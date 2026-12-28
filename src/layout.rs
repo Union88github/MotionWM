@@ -151,6 +151,22 @@ impl Rect {
         }
     }
 
+    /// Reserves bar margins along each edge while clamping oversubscribed insets
+    /// so a non-empty work area never silently reverts to zero reservation or collapses empty.
+    #[inline]
+    pub fn reserve_edges(self, left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let max_x = (self.width - 1).max(0);
+        let l = left.clamp(0, max_x);
+        let r = right.clamp(0, max_x - l);
+        let max_y = (self.height - 1).max(0);
+        let t = top.clamp(0, max_y);
+        let b = bottom.clamp(0, max_y - t);
+        self.inset_edges(l, t, r, b)
+    }
+
     /// Returns true if the two rectangles have a strictly positive area overlap.
     #[inline]
     pub const fn overlaps(self, other: Self) -> bool {

@@ -955,4 +955,45 @@ reserved_top_logical_px = 40
     assert_eq!(model.monitor_usable_rect(0).unwrap(), orig_usable_0);
     assert_eq!(model.monitor_spec(1).unwrap().work_rect, orig_work_1);
     assert_eq!(model.monitor_usable_rect(1).unwrap(), orig_usable_1);
+
+    // DisplayInfo::with_reserved_margins matches MonitorSpec::work_rect so compositor
+    // stages (and Win+O overview board.area matching) stay aligned with the model.
+    model.configure_profiles_with_reserved(&cfg_40, false, true);
+    let raw_display = DisplayInfo {
+        device_name: r"\\.\DISPLAY1".to_owned(),
+        stable_id: r"\\?\DISPLAY#TEST".to_owned(),
+        friendly_name: "Test".to_owned(),
+        is_primary: true,
+        monitor_rect: Rect::new(0, 0, 2880, 1800),
+        work_rect: orig_work_1,
+        dpi_x: 168,
+        dpi_y: 168,
+        scale_percent: 175,
+        refresh_hz: Some(120),
+        inner_gap_px: 21,
+        outer_gap_px: 14,
+        usable_rect_from_work_area: orig_usable_1,
+        local_workspaces: [1, 2, 3, 4],
+    };
+    let effective = raw_display.with_reserved_margins(cfg_40.gap_config());
+    assert_eq!(
+        effective.work_rect,
+        model.monitor_spec(1).unwrap().work_rect
+    );
+    assert_eq!(
+        effective.usable_rect_from_work_area,
+        model.monitor_usable_rect(1).unwrap()
+    );
+
+    // Turning reserved margins off (e.g. when Zebar closes) restores full OS work_rect.
+    model.configure_profiles_with_reserved(&cfg_40, false, false);
+    assert_eq!(model.monitor_spec(1).unwrap().work_rect, orig_work_1);
+    assert_eq!(model.monitor_usable_rect(1).unwrap(), orig_usable_1);
+
+    // Oversized reservation (e.g. 512 logical px at 300% DPI = 1536 px on 1080 px display)
+    // clamps cleanly instead of silently reverting to 0 reservation or collapsing empty.
+    let small_work = Rect::new(0, 0, 1920, 1080);
+    let clamped = small_work.reserve_edges(0, 1536, 0, 0);
+    assert_eq!(clamped, Rect::new(0, 1079, 1920, 1));
+    assert!(!clamped.is_empty());
 }

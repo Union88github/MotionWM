@@ -68,11 +68,39 @@ fn a_bar_without_header_support_needs_an_exact_executable_grant() {
     let wrong = start(exe.with_file_name("different.exe"));
     assert!(connect(format!("ws://{}", wrong.local_addr())).is_err());
     let granted = start(exe);
+    assert!(!granted.has_external_client());
+    let (mut internal, _) = connect(bar_request(
+        &format!("ws://{}", granted.local_addr()),
+        granted.session_token(),
+    ))
+    .unwrap();
+    assert_eq!(
+        ws_roundtrip(&mut internal, "query workspaces")["success"],
+        true
+    );
+    assert!(
+        !granted.has_external_client(),
+        "bearer-token internal helper must not count as an external bar"
+    );
     let (mut client, _) = connect(format!("ws://{}", granted.local_addr())).unwrap();
     assert_eq!(
         ws_roundtrip(&mut client, "query workspaces")["success"],
         true
     );
+    assert!(granted.has_external_client());
+    drop(client);
+    let disconnected = (0..200).any(|_| {
+        if !granted.has_external_client() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        false
+    });
+    assert!(
+        disconnected,
+        "external client count must drop on disconnect"
+    );
+    drop(internal);
     assert!(CompatWsServer::start("0.0.0.0:0", snap(), None).is_err());
     assert!(
         motionwm::config::MotionConfig::from_toml_str(
@@ -654,6 +682,7 @@ fn zebar_initial_queries_metadata_events_and_commands() {
     }
 
     // 3. Commands: leading --id, quoted args, and wm-disable-binding-mode.
+    // Global focus command with --id succeeds.
     let focus_resp = ws_roundtrip(&mut client, "command --id win-1 focus --workspace 2");
     assert_eq!(focus_resp["success"], true);
     assert_eq!(focus_resp["data"]["subjectContainerId"], "win-1");
@@ -663,6 +692,71 @@ fn zebar_initial_queries_metadata_events_and_commands() {
             name: "2".to_owned(),
         }
     );
+
+    // Window-scoped command targeting a non-focused container via --subject-container-id
+    // must be rejected rather than mutating the focused window (win-2).
+    let wrong_target = ws_roundtrip(
+        &mut client,
+        "command --subject-container-id win-1 toggle-minimized",
+    );
+    assert_eq!(wrong_target["success"], false);
+    assert!(cmd_rx.try_recv().is_err());
+
+    // Targeting the actually focused window (win-2) succeeds.
+    let right_target = ws_roundtrip(
+        &mut client,
+        "command --subject-container-id win-2 toggle-minimized",
+    );
+    assert_eq!(right_target["success"], true);
+    assert_eq!(right_target["data"]["subjectContainerId"], "win-2");
+    assert_eq!(
+        cmd_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        CompatCommand::ToggleMinimized
+    );
+
+    // Background window workspace lookup returns the window's actual workspace, not focused.
+    let mut bg_model = WorkspaceModel::new(dual_specs(), 1).unwrap();
+    CommandDispatcher::dispatch(
+        &mut bg_model,
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(HandleFingerprint {
+                hwnd: 0x6101,
+                pid: 301,
+            }),
+            monitor: Some(0),
+            workspace: Some(2),
+            floating: None,
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut bg_model,
+        ManagerCommand::OpenWindow {
+            window: WindowId(2),
+            handle: Some(HandleFingerprint {
+                hwnd: 0x6102,
+                pid: 302,
+            }),
+            monitor: Some(1),
+            workspace: Some(4),
+            floating: None,
+        },
+        2,
+    )
+    .unwrap();
+    let bg_snap = BarStateSnapshot::from_model(&bg_model, false, &|_| None);
+    assert_eq!(
+        bg_snap.workspace_json_for_window(WindowId(1)).unwrap()["id"],
+        "ws-0-2"
+    );
+    assert_eq!(
+        bg_snap.workspace_json_for_window(WindowId(2)).unwrap()["id"],
+        "ws-1-4"
+    );
+    assert_eq!(bg_snap.monitor_json(0).unwrap()["id"], "mon-0");
+    assert_eq!(bg_snap.monitor_json(1).unwrap()["id"], "mon-1");
 
     let quoted_resp = ws_roundtrip(
         &mut client,
