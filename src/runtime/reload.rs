@@ -437,14 +437,14 @@ impl LiveSession {
     }
 
     /// Hides or restores the Windows taskbar and refreshes display work areas immediately.
-    pub(super) fn set_taskbar_hidden(&mut self, hide: bool, now_ns: u64) {
+    pub(super) fn set_taskbar_hidden(&mut self, hide: bool, now_ns: u64) -> Result<bool, String> {
         let changed = if hide {
-            self.taskbar.hide(None)
+            self.taskbar.hide(None)?
         } else {
-            self.taskbar.restore()
+            self.taskbar.restore()?
         };
         if !changed {
-            return;
+            return Ok(false);
         }
         let now_ms = now_ns / 1_000_000;
         self.desktop.taskbar_changed_until_ms = Some(now_ms.saturating_add(1500));
@@ -452,6 +452,7 @@ impl LiveSession {
             self.follow_displays(report.displays, now_ns);
         }
         self.desktop.refresh_at = Some(now_ms.saturating_add(150));
+        Ok(true)
     }
 
     /// Brings the windows, the overlays and the bars in line with the displays.
@@ -564,8 +565,11 @@ impl LiveSession {
             self.end_overview();
             self.end_drags(now_ns);
             self.desktop.supersede_reload();
-            if previous.appearance.hide_taskbar != self.config.appearance.hide_taskbar {
-                self.set_taskbar_hidden(self.config.appearance.hide_taskbar, now_ns);
+            if previous.appearance.hide_taskbar != self.config.appearance.hide_taskbar
+                && let Err(err) =
+                    self.set_taskbar_hidden(self.config.appearance.hide_taskbar, now_ns)
+            {
+                eprintln!("MotionWM taskbar update failed: {err}");
             }
             if !self.config.appearance.hover_highlight {
                 self.focus.hover.clear();
@@ -720,10 +724,12 @@ impl LiveSession {
                 self.execute_and_animate(ManagerCommand::TogglePause, now_ns);
                 IpcResponse::ok(format!("paused={}", self.controller.model().is_paused()))
             }
-            IpcRequest::ToggleTaskbar => {
-                self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns);
-                IpcResponse::ok(format!("taskbar_hidden={}", self.taskbar.is_hidden()))
-            }
+            IpcRequest::ToggleTaskbar => match self
+                .set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns)
+            {
+                Ok(_) => IpcResponse::ok(format!("taskbar_hidden={}", self.taskbar.is_hidden())),
+                Err(err) => IpcResponse::err(err),
+            },
             IpcRequest::Reload | IpcRequest::ReloadChecked { .. } => {
                 match reload_config(self.config_path.as_deref(), req) {
                     Ok(new) if new.config.bar_compat != self.config.bar_compat => IpcResponse::err(
@@ -744,11 +750,19 @@ impl LiveSession {
                 }
             }
             IpcRequest::Recover => {
+                let taskbar_err = self.set_taskbar_hidden(false, now_ns).err();
                 let rep = self.controller.recover_windows();
-                IpcResponse::ok(format!(
-                    "recovered: restored={}, skipped_stale={}, failed={}",
-                    rep.restored, rep.skipped_stale, rep.failed
-                ))
+                if let Some(err) = taskbar_err {
+                    IpcResponse::err(format!(
+                        "recovered windows (restored={}, skipped_stale={}, failed={}), but {err}",
+                        rep.restored, rep.skipped_stale, rep.failed
+                    ))
+                } else {
+                    IpcResponse::ok(format!(
+                        "recovered: restored={}, skipped_stale={}, failed={}",
+                        rep.restored, rep.skipped_stale, rep.failed
+                    ))
+                }
             }
             IpcRequest::Stop => {
                 self.shutdown_flag.store(true, Ordering::Release);

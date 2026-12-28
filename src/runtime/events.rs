@@ -233,8 +233,7 @@ impl LiveSession {
                 }
             }
             SystemEvent::LocationChanged { hwnd } => {
-                if self.taskbar.is_hidden() && self.taskbar.tracks_hwnd(hwnd) {
-                    self.taskbar.rehide_if_visible(hwnd);
+                if self.taskbar.is_hidden() && self.taskbar.rehide_tracked(hwnd) {
                     return;
                 }
                 if let Some(meta) = self.windows.by_hwnd.get_mut(&hwnd)
@@ -297,7 +296,10 @@ impl LiveSession {
                 self.pacer.set_active(false);
                 self.renderer.clear_capture();
             }
-            SystemEvent::WindowHidden { .. } | SystemEvent::WindowDestroyed { .. } => {}
+            SystemEvent::WindowDestroyed { hwnd } => {
+                self.taskbar.forget_hwnd(hwnd);
+            }
+            SystemEvent::WindowHidden { .. } => {}
         }
     }
 }
@@ -751,7 +753,10 @@ impl LiveSession {
                     InputAction::ToggleOverview => self.toggle_overview(now_ns),
                     InputAction::LeaveOverview => self.leave_overview(),
                     InputAction::ToggleTaskbar => {
-                        self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns);
+                        if let Err(err) = self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns)
+                        {
+                            eprintln!("MotionWM taskbar toggle failed: {err}");
+                        }
                     }
                     InputAction::ReloadConfig => reload_requested = true,
                     InputAction::ExitManager => {
@@ -864,7 +869,9 @@ impl LiveSession {
                     continue;
                 }
                 CompatCommand::ToggleTaskbar => {
-                    self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns);
+                    if let Err(err) = self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns) {
+                        eprintln!("MotionWM taskbar toggle failed: {err}");
+                    }
                     continue;
                 }
                 CompatCommand::Redraw => {

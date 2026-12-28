@@ -36,7 +36,9 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         let inherited = journal.taskbar_recovery();
         journal.restore_windows_only(&mut backend);
         backend.restore_left_styles(crate::win32::WindowOrder::now().all());
-        taskbar.hide(inherited);
+        if let Err(err) = taskbar.hide(inherited) {
+            eprintln!("MotionWM could not hide taskbar: {err}");
+        }
     } else {
         journal.restore_all(&mut backend);
         backend.restore_left_styles(crate::win32::WindowOrder::now().all());
@@ -162,7 +164,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         ticks: tick_rx,
     };
     if let Err(err) = session.begin(initial, restored || !routed.is_empty()) {
-        session.taskbar.restore();
+        let _ = session.taskbar.restore();
         session.controller.recover_windows();
         session.bars.stop();
         return Err(format!("initial placement failed: {err}"));
@@ -354,7 +356,9 @@ impl LiveSession {
         .with_detached(&self.desktop.disconnected);
         let unrestored_styles = self.controller.backend_mut().restore_styles();
         self.renderer.show_cut_offs(&[], &[]);
-        self.taskbar.restore();
+        if let Err(err) = self.taskbar.restore() {
+            eprintln!("MotionWM could not restore taskbar on exit: {err}");
+        }
         let report = self.controller.emergency_stop_and_restore();
         self.bring_back();
         if let Err(err) = saved.save(session_path) {

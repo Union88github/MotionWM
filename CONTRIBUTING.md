@@ -49,6 +49,6 @@ cargo build --release --locked --bin motionwm
 
 For changes that touch tiling, motion, input hooks, or Win32 shell behavior:
 
-1. Exit any running MotionWM instance (**Alt + Shift + Q** or tray → **Exit**).
+1. Exit any running MotionWM tray instance (right-click the tray icon → **Exit**) before running the full installer (`.\desktop\install.ps1`). If you only want to update the engine (`.\desktop\install.ps1 -EngineOnly`), stopping tiling with **Alt + Shift + Q** is enough.
 2. Build and install locally with `cargo build --release --locked --bin motionwm` followed by `.\desktop\install.ps1` (or run `.\target\release\motionwm.exe session --opt-in` directly).
 3. Verify the feature on your desktop, confirm **Alt + Shift + Q** restores everything cleanly, and mention what you tested in your PR description (include Windows build, refresh rate, and scaling for motion changes).

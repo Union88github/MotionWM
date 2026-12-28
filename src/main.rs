@@ -348,23 +348,23 @@ fn cmd_stop() -> ExitCode {
 /// place back. This also helps while a session hangs, so only `unless_running` leaves the
 /// windows of a running one alone.
 fn cmd_recover(unless_running: bool) -> ExitCode {
-    // No session can start and hide windows until this is done.
+    // Acquire the session mutex when no session is running so we do not retire a live
+    // session's taskbar/window recovery records out from under it.
     #[cfg(windows)]
-    let _guard = if unless_running {
-        match SingleInstanceGuard::acquire(DEFAULT_INSTANCE_MUTEX) {
-            Ok(guard) => Some(guard),
-            Err(IpcError::AlreadyRunning) => {
-                println!("A MotionWM session is running. Its windows stay as they are.");
-                return ExitCode::SUCCESS;
-            }
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
-            }
+    let (guard, session_running) = match SingleInstanceGuard::acquire(DEFAULT_INSTANCE_MUTEX) {
+        Ok(guard) => (Some(guard), false),
+        Err(IpcError::AlreadyRunning) if unless_running => {
+            println!("A MotionWM session is running. Its windows stay as they are.");
+            return ExitCode::SUCCESS;
         }
-    } else {
-        None
+        Err(IpcError::AlreadyRunning) => (None, true),
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
     };
+    #[cfg(windows)]
+    let _guard = guard;
     #[cfg(not(windows))]
     let _ = unless_running;
     let path = RecoveryJournal::default_journal_path();
@@ -372,7 +372,11 @@ fn cmd_recover(unless_running: bool) -> ExitCode {
     #[cfg(windows)]
     {
         let mut backend = Win32Backend::new();
-        let report = journal.restore_all(&mut backend);
+        let report = if session_running {
+            journal.restore_snapshot(&mut backend)
+        } else {
+            journal.restore_all(&mut backend)
+        };
         let mut changed = backend.restore_left_styles(motionwm::win32::WindowOrder::now().all());
         // Their apps can be busy for a moment.
         for _ in 0..3 {
@@ -391,6 +395,11 @@ fn cmd_recover(unless_running: bool) -> ExitCode {
             report.failed,
             report.taskbar_restored
         );
+        if session_running {
+            println!(
+                "Note: a MotionWM session is still running, so recovery records were preserved. Use `motionwm taskbar` (Alt+Shift+B) to toggle the taskbar or `motionwm stop` (Alt+Shift+Q) first."
+            );
+        }
         if changed > 0 {
             eprintln!(
                 "error: {changed} windows still look changed. Their apps do not respond, or run as administrator."
