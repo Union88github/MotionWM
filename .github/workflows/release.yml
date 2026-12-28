@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  package:
+    name: Package Windows x64 release
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: motionwm-release-v1
+          workspaces: '. -> target/dist/build'
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tagVersion = $env:REF_NAME.TrimStart('v')
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($tagVersion -ne $cargoVersion) {
+            throw "Tag version ($tagVersion) does not match Cargo.toml version ($cargoVersion)."
+          }
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build release package
+        shell: pwsh
+        run: .\desktop\package.ps1
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: motionwm-dist
+          path: |
+            target/dist/MotionWM-*-x64-setup.exe
+            target/dist/MotionWM-*-x64.zip
+            target/dist/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Create draft GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = $env:REF_NAME
+          $files = @(
+            Get-ChildItem -Path target\dist -File |
+              Where-Object { $_.Name -like 'MotionWM-*-x64-setup.exe' -or $_.Name -like 'MotionWM-*-x64.zip' -or $_.Name -eq 'SHA256SUMS.txt' } |
+              Select-Object -ExpandProperty FullName
+          )
+          gh release create $tag @files --draft --generate-notes --title "MotionWM $tag"
