@@ -71,6 +71,7 @@ static class SettingsSmoke
             !new Document("[updates]\n\"check_on_startup\" = false").CanEdit &&
             !new Document("updates.check_on_startup = false").CanEdit &&
             !new Document("updates = { check_on_startup = false }").CanEdit &&
+            new Document("[appearance]\nupdates = false").CanEdit &&
             new Document("[updates]\ncheck_on_startup = false").CanEdit &&
             new Document("[niri]\n[niri.bindings]\n\"Win+O\" = \"close\"").CanEdit &&
             new Document("[bindings]\n'Alt+T' = 'launch wt'").CanEdit, "guard unsupported TOML keys");

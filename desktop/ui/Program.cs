@@ -97,20 +97,21 @@ namespace MotionWM.Desktop
             get
             {
                 if (Text.Contains("'''") || Text.Contains("\"\"\"")) return false;
-                bool checkKeys = true, style = false;
+                bool root = true, checkKeys = true, style = false;
                 foreach (string line in Text.Split('\n'))
                 {
                     string s = line.TrimStart();
                     if (s.Length == 0 || s[0] == '#') continue;
                     if (s[0] == '[')
                     {
+                        root = false;
                         string header = s.Split('#')[0];
                         if (header.Contains("\"") || header.Contains("'")) return false;
                         checkKeys = FormSection.IsMatch(header);
                         style = StyleSection.IsMatch(header);
                     }
                     else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
-                    else if (checkKeys && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|updates|bindings|hyprland|niri)\s*=")) return false;
+                    else if (root && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|updates|bindings|hyprland|niri)\s*=")) return false;
                 }
                 return true;
             }
