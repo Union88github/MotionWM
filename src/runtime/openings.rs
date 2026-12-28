@@ -301,9 +301,10 @@ impl LiveSession {
                 Occasion::CommandAhead,
             );
         }
+        let away = self.windows_away(monitor);
         let until_ns = now_ns.saturating_add(COVER_NS);
         self.renderer
-            .stand_by(area, &windows, focused, now_ns, until_ns)
+            .stand_by(area, &windows, &away, focused, now_ns, until_ns)
     }
 
     /// A window has shown up. Returns where it was before it got its tile, if that was a

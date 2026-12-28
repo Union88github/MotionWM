@@ -378,11 +378,13 @@ mod active {
         }
 
         /// Puts an overlay above a display that shows the windows there as they are, so that
-        /// a new one can open behind it. Returns false if that is not possible.
+        /// a new one can open behind it, including windows that are `away` (such as a strip
+        /// column cut off at an edge). Returns false if that is not possible.
         pub fn stand_by(
             &mut self,
             area: Rect,
             windows: &[(WindowId, isize, Rect)],
+            away: &[(WindowId, isize, Option<Rect>)],
             focused: Option<WindowId>,
             now_ns: u64,
             until_ns: u64,
@@ -390,7 +392,7 @@ mod active {
             let Self::Hybrid { compositor, .. } = self else {
                 return false;
             };
-            compositor.stand_by(area, windows, &[], focused, now_ns)
+            compositor.stand_by(area, windows, away, focused, now_ns)
                 && compositor.raise_stand_by(area, until_ns)
         }
 
