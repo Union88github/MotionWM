@@ -1313,4 +1313,97 @@ mod dragged_edges {
         model.drag_edge(WindowId(1), Direction::Right, 300);
         assert_eq!(tile(&model, 3).left(), 310);
     }
+
+    #[test]
+    fn minimized_floating_window_restores_saved_geometry_instead_of_filling_screen() {
+        use motionwm::model::WindowMode;
+
+        let mut model = setup(LayoutMode::EqualColumns, 2);
+        model.focus_window(WindowId(2)).unwrap();
+        model.toggle_floating().unwrap();
+        model.resize_focused(ResizeAxis::Width, -10).unwrap();
+        model.move_direction(Direction::Left).unwrap();
+
+        let saved_mode = model.window(WindowId(2)).unwrap().mode;
+        let WindowMode::Floating {
+            rect: expected_rect,
+            centered: expected_centered,
+            topmost: expected_topmost,
+        } = saved_mode
+        else {
+            panic!("expected floating window");
+        };
+        let usable = model.monitor_usable_rect(1).unwrap();
+        assert_ne!(expected_rect, usable);
+
+        // Minimize via taskbar event, then restore via focus_window (taskbar click / Alt+Tab).
+        model.minimize_window(WindowId(2)).unwrap();
+        assert!(matches!(
+            model.window(WindowId(2)).unwrap().mode,
+            WindowMode::Minimized {
+                previous_was_floating: true,
+                floating: Some(_),
+            }
+        ));
+        model.focus_window(WindowId(2)).unwrap();
+        assert_eq!(
+            model.window(WindowId(2)).unwrap().mode,
+            WindowMode::Floating {
+                rect: expected_rect,
+                centered: expected_centered,
+                topmost: expected_topmost,
+            }
+        );
+
+        // Toggle back to tiled cleanly after restore.
+        model.toggle_floating().unwrap();
+        assert_eq!(model.window(WindowId(2)).unwrap().mode, WindowMode::Tiling);
+    }
+
+    #[test]
+    fn fullscreen_floating_window_preserves_geometry_and_supports_toggle_floating() {
+        use motionwm::model::WindowMode;
+
+        let mut model = setup(LayoutMode::EqualColumns, 2);
+        model.focus_window(WindowId(2)).unwrap();
+        model.toggle_floating().unwrap();
+        model.resize_focused(ResizeAxis::Width, 10).unwrap();
+        model.move_direction(Direction::Right).unwrap();
+
+        let saved_mode = model.window(WindowId(2)).unwrap().mode;
+        assert!(matches!(saved_mode, WindowMode::Floating { .. }));
+
+        // Entering and exiting manager fullscreen preserves the customized floating bounds.
+        model.toggle_fullscreen().unwrap();
+        assert!(matches!(
+            model.window(WindowId(2)).unwrap().mode,
+            WindowMode::Fullscreen {
+                previous_was_floating: true,
+                floating: Some(_),
+            }
+        ));
+        model.toggle_fullscreen().unwrap();
+        assert_eq!(model.window(WindowId(2)).unwrap().mode, saved_mode);
+
+        // Minimizing from fullscreen preserves the saved floating bounds across restore.
+        model.toggle_fullscreen().unwrap();
+        model.minimize_window(WindowId(2)).unwrap();
+        model.focus_window(WindowId(2)).unwrap();
+        assert_eq!(model.window(WindowId(2)).unwrap().mode, saved_mode);
+
+        // Alt+T (toggle_floating) directly from manager fullscreen exits fullscreen and re-tiles.
+        model.toggle_fullscreen().unwrap();
+        model.toggle_floating().unwrap();
+        assert_eq!(model.window(WindowId(2)).unwrap().mode, WindowMode::Tiling);
+        assert!(placements(&model).iter().any(|p| p.window == WindowId(1)));
+        assert!(placements(&model).iter().any(|p| p.window == WindowId(2)));
+
+        // And Alt+T from a tiled fullscreen window exits fullscreen and floats it.
+        model.toggle_fullscreen().unwrap();
+        model.toggle_floating().unwrap();
+        assert!(matches!(
+            model.window(WindowId(2)).unwrap().mode,
+            WindowMode::Floating { .. }
+        ));
+    }
 }

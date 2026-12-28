@@ -6,10 +6,32 @@ impl WindowMode {
             Self::Floating { rect, .. }
             | Self::NativeFullscreen {
                 previous: NativeFullscreenPrevious::Floating { rect, .. },
+            }
+            | Self::Fullscreen {
+                floating: Some(SavedFloat { rect, .. }),
+                ..
+            }
+            | Self::Minimized {
+                floating: Some(SavedFloat { rect, .. }),
+                ..
             } => rect,
             _ => return,
         };
         *rect = float_destination(from, to, *rect, *rect);
+    }
+
+    pub(super) fn restore_float(saved: Option<SavedFloat>, usable: Rect) -> Self {
+        if let Some(saved) = saved
+            && !saved.rect.is_empty()
+            && (usable.is_empty() || saved.rect.overlaps(usable))
+        {
+            return Self::Floating {
+                rect: saved.rect,
+                centered: saved.centered,
+                topmost: saved.topmost,
+            };
+        }
+        Self::centered_float(usable)
     }
 
     pub(super) fn centered_float(usable: Rect) -> Self {
@@ -117,6 +139,23 @@ impl WorkspaceModel {
                 ws.insert_tiled(id, usable, gap)?;
                 WindowMode::Tiling
             }
+            WindowMode::Fullscreen {
+                previous_was_floating,
+                floating,
+            } => {
+                ws.forget_fullscreen(id);
+                if previous_was_floating {
+                    if !ws.owns_slot(id) {
+                        ws.insert_tiled(id, usable, gap)?;
+                    }
+                    WindowMode::Tiling
+                } else {
+                    ws.remove_tiled(id);
+                    ws.floating.push(id);
+                    ws.focused_window = Some(id);
+                    WindowMode::restore_float(floating, usable)
+                }
+            }
             other => other,
         };
         ws.set_focus(Some(id));
@@ -147,11 +186,12 @@ impl WorkspaceModel {
         let new_mode = match managed.mode {
             WindowMode::Fullscreen {
                 previous_was_floating,
+                floating,
             } => {
                 ws.forget_fullscreen(id);
                 if previous_was_floating {
                     ws.floating.push(id);
-                    WindowMode::centered_float(usable)
+                    WindowMode::restore_float(floating, usable)
                 } else {
                     // Sessions saved by older versions do not keep the tile.
                     if !ws.owns_slot(id) {
@@ -160,13 +200,22 @@ impl WorkspaceModel {
                     WindowMode::Tiling
                 }
             }
-            WindowMode::Floating { .. } => {
+            WindowMode::Floating {
+                rect,
+                centered,
+                topmost,
+            } => {
                 ws.floating.retain(|&w| w != id);
                 ws.fullscreen = Some(id);
                 ws.above_fullscreen.clear();
                 ws.focused_window = Some(id);
                 WindowMode::Fullscreen {
                     previous_was_floating: true,
+                    floating: Some(SavedFloat {
+                        rect,
+                        centered,
+                        topmost,
+                    }),
                 }
             }
             WindowMode::Tiling => {
@@ -175,6 +224,7 @@ impl WorkspaceModel {
                 ws.focused_window = Some(id);
                 WindowMode::Fullscreen {
                     previous_was_floating: false,
+                    floating: None,
                 }
             }
             WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. } => managed.mode,
@@ -294,10 +344,14 @@ impl WorkspaceModel {
             .get(&id)
             .ok_or(LayoutError::WindowNotFound(id))?;
         let ws_idx = (managed.workspace - 1) as usize;
-        let returns_to_tile = WindowMode::Minimized {
-            previous_was_floating: false,
-        };
-        if managed.mode == returns_to_tile {
+        let returns_to_tile = matches!(
+            managed.mode,
+            WindowMode::Minimized {
+                previous_was_floating: false,
+                ..
+            }
+        );
+        if returns_to_tile {
             self.leave_fullscreen(managed.monitor, ws_idx)?;
         }
         let usable = self.monitors[managed.monitor].usable_rect;
@@ -307,26 +361,32 @@ impl WorkspaceModel {
         let new_mode = match managed.mode {
             WindowMode::Minimized {
                 previous_was_floating,
+                floating,
             } => {
                 if previous_was_floating {
                     ws.push_float(id, true);
                     ws.set_focus(Some(id));
-                    WindowMode::Floating {
-                        rect: usable,
-                        centered: true,
-                        topmost: true,
-                    }
+                    WindowMode::restore_float(floating, usable)
                 } else {
                     ws.insert_tiled(id, usable, gap)?;
                     WindowMode::Tiling
                 }
             }
-            WindowMode::Floating { .. } => {
+            WindowMode::Floating {
+                rect,
+                centered,
+                topmost,
+            } => {
                 ws.floating.retain(|&w| w != id);
                 ws.forget_fullscreen(id);
                 ws.ensure_focus();
                 WindowMode::Minimized {
                     previous_was_floating: true,
+                    floating: Some(SavedFloat {
+                        rect,
+                        centered,
+                        topmost,
+                    }),
                 }
             }
             WindowMode::Tiling => {
@@ -334,32 +394,47 @@ impl WorkspaceModel {
                 ws.ensure_focus();
                 WindowMode::Minimized {
                     previous_was_floating: false,
+                    floating: None,
                 }
             }
             WindowMode::Fullscreen {
                 previous_was_floating,
+                floating,
             } => {
                 ws.remove_tiled(id);
                 ws.forget_fullscreen(id);
                 ws.ensure_focus();
                 WindowMode::Minimized {
                     previous_was_floating,
+                    floating,
                 }
             }
             WindowMode::NativeFullscreen { previous } => {
-                let previous_was_floating = match previous {
+                let (previous_was_floating, floating) = match previous {
                     NativeFullscreenPrevious::Tiling => {
                         ws.remove_tiled(id);
-                        false
+                        (false, None)
                     }
-                    NativeFullscreenPrevious::Floating { .. } => {
+                    NativeFullscreenPrevious::Floating {
+                        rect,
+                        centered,
+                        topmost,
+                    } => {
                         ws.floating.retain(|&w| w != id);
-                        true
+                        (
+                            true,
+                            Some(SavedFloat {
+                                rect,
+                                centered,
+                                topmost,
+                            }),
+                        )
                     }
                 };
                 ws.ensure_focus();
                 WindowMode::Minimized {
                     previous_was_floating,
+                    floating,
                 }
             }
         };

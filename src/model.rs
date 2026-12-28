@@ -102,6 +102,13 @@ impl LayoutMode {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SavedFloat {
+    pub rect: Rect,
+    pub centered: bool,
+    pub topmost: bool,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub enum NativeFullscreenPrevious {
     Tiling,
     Floating {
@@ -121,12 +128,16 @@ pub enum WindowMode {
     },
     Fullscreen {
         previous_was_floating: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        floating: Option<SavedFloat>,
     },
     NativeFullscreen {
         previous: NativeFullscreenPrevious,
     },
     Minimized {
         previous_was_floating: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        floating: Option<SavedFloat>,
     },
 }
 

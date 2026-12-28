@@ -4868,6 +4868,60 @@ mod strips {
             assert!(ids(&tracks).contains(&id), "{id}: {tracks:?}");
         }
     }
+
+    #[test]
+    fn floating_move_and_resize_keep_stationary_strip_tiles_in_tracks() {
+        // 3 columns on monitor 1 (1 is scrolled off-screen, 2 and 3 are visible) plus
+        // an untouched tile (11) on monitor 0 and a floating window (20) on monitor 1.
+        let mut ctrl = columns(3);
+        open(&mut ctrl, 11, 0, 150_000_000_000);
+        let float_fp = HandleFingerprint { hwnd: 20, pid: 20 };
+        let float_rect = Rect::new(500, 300, 1200, 900);
+        ctrl.backend_mut().register(float_fp, float_rect);
+        ctrl.execute_command(
+            ManagerCommand::OpenWindow {
+                window: WindowId(20),
+                handle: Some(float_fp),
+                monitor: Some(1),
+                workspace: Some(1),
+                floating: Some(float_rect),
+            },
+            160_000_000_000,
+        )
+        .unwrap();
+        rest(&mut ctrl, 180_000);
+
+        let moved = motion_of(
+            &mut ctrl,
+            ManagerCommand::MoveDirection {
+                direction: Direction::Right,
+            },
+            200_000,
+        );
+        // Visible strip tiles (2, 3) must stay in tracks so the compositor does not paint
+        // bare wallpaper behind the moving floating window (20), while off-screen tile (1)
+        // and the untouched monitor's tile (11) stay excluded.
+        assert!(ids(&moved).contains(&20), "{moved:?}");
+        assert!(ids(&moved).contains(&2), "{moved:?}");
+        assert!(ids(&moved).contains(&3), "{moved:?}");
+        assert!(!ids(&moved).contains(&1), "{moved:?}");
+        assert!(!ids(&moved).contains(&11), "{moved:?}");
+        rest(&mut ctrl, 210_000);
+
+        let resized = motion_of(
+            &mut ctrl,
+            ManagerCommand::Resize {
+                axis: ResizeAxis::Width,
+                delta_percent: 5,
+            },
+            220_000,
+        );
+        assert!(ids(&resized).contains(&20), "{resized:?}");
+        assert!(ids(&resized).contains(&2), "{resized:?}");
+        assert!(ids(&resized).contains(&3), "{resized:?}");
+        assert!(!ids(&resized).contains(&1), "{resized:?}");
+        assert!(!ids(&resized).contains(&11), "{resized:?}");
+    }
 }
 
 #[test]

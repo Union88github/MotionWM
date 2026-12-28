@@ -250,13 +250,19 @@ impl Session {
                                     mode,
                                     WindowMode::Floating { .. }
                                         | WindowMode::Fullscreen {
-                                            previous_was_floating: true
+                                            previous_was_floating: true,
+                                            ..
                                         }
                                 )
                         {
                             continue;
                         }
-                        if let WindowMode::Floating { rect, .. } = &mut mode {
+                        if let WindowMode::Floating { rect, .. }
+                        | WindowMode::Fullscreen {
+                            floating: Some(SavedFloat { rect, .. }),
+                            ..
+                        } = &mut mode
+                        {
                             if rect.width <= 0
                                 || rect.height <= 0
                                 || rect.width > 65536
@@ -995,5 +1001,36 @@ mod tests {
         assert_eq!(reconciled.focused_window(), Some(WindowId(10)));
         reconciled.toggle_focus_floating().unwrap();
         assert_eq!(reconciled.focused_window(), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn legacy_minimized_and_fullscreen_modes_deserialize_without_saved_float() {
+        let legacy_min: WindowMode =
+            serde_json::from_str(r#"{"Minimized":{"previous_was_floating":true}}"#).unwrap();
+        assert_eq!(
+            legacy_min,
+            WindowMode::Minimized {
+                previous_was_floating: true,
+                floating: None,
+            }
+        );
+        let legacy_fs: WindowMode =
+            serde_json::from_str(r#"{"Fullscreen":{"previous_was_floating":true}}"#).unwrap();
+        assert_eq!(
+            legacy_fs,
+            WindowMode::Fullscreen {
+                previous_was_floating: true,
+                floating: None,
+            }
+        );
+
+        let usable = Rect::new(119, 32, 2729, 1736);
+        let restored = WindowMode::restore_float(None, usable);
+        assert_eq!(restored, WindowMode::centered_float(usable));
+        if let WindowMode::Floating { rect, .. } = restored {
+            assert!(rect.width < usable.width && rect.height < usable.height);
+        } else {
+            panic!("expected centered float fallback");
+        }
     }
 }

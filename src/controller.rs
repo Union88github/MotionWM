@@ -1790,6 +1790,11 @@ impl<B: PlatformBackend> Controller<B> {
         before.iter().find(|p| p.window == id) != after.iter().find(|p| p.window == id)
     }
 
+    /// Target bounds of a window that still has a manager-initiated settle check in flight.
+    pub fn pending_settle_target(&self, window: WindowId) -> Option<Rect> {
+        self.settle_queue.get(&window).map(|s| s.target_rect)
+    }
+
     /// Runs bounded settle verification after placement/transfer settles.
     /// Allows at most ONE correction per unchanged target (never causes a redraw loop).
     pub fn poll_settle_checks(&mut self, now_ms: u64) -> Vec<SettleAction> {

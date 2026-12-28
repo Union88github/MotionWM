@@ -323,11 +323,32 @@ impl LiveSession {
                     let mut is_fs = is_managed_window_fullscreen(&self.controller, hwnd, mon_idx);
                     if is_fs
                         && !was_fs
-                        && matches!(managed.mode, WindowMode::Tiling)
-                        && (!had_caption || Win32Backend::caption_hidden_by_manager(hwnd))
-                        && tile_covers_monitor(self.controller.model(), win_id, mon_idx)
+                        && let Some(mon_rect) = self
+                            .controller
+                            .model()
+                            .monitor_spec(mon_idx)
+                            .map(|s| s.monitor_rect)
                     {
-                        is_fs = false;
+                        let covers = |rect: Rect| {
+                            rect.left() <= mon_rect.left() + 2
+                                && rect.top() <= mon_rect.top() + 2
+                                && rect.right() >= mon_rect.right() - 2
+                                && rect.bottom() >= mon_rect.bottom() - 2
+                        };
+                        let manager_shrinking = self
+                            .controller
+                            .pending_settle_target(win_id)
+                            .is_some_and(|target| !covers(target));
+                        if manager_shrinking
+                            || (matches!(
+                                managed.mode,
+                                WindowMode::Tiling | WindowMode::Floating { .. }
+                            ) && (!had_caption
+                                || Win32Backend::caption_hidden_by_manager(hwnd))
+                                && tile_covers_monitor(self.controller.model(), win_id, mon_idx))
+                        {
+                            is_fs = false;
+                        }
                     }
                     if is_fs != was_fs {
                         self.renderer.hide_preview(None);

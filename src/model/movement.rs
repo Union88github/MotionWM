@@ -186,6 +186,7 @@ impl WorkspaceModel {
             }
             WindowMode::Fullscreen {
                 previous_was_floating,
+                floating,
             } => {
                 // Only one app can fill the display. Without the user, the one that is
                 // there stays.
@@ -197,8 +198,15 @@ impl WorkspaceModel {
                     dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
                     demoted = (!fills).then_some(WindowMode::Tiling);
                 } else if !fills {
+                    let mut relocated = floating;
+                    if managed.monitor != dst_mon
+                        && let Some(saved) = &mut relocated
+                    {
+                        saved.rect =
+                            float_destination(src_usable, dst_usable, saved.rect, saved.rect);
+                    }
                     dst_ws.floating.push(id);
-                    demoted = Some(WindowMode::centered_float(dst_usable));
+                    demoted = Some(WindowMode::restore_float(relocated, dst_usable));
                 }
                 dst_ws.set_focus(Some(id));
             }
@@ -225,7 +233,21 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             if managed.monitor != dst_mon {
                 entry.mode.relocate_float(src_usable, dst_usable);
-                if matches!(entry.mode, WindowMode::Floating { .. }) {
+                if matches!(
+                    entry.mode,
+                    WindowMode::Floating { .. }
+                        | WindowMode::Fullscreen {
+                            previous_was_floating: true,
+                            ..
+                        }
+                        | WindowMode::Minimized {
+                            previous_was_floating: true,
+                            ..
+                        }
+                        | WindowMode::NativeFullscreen {
+                            previous: NativeFullscreenPrevious::Floating { .. }
+                        }
+                ) {
                     entry.min_size = None;
                 }
             }
@@ -253,7 +275,8 @@ impl WorkspaceModel {
         let returns_floating = matches!(
             managed.mode,
             WindowMode::Minimized {
-                previous_was_floating: true
+                previous_was_floating: true,
+                ..
             }
         );
         if !returns_floating && !self.monitors[managed.monitor].workspaces[ws_idx].shows(window) {
@@ -731,6 +754,7 @@ impl WorkspaceModel {
 
         let removed = self.monitors.remove(removed_idx);
         let fallback_idx = if removed_idx == 0 { 0 } else { removed_idx - 1 };
+        let fallback_usable = self.monitors[fallback_idx].usable_rect;
 
         // Minimized windows retain membership without occupying a tile.
         let mut migrated = 0usize;
@@ -740,6 +764,17 @@ impl WorkspaceModel {
             if win.monitor == removed_idx {
                 highest_migrated_ws = highest_migrated_ws.max(usize::from(win.workspace));
                 if matches!(win.mode, WindowMode::Minimized { .. }) {
+                    win.mode
+                        .relocate_float(removed.usable_rect, fallback_usable);
+                    if matches!(
+                        win.mode,
+                        WindowMode::Minimized {
+                            previous_was_floating: true,
+                            ..
+                        }
+                    ) {
+                        win.min_size = None;
+                    }
                     win.monitor = fallback_idx;
                     needed_minimized_ws.push(win.workspace);
                     migrated += 1;
@@ -756,7 +791,6 @@ impl WorkspaceModel {
         }
 
         // Migrate every window from the disconnected monitor to the fallback monitor's matching workspace.
-        let fallback_usable = self.monitors[fallback_idx].usable_rect;
         let fallback_gap = self.monitors[fallback_idx].inner_gap_px;
         for (ws_idx, ws) in removed.workspaces.into_iter().enumerate() {
             if ws.equal_tiles.is_empty() && ws.floating.is_empty() && ws.fullscreen.is_none() {
@@ -803,7 +837,18 @@ impl WorkspaceModel {
                 }
                 if let Some(w) = self.windows.get_mut(&fs_id) {
                     w.monitor = fallback_idx;
-                    if !fills {
+                    if fills {
+                        w.mode.relocate_float(removed.usable_rect, fallback_usable);
+                        if matches!(
+                            w.mode,
+                            WindowMode::Fullscreen {
+                                previous_was_floating: true,
+                                ..
+                            }
+                        ) {
+                            w.min_size = None;
+                        }
+                    } else {
                         w.mode = WindowMode::Tiling;
                     }
                 }
