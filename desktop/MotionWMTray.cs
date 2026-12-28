@@ -312,7 +312,7 @@ sealed class MotionWMTray : ApplicationContext
             {
                 DialogResult answer = MessageBox.Show(
                     "MotionWM " + result.Update.Tag + " is available.\n\n" +
-                    (autoInstall ? "Download, verify, and install it now?" : "Open the release page to download the portable ZIP?"),
+                    (autoInstall ? "Download, verify, and install it now?" : "Open the release page on GitHub?"),
                     "MotionWM Update", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
                 if (answer == DialogResult.Yes && !exiting && updateOp == UpdateOp.Idle)
                     InstallAvailableUpdate();
@@ -363,6 +363,7 @@ sealed class MotionWMTray : ApplicationContext
         CancellationToken token = updateCts.Token;
         VerifiedInstaller verified = null;
         string tempDir = null;
+        bool launched = false;
         try
         {
             ShowBalloon(5000, "Downloading MotionWM " + target.Tag,
@@ -376,6 +377,7 @@ sealed class MotionWMTray : ApplicationContext
             updateOp = UpdateOp.Launching;
             RefreshUpdateMenu();
             Process setup = AutoUpdater.LaunchInstaller(verified);
+            launched = true;
             tempDir = verified.TempDirectory;
             int exitCode;
             try
@@ -395,13 +397,13 @@ sealed class MotionWMTray : ApplicationContext
         }
         catch (OperationCanceledException)
         {
-            if (verified != null) verified.DeleteArtifacts();
+            if (!launched && verified != null) verified.DeleteArtifacts();
             if (!exiting)
                 ShowBalloon(5000, "Update failed", "The update download was cancelled.", ToolTipIcon.Error, false);
         }
         catch (Exception ex)
         {
-            if (verified != null) verified.DeleteArtifacts();
+            if (!launched && verified != null) verified.DeleteArtifacts();
             if (!exiting)
                 ShowBalloon(5000, "Update failed", ex.Message, ToolTipIcon.Error, false);
         }
