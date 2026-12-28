@@ -1,4 +1,6 @@
 use super::*;
+use crate::commands::CommandDispatcher;
+use crate::model::ColumnChange;
 
 #[test]
 fn a_step_back_of_the_wheel_is_a_command_of_its_own() {
@@ -9,6 +11,211 @@ fn a_step_back_of_the_wheel_is_a_command_of_its_own() {
         commands.push(add_up_steps(first, &mut queue, |&next| Some(next)));
     }
     assert_eq!(commands, [2, -2, 1].map(turn));
+}
+
+fn desk(config: &str, windows: u32) -> WorkspaceModel {
+    let config = MotionConfig::from_toml_str(config).unwrap();
+    let area = Rect::new(0, 0, 1020, 820);
+    let mut model = WorkspaceModel::new(
+        vec![crate::layout::MonitorSpec {
+            id: "primary".into(),
+            monitor_rect: area,
+            work_rect: area,
+            dpi: 96,
+            inner_gap_logical_px: 10,
+            outer_gap_logical_px: 10,
+            initial_workspace: 1,
+        }],
+        0,
+    )
+    .unwrap();
+    model.follow_config(None, &config, false);
+    for id in 1..=windows {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::OpenWindow {
+                window: WindowId(id),
+                handle: None,
+                monitor: None,
+                workspace: None,
+                floating: None,
+            },
+            1_000_000_000 * u64::from(id),
+        )
+        .unwrap();
+    }
+    model
+}
+
+fn follow() -> CursorFollow {
+    CursorFollow {
+        mouse_follows_focus: true,
+        mouse_pressed: false,
+        paused: false,
+        overview_shown: false,
+    }
+}
+
+const NIRI_DESK: &str =
+    "[layout]\nstyle = \"niri\"\n[gaps]\ninner_logical_px = 10\nouter_logical_px = 10";
+
+#[test]
+fn centering_a_column_moves_the_pointer_to_the_focused_window() {
+    let mut model = desk(NIRI_DESK, 3);
+    let command = ManagerCommand::Column(ColumnChange::Center);
+    let old_focus = model.focused_window();
+    let before = focused_place(&model, old_focus);
+    CommandDispatcher::dispatch(&mut model, command, 9_000_000_000).unwrap();
+    let new_focus = model.focused_window();
+    let after = focused_place(&model, new_focus);
+    assert_eq!(old_focus, new_focus, "centering keeps the focus");
+    assert_ne!(before, after, "the focused column moves to the middle");
+    let after = after.unwrap();
+    assert_eq!(
+        cursor_follow_target(follow(), command, old_focus, new_focus, before, Some(after)),
+        Some((
+            (after.center_x_2x() / 2) as i32,
+            (after.center_y_2x() / 2) as i32,
+        ))
+    );
+}
+
+#[test]
+fn centering_without_moving_the_column_leaves_the_pointer_alone() {
+    let command = ManagerCommand::Column(ColumnChange::Center);
+
+    // A column that already fills the display stays where it is.
+    let mut model = desk(NIRI_DESK, 1);
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::Column(ColumnChange::Fill),
+        5_000_000_000,
+    )
+    .unwrap();
+    let focus = model.focused_window();
+    let before = focused_place(&model, focus);
+    CommandDispatcher::dispatch(&mut model, command, 6_000_000_000).unwrap();
+    let after = focused_place(&model, model.focused_window());
+    assert_eq!(before, after);
+    assert_eq!(
+        cursor_follow_target(follow(), command, focus, focus, before, after),
+        None
+    );
+
+    // A workspace that does not scroll ignores the command.
+    let mut model = desk("", 2);
+    let focus = model.focused_window();
+    let before = focused_place(&model, focus);
+    CommandDispatcher::dispatch(&mut model, command, 9_000_000_000).unwrap();
+    let after = focused_place(&model, model.focused_window());
+    assert_eq!(before, after);
+    assert_eq!(
+        cursor_follow_target(follow(), command, focus, focus, before, after),
+        None
+    );
+}
+
+#[test]
+fn the_pointer_stays_when_the_mouse_is_down_paused_or_in_the_overview() {
+    let command = ManagerCommand::Column(ColumnChange::Center);
+    let focus = Some(WindowId(1));
+    let before = Some(Rect::new(10, 10, 400, 600));
+    let after = Some(Rect::new(300, 10, 400, 600));
+    let rect = after.unwrap();
+    let target = Some((
+        (rect.center_x_2x() / 2) as i32,
+        (rect.center_y_2x() / 2) as i32,
+    ));
+    assert_eq!(
+        cursor_follow_target(follow(), command, focus, focus, before, after),
+        target
+    );
+    for blocked in [
+        CursorFollow {
+            mouse_pressed: true,
+            ..follow()
+        },
+        CursorFollow {
+            paused: true,
+            ..follow()
+        },
+        CursorFollow {
+            overview_shown: true,
+            ..follow()
+        },
+        CursorFollow {
+            mouse_follows_focus: false,
+            ..follow()
+        },
+    ] {
+        assert_eq!(
+            cursor_follow_target(blocked, command, focus, focus, before, after),
+            None
+        );
+    }
+}
+
+#[test]
+fn the_pointer_follows_focus_changes_and_moves_but_not_the_wheel() {
+    use crate::layout::Direction;
+    let focus = Some(WindowId(1));
+    let other = Some(WindowId(2));
+    let before = Some(Rect::new(10, 10, 400, 600));
+    let after = Some(Rect::new(300, 10, 400, 600));
+    let rect = after.unwrap();
+    let target = Some((
+        (rect.center_x_2x() / 2) as i32,
+        (rect.center_y_2x() / 2) as i32,
+    ));
+    let direction = Direction::Right;
+    assert_eq!(
+        cursor_follow_target(
+            follow(),
+            ManagerCommand::FocusDirection { direction },
+            focus,
+            other,
+            None,
+            after
+        ),
+        target
+    );
+    assert_eq!(
+        cursor_follow_target(
+            follow(),
+            ManagerCommand::MoveDirection { direction },
+            focus,
+            focus,
+            before,
+            after
+        ),
+        target
+    );
+    assert_eq!(
+        cursor_follow_target(
+            follow(),
+            ManagerCommand::ScrollStrip {
+                monitor: 0,
+                steps: 1
+            },
+            focus,
+            other,
+            before,
+            after
+        ),
+        None
+    );
+    // Resizing a column moves its window, but only the middle command recenters the pointer.
+    assert_eq!(
+        cursor_follow_target(
+            follow(),
+            ManagerCommand::Column(ColumnChange::Width(40)),
+            focus,
+            focus,
+            before,
+            after
+        ),
+        None
+    );
 }
 
 #[test]
