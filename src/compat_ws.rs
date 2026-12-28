@@ -55,6 +55,9 @@ pub enum CompatCommand {
     ToggleOverview,
     /// Show or hide the Windows taskbar.
     ToggleTaskbar,
+    DisableBindingMode {
+        name: String,
+    },
     Exit,
 }
 
@@ -68,6 +71,7 @@ pub struct BarWindowMeta {
 #[derive(Clone, Debug)]
 pub struct BarWindow {
     pub id: String,
+    pub parent_id: String,
     pub window_id: WindowId,
     pub handle: isize,
     pub rect: Rect,
@@ -102,6 +106,7 @@ pub struct BarMonitor {
     pub device_name: String,
     pub monitor_rect: Rect,
     pub work_rect: Rect,
+    pub dpi: u32,
     pub scale_factor: f64,
     pub has_focus: bool,
     pub max_workspaces: usize,
@@ -144,6 +149,7 @@ impl BarStateSnapshot {
                 let is_displayed = active_ws == ws_num;
                 let ws_has_focus = m_idx == focused_mon && is_displayed;
                 let global_num = m_idx * MAX_LOCAL_WORKSPACES + ws_num as usize;
+                let ws_id = format!("ws-{m_idx}-{ws_num}");
 
                 let mut ws_windows = Vec::new();
                 for managed in model.all_windows() {
@@ -166,6 +172,7 @@ impl BarStateSnapshot {
                     let meta = meta_lookup(managed.id);
                     ws_windows.push(BarWindow {
                         id: format!("win-{}", managed.id.0),
+                        parent_id: ws_id.clone(),
                         window_id: managed.id,
                         handle: managed.handle.map_or(0, |h| h.hwnd),
                         rect,
@@ -189,7 +196,7 @@ impl BarStateSnapshot {
                     .workspace_layout_mode(m_idx, ws_num)
                     .expect("valid workspace");
                 workspaces.push(BarWorkspace {
-                    id: format!("ws-{m_idx}-{ws_num}"),
+                    id: ws_id,
                     name: global_num.to_string(),
                     display_name: model
                         .workspace_name(m_idx, ws_num)
@@ -213,6 +220,7 @@ impl BarStateSnapshot {
                 device_name: spec.id.clone(),
                 monitor_rect: spec.monitor_rect,
                 work_rect: spec.work_rect,
+                dpi: spec.dpi,
                 scale_factor: (spec.dpi as f64) / 96.0,
                 has_focus: m_idx == focused_mon,
                 max_workspaces: max_ws,
@@ -254,6 +262,15 @@ impl BarStateSnapshot {
         json!({ "windows": windows })
     }
 
+    pub fn window_json(&self, window_id: WindowId) -> Option<Value> {
+        self.monitors
+            .iter()
+            .flat_map(|m| m.workspaces.iter())
+            .flat_map(|ws| ws.windows.iter())
+            .find(|w| w.window_id == window_id)
+            .map(window_to_json)
+    }
+
     pub fn focused_json(&self) -> Value {
         for m in &self.monitors {
             for ws in &m.workspaces {
@@ -270,35 +287,116 @@ impl BarStateSnapshot {
         json!({ "focused": Value::Null })
     }
 
-    pub fn binding_modes_json(&self) -> Value {
-        let modes = if self.in_resize_mode {
-            vec![json!({
-                "name": "resize",
-                "displayName": "Resize"
-            })]
-        } else if let Some(name) = &self.custom_mode {
-            vec![json!({"name":name,"displayName":name})]
-        } else {
-            Vec::new()
-        };
-        json!({ "bindingModes": modes })
+    pub fn focused_event_json(&self) -> Value {
+        let focused = self
+            .focused_json()
+            .get_mut("focused")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        json!({ "focusedContainer": focused })
     }
 
-    pub fn tiling_direction_json(&self) -> Value {
-        let dir = self
-            .monitors
+    fn binding_modes_list(&self) -> Vec<Value> {
+        if self.in_resize_mode {
+            vec![json!({
+                "name": "resize",
+                "displayName": "Resize",
+                "keybindings": [],
+            })]
+        } else if let Some(name) = &self.custom_mode {
+            vec![json!({
+                "name": name,
+                "displayName": name,
+                "keybindings": [],
+            })]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn binding_modes_json(&self) -> Value {
+        json!({ "bindingModes": self.binding_modes_list() })
+    }
+
+    pub fn binding_modes_event_json(&self) -> Value {
+        json!({ "newBindingModes": self.binding_modes_list() })
+    }
+
+    fn focused_workspace(&self) -> Option<&BarWorkspace> {
+        self.monitors
             .iter()
             .flat_map(|m| m.workspaces.iter())
             .find(|w| w.has_focus)
-            .map_or("horizontal", |w| w.tiling_direction);
-        json!({ "tilingDirection": dir })
     }
 
-    /// Resolves a workspace `name` (either global stride-based name or local `1..=max`) to `(monitor_idx, local_ws)`.
+    fn focused_or_active_workspace(&self) -> Option<&BarWorkspace> {
+        self.focused_workspace().or_else(|| {
+            self.monitors
+                .iter()
+                .flat_map(|m| m.workspaces.iter())
+                .find(|w| w.is_displayed)
+        })
+    }
+
+    pub fn tiling_direction_json(&self) -> Value {
+        let ws = self.focused_workspace();
+        let dir = ws.map_or("horizontal", |w| w.tiling_direction);
+        let container = ws.map_or(Value::Null, workspace_to_json);
+        json!({
+            "tilingDirection": dir,
+            "directionContainer": container,
+        })
+    }
+
+    pub fn tiling_direction_event_json(&self) -> Value {
+        let ws = self.focused_workspace();
+        let dir = ws.map_or("horizontal", |w| w.tiling_direction);
+        let container = ws.map_or(Value::Null, workspace_to_json);
+        json!({
+            "newTilingDirection": dir,
+            "directionContainer": container,
+        })
+    }
+
+    pub fn event_payload(&self, event_type: &str) -> Value {
+        match event_type {
+            "binding_modes_changed" => self.binding_modes_event_json(),
+            "tiling_direction_changed" => self.tiling_direction_event_json(),
+            "focus_changed" | "focused_container_moved" => self.focused_event_json(),
+            "pause_changed" => json!({ "isPaused": self.paused }),
+            "workspace_activated" => json!({
+                "activatedWorkspace": self
+                    .focused_or_active_workspace()
+                    .map_or(Value::Null, workspace_to_json),
+            }),
+            "workspace_updated" => json!({
+                "updatedWorkspace": self
+                    .focused_or_active_workspace()
+                    .map_or(Value::Null, workspace_to_json),
+            }),
+            "monitor_updated" => json!({
+                "updatedMonitor": self
+                    .monitors
+                    .iter()
+                    .find(|m| m.has_focus)
+                    .map_or(Value::Null, monitor_to_json),
+            }),
+            _ => json!({}),
+        }
+    }
+
+    /// Resolves a workspace `name` (either global stride-based name, display name, or local `1..=max`) to `(monitor_idx, local_ws)`.
     pub fn resolve_workspace_name(&self, name: &str) -> Option<(usize, u8)> {
         for m in &self.monitors {
             for ws in &m.workspaces {
                 if ws.name == name {
+                    return Some((ws.monitor_index, ws.local_index));
+                }
+            }
+        }
+        for m in &self.monitors {
+            for ws in &m.workspaces {
+                if ws.display_name == name {
                     return Some((ws.monitor_index, ws.local_index));
                 }
             }
@@ -329,12 +427,14 @@ fn window_to_json(w: &BarWindow) -> Value {
     json!({
         "type": "window",
         "id": w.id,
+        "parentId": w.parent_id,
         "handle": w.handle,
         "x": w.rect.x,
         "y": w.rect.y,
         "width": w.rect.width,
         "height": w.rect.height,
         "hasFocus": w.has_focus,
+        "displayState": if w.is_visible { "shown" } else { "hidden" },
         "activeDrag": Value::Null,
         "state": { "type": w.state_type },
         "stack": w.stack, "isVisible":w.is_visible,"stackBarHeight":w.stack_bar_height,
@@ -347,9 +447,21 @@ fn window_to_json(w: &BarWindow) -> Value {
 
 fn workspace_to_json(ws: &BarWorkspace) -> Value {
     let children: Vec<Value> = ws.windows.iter().map(window_to_json).collect();
+    let mut child_focus_order: Vec<&str> = Vec::with_capacity(ws.windows.len());
+    for w in &ws.windows {
+        if w.has_focus {
+            child_focus_order.push(&w.id);
+        }
+    }
+    for w in &ws.windows {
+        if !w.has_focus {
+            child_focus_order.push(&w.id);
+        }
+    }
     json!({
         "type": "workspace",
         "id": ws.id,
+        "parentId": format!("mon-{}", ws.monitor_index),
         "name": ws.name,
         "displayName": ws.display_name,
         "x": ws.rect.x,
@@ -360,29 +472,51 @@ fn workspace_to_json(ws: &BarWorkspace) -> Value {
         "hasFocus": ws.has_focus,
         "tilingDirection": ws.tiling_direction,
         "layout": ws.layout,
+        "childFocusOrder": child_focus_order,
         "children": children,
     })
 }
 
 fn monitor_to_json(m: &BarMonitor) -> Value {
     let children: Vec<Value> = m.workspaces.iter().map(workspace_to_json).collect();
+    let mut child_focus_order: Vec<&str> = Vec::with_capacity(m.workspaces.len());
+    for ws in &m.workspaces {
+        if ws.has_focus {
+            child_focus_order.push(&ws.id);
+        }
+    }
+    for ws in &m.workspaces {
+        if ws.is_displayed && !ws.has_focus {
+            child_focus_order.push(&ws.id);
+        }
+    }
+    for ws in &m.workspaces {
+        if !ws.is_displayed && !ws.has_focus {
+            child_focus_order.push(&ws.id);
+        }
+    }
     json!({
         "type": "monitor",
         "id": m.id,
+        "parentId": "root",
+        "handle": 0,
         "deviceName": m.device_name,
+        "devicePath": Value::Null,
+        "hardwareId": Value::Null,
+        "dpi": m.dpi,
         "x": m.monitor_rect.x,
         "y": m.monitor_rect.y,
         "width": m.monitor_rect.width,
         "height": m.monitor_rect.height,
         "scaleFactor": m.scale_factor,
         "hasFocus": m.has_focus,
-        "tilingSize": Value::Null,
         "workingRect": {
             "left": m.work_rect.left(),
             "top": m.work_rect.top(),
             "right": m.work_rect.right(),
             "bottom": m.work_rect.bottom(),
         },
+        "childFocusOrder": child_focus_order,
         "children": children,
     })
 }
@@ -813,13 +947,51 @@ fn cleanup_client_subs(hub: &SharedHub, sub_ids: &[String]) {
     }
 }
 
+fn split_ipc_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) if ch == '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            Some(_) => current.push(ch),
+            None if ch.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
 fn process_client_message(
     raw: &str,
     hub: &SharedHub,
     client: &Client,
     owned_sub_ids: &mut Vec<String>,
 ) -> String {
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let owned_tokens = split_ipc_tokens(raw);
+    let tokens: Vec<&str> = owned_tokens.iter().map(String::as_str).collect();
     if tokens.is_empty() {
         return client_error(raw, "empty message");
     }
@@ -883,7 +1055,10 @@ fn process_client_message(
                 "workspaces" => client_ok(raw, snapshot().workspaces_json()),
                 "windows" => client_ok(raw, snapshot().windows_json()),
                 "focused" => client_ok(raw, snapshot().focused_json()),
-                "paused" => client_ok(raw, json!(hub.snapshot.read().unwrap().paused)),
+                "paused" => client_ok(
+                    raw,
+                    json!({ "paused": hub.snapshot.read().unwrap().paused }),
+                ),
                 "tiling-direction" => client_ok(raw, snapshot().tiling_direction_json()),
                 "binding-modes" => client_ok(raw, snapshot().binding_modes_json()),
                 "app-metadata" => client_ok(
@@ -893,18 +1068,26 @@ fn process_client_message(
                 other => client_error(raw, &format!("unsupported query '{other}'")),
             }
         }
-        "command" | "c" => match parse_compat_command(&tokens[1..]) {
-            Some(cmd) => {
-                if let Some(sender) = &hub.cmd_tx {
-                    if sender.send(cmd).is_err() {
-                        return client_error(raw, "session shutting down");
-                    }
-                    (hub.wake)();
-                }
-                client_ok(raw, Value::Null)
+        "command" | "c" => {
+            let mut cmd_args = &tokens[1..];
+            let mut subject_id: Option<&str> = None;
+            if let ["--id" | "--subject-container-id", id, rest @ ..] = cmd_args {
+                subject_id = Some(*id);
+                cmd_args = rest;
             }
-            None => client_error(raw, &format!("unsupported command '{raw}'")),
-        },
+            match parse_compat_command(cmd_args) {
+                Some(cmd) => {
+                    if let Some(sender) = &hub.cmd_tx {
+                        if sender.send(cmd).is_err() {
+                            return client_error(raw, "session shutting down");
+                        }
+                        (hub.wake)();
+                    }
+                    client_ok(raw, json!({ "subjectContainerId": subject_id }))
+                }
+                None => client_error(raw, &format!("unsupported command '{raw}'")),
+            }
+        }
         other => client_error(raw, &format!("unknown message verb '{other}'")),
     }
 }
@@ -1016,6 +1199,9 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["toggle-floating"] => Some(CompatCommand::ToggleFloating),
         ["toggle-fullscreen"] => Some(CompatCommand::ToggleFullscreen),
         ["toggle-minimized"] => Some(CompatCommand::ToggleMinimized),
+        ["wm-disable-binding-mode", "--name", name] => Some(CompatCommand::DisableBindingMode {
+            name: (*name).to_owned(),
+        }),
         ["wm-toggle-pause"] => Some(CompatCommand::TogglePause),
         ["wm-reload-config"] => Some(CompatCommand::ReloadConfig),
         ["wm-redraw"] => Some(CompatCommand::Redraw),
@@ -1132,7 +1318,7 @@ mod tests {
             let server = server();
             let mut client = active.then(|| connect(&server));
             if let Some(ws) = &mut client {
-                assert_eq!(request(ws, "query paused"), false);
+                assert_eq!(request(ws, "query paused")["paused"], false);
             }
             let (tx, rx) = mpsc::channel();
             let start = Instant::now();
@@ -1158,7 +1344,7 @@ mod tests {
     fn queries_see_replaced_snapshot() {
         let server = server();
         let mut ws = connect(&server);
-        assert_eq!(request(&mut ws, "query paused"), false);
+        assert_eq!(request(&mut ws, "query paused")["paused"], false);
         let rect = Rect::new(0, 0, 1920, 1080);
         let spec = MonitorSpec {
             id: "primary".into(),
@@ -1181,6 +1367,6 @@ mod tests {
             monitors["monitors"][0]["children"],
             workspaces["workspaces"]
         );
-        assert_eq!(request(&mut ws, "query paused"), true);
+        assert_eq!(request(&mut ws, "query paused")["paused"], true);
     }
 }

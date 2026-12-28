@@ -137,6 +137,20 @@ impl Rect {
         }
     }
 
+    /// Shrinks each side inward independently, clamping dimensions at zero.
+    #[inline]
+    pub fn inset_edges(self, left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            x: self.x.saturating_add(left),
+            y: self.y.saturating_add(top),
+            width: self.width.saturating_sub(left.saturating_add(right)).max(0),
+            height: self
+                .height
+                .saturating_sub(top.saturating_add(bottom))
+                .max(0),
+        }
+    }
+
     /// Returns true if the two rectangles have a strictly positive area overlap.
     #[inline]
     pub const fn overlaps(self, other: Self) -> bool {

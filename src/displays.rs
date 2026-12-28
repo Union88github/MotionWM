@@ -12,6 +12,31 @@ use crate::layout::{
 pub struct GapConfig {
     pub inner_logical_px: u32,
     pub outer_logical_px: u32,
+    pub reserved_top_logical_px: u32,
+    pub reserved_right_logical_px: u32,
+    pub reserved_bottom_logical_px: u32,
+    pub reserved_left_logical_px: u32,
+}
+
+impl GapConfig {
+    /// Returns per-edge reserved margins scaled to physical pixels as `(left, top, right, bottom)`.
+    #[inline]
+    pub fn reserved_px(self, dpi: u32) -> (i32, i32, i32, i32) {
+        (
+            scale_logical_px(self.reserved_left_logical_px, dpi),
+            scale_logical_px(self.reserved_top_logical_px, dpi),
+            scale_logical_px(self.reserved_right_logical_px, dpi),
+            scale_logical_px(self.reserved_bottom_logical_px, dpi),
+        )
+    }
+
+    #[inline]
+    pub const fn has_reserved(self) -> bool {
+        self.reserved_top_logical_px != 0
+            || self.reserved_right_logical_px != 0
+            || self.reserved_bottom_logical_px != 0
+            || self.reserved_left_logical_px != 0
+    }
 }
 
 impl Default for GapConfig {
@@ -19,6 +44,10 @@ impl Default for GapConfig {
         Self {
             inner_logical_px: DEFAULT_INNER_GAP_LOGICAL_PX,
             outer_logical_px: DEFAULT_OUTER_GAP_LOGICAL_PX,
+            reserved_top_logical_px: 0,
+            reserved_right_logical_px: 0,
+            reserved_bottom_logical_px: 0,
+            reserved_left_logical_px: 0,
         }
     }
 }
@@ -131,6 +160,16 @@ pub fn format_display_report(report: &DisplayReport) -> String {
         "Configured gaps      : inner={} px, outer={} px (at 96 DPI) [configured default]",
         report.configured_gaps.inner_logical_px, report.configured_gaps.outer_logical_px
     );
+    if report.configured_gaps.has_reserved() {
+        let _ = writeln!(
+            out,
+            "Configured reserved  : L={} px, T={} px, R={} px, B={} px (at 96 DPI) [configured default]",
+            report.configured_gaps.reserved_left_logical_px,
+            report.configured_gaps.reserved_top_logical_px,
+            report.configured_gaps.reserved_right_logical_px,
+            report.configured_gaps.reserved_bottom_logical_px
+        );
+    }
     let _ = writeln!(
         out,
         "Discovered displays  : {} [live Win32]",
@@ -183,9 +222,22 @@ pub fn format_display_report(report: &DisplayReport) -> String {
             "  Physical gaps      : inner={} px, outer={} px [derived: live DPI + configured default]",
             d.inner_gap_px, d.outer_gap_px
         );
+        if report.configured_gaps.has_reserved() {
+            let (l, t, r, b) = report.configured_gaps.reserved_px(d.dpi_x);
+            let _ = writeln!(
+                out,
+                "  Reserved margins   : L={} px, T={} px, R={} px, B={} px [derived: live DPI + configured default]",
+                l, t, r, b
+            );
+        }
+        let usable_source = if report.configured_gaps.has_reserved() {
+            "[derived: live work area - reserved margins - outer gap]"
+        } else {
+            "[derived: live work area - outer gap]"
+        };
         let _ = writeln!(
             out,
-            "  Usable tile area   : {} (L={}, T={}, R={}, B={}) [derived: live work area - outer gap]",
+            "  Usable tile area   : {} (L={}, T={}, R={}, B={}) {usable_source}",
             d.usable_rect_from_work_area,
             d.usable_rect_from_work_area.left(),
             d.usable_rect_from_work_area.top(),
@@ -350,9 +402,16 @@ fn inspect_displays_windows(gaps: GapConfig) -> Result<DisplayReport, DisplayErr
             }
         };
 
+        let (l, t, r, b) = gaps.reserved_px(dpi_x);
+        let reserved_work = work_rect.inset_edges(l, t, r, b);
+        let effective_work = if reserved_work.is_empty() {
+            work_rect
+        } else {
+            reserved_work
+        };
         let inner_gap_px = scale_logical_px(gaps.inner_logical_px, dpi_x);
         let outer_gap_px = scale_logical_px(gaps.outer_logical_px, dpi_x);
-        let usable_rect_from_work_area = work_rect.inset(outer_gap_px);
+        let usable_rect_from_work_area = effective_work.inset(outer_gap_px);
 
         displays.push(DisplayInfo {
             device_name,

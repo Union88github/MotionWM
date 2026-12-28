@@ -37,6 +37,12 @@ column_widths = [33.33, 50, 66.67, 83.33, 100]
 # 175% (168 DPI) -> 21 px inner / 14 px outer
 inner_logical_px = 12
 outer_logical_px = 8
+# Optional DPI-scaled reserved margins for non-docked bars (e.g., Zebar with dockToEdge: false).
+# Each edge must be <= 512 logical px. Example for a 40 px top Zebar bar:
+# reserved_top_logical_px = 40
+# reserved_right_logical_px = 0
+# reserved_bottom_logical_px = 0
+# reserved_left_logical_px = 0
 
 [appearance]
 focused_border_hex = "#ceb8f8"
@@ -114,10 +120,11 @@ drag_with_win = true
 # Runs off the animation frame path on a dedicated background thread.
 enabled = true
 bind_addr = "127.0.0.1:6123"
-# External bars need their exact Windows executable path, including case.
+# External bars need their exact Windows executable path (matched case-insensitively).
+# WebView2 bars like Zebar ('C:\Program Files\glzr.io\Zebar\zebar.exe') are supported directly.
 # Each grant permits reading window titles and sending control commands.
 # Restart MotionWM after changing this section. The built-in bar needs no grant.
-# trusted_clients = ['C:\Program Files\MyBar\MyBar.exe']
+# trusted_clients = ['C:\Program Files\glzr.io\Zebar\zebar.exe']
 
 # Example application rules (Caelestia, Wincast, League of Legends / Riot, and MotionWM lab
 # surfaces are already excluded by built-in safety rules).

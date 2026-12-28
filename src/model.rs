@@ -354,6 +354,7 @@ impl AuthoritativeWorkspace {
 struct AuthoritativeMonitor {
     options: MonitorOptions,
     spec: MonitorSpec,
+    os_work_rect: Rect,
     usable_rect: Rect,
     inner_gap_px: i32,
     default_workspaces: usize,
@@ -486,6 +487,7 @@ impl WorkspaceModel {
             if !(1..=MAX_LOCAL_WORKSPACES as u8).contains(&spec.initial_workspace) {
                 return Err(LayoutError::InvalidWorkspace(spec.initial_workspace).into());
             }
+            let os_work_rect = spec.work_rect;
             let usable_rect = spec.usable_rect();
             let inner_gap_px = spec.inner_gap_px();
             let active_workspace = (spec.initial_workspace - 1) as usize;
@@ -493,6 +495,7 @@ impl WorkspaceModel {
             monitors.push(AuthoritativeMonitor {
                 options: MonitorOptions::default(),
                 spec,
+                os_work_rect,
                 usable_rect,
                 inner_gap_px,
                 default_workspaces: LOCAL_WORKSPACES,

@@ -174,6 +174,13 @@ impl WorkspaceModel {
                 tabs,
                 fixed_workspaces: cfg.fixed_workspaces(index),
             };
+            let (l, t, r, b) = cfg.gaps.reserved_px(mon.spec.dpi);
+            let reserved_work = mon.os_work_rect.inset_edges(l, t, r, b);
+            mon.spec.work_rect = if reserved_work.is_empty() {
+                mon.os_work_rect
+            } else {
+                reserved_work
+            };
             mon.spec.inner_gap_logical_px = cfg.gaps.inner_logical_px;
             mon.spec.outer_gap_logical_px = cfg.gaps.outer_logical_px;
             mon.usable_rect = mon.spec.usable_rect();

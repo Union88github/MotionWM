@@ -825,3 +825,134 @@ fn dynamic_workspaces_expand_on_demand_and_collapse_trailing_empty() {
     reload_model.focus_window(WindowId(10)).unwrap();
     reload_model.focus_window(WindowId(11)).unwrap();
 }
+
+#[test]
+fn rect_inset_edges_applies_margins_and_clamps_dimensions() {
+    let r = Rect::new(10, 20, 200, 100);
+    assert_eq!(r.inset_edges(5, 10, 15, 20), Rect::new(15, 30, 180, 70));
+    assert_eq!(r.inset_edges(120, 0, 120, 0), Rect::new(130, 20, 0, 100));
+    assert_eq!(r.inset_edges(0, 60, 0, 60), Rect::new(10, 80, 200, 0));
+    assert_eq!(
+        Rect::new(i32::MAX - 5, i32::MIN, 10, 10).inset_edges(20, 0, 20, 0),
+        Rect::new(i32::MAX, i32::MIN, 0, 10)
+    );
+}
+
+#[test]
+fn config_reserved_margins_default_parse_and_validate() {
+    use motionwm::config::MotionConfig;
+
+    let default_cfg = MotionConfig::from_toml_str("").unwrap();
+    assert_eq!(default_cfg.gaps.reserved_top_logical_px, 0);
+    assert_eq!(default_cfg.gaps.reserved_right_logical_px, 0);
+    assert_eq!(default_cfg.gaps.reserved_bottom_logical_px, 0);
+    assert_eq!(default_cfg.gaps.reserved_left_logical_px, 0);
+    assert!(!default_cfg.gap_config().has_reserved());
+
+    let cfg = MotionConfig::from_toml_str(
+        r#"
+[gaps]
+reserved_top_logical_px = 40
+reserved_right_logical_px = 12
+reserved_bottom_logical_px = 8
+reserved_left_logical_px = 4
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.gaps.reserved_px(120), (5, 50, 15, 10));
+    assert_eq!(cfg.gap_config().reserved_px(168), (7, 70, 21, 14));
+    assert!(cfg.gap_config().has_reserved());
+
+    for field in [
+        "reserved_top_logical_px",
+        "reserved_right_logical_px",
+        "reserved_bottom_logical_px",
+        "reserved_left_logical_px",
+    ] {
+        let toml = format!("[gaps]\n{field} = 513\n");
+        let err = MotionConfig::from_toml_str(&toml).unwrap_err();
+        assert!(
+            err.to_string().contains(field) && err.to_string().contains("512"),
+            "unexpected error for {field}: {err}"
+        );
+    }
+}
+
+#[test]
+fn reserved_margins_scale_per_dpi_hot_reload_without_drift_and_survive_smart_gaps() {
+    use motionwm::config::MotionConfig;
+
+    let specs = desktop_specs();
+    let orig_work_0 = specs[0].work_rect;
+    let orig_usable_0 = specs[0].usable_rect();
+    let orig_work_1 = specs[1].work_rect;
+    let orig_usable_1 = specs[1].usable_rect();
+
+    let mut model = WorkspaceModel::new(specs, 1).unwrap();
+    model
+        .open_window(WindowId(1), None, Some(1), Some(4), None)
+        .unwrap();
+
+    let cfg_zero = MotionConfig::from_toml_str("").unwrap();
+    let cfg_40 = MotionConfig::from_toml_str(
+        r#"
+[gaps]
+reserved_top_logical_px = 40
+"#,
+    )
+    .unwrap();
+    let cfg_smart_40 = MotionConfig::from_toml_str(
+        r#"
+[layout]
+smart_gaps = true
+
+[gaps]
+reserved_top_logical_px = 40
+"#,
+    )
+    .unwrap();
+
+    // 0 -> 40 scales 40 logical px to 50 px at 120 DPI (125%) and 70 px at 168 DPI (175%).
+    model.configure_profiles(&cfg_40, false);
+    assert_eq!(
+        model.monitor_spec(0).unwrap().work_rect,
+        Rect::from_ltrb(
+            orig_work_0.left(),
+            orig_work_0.top() + 50,
+            orig_work_0.right(),
+            orig_work_0.bottom()
+        )
+    );
+    assert_eq!(
+        model.monitor_usable_rect(0).unwrap(),
+        Rect::new(-1012, 70, 992, 1830)
+    );
+    assert_eq!(
+        model.monitor_spec(1).unwrap().work_rect,
+        Rect::from_ltrb(
+            orig_work_1.left(),
+            orig_work_1.top() + 70,
+            orig_work_1.right(),
+            orig_work_1.bottom()
+        )
+    );
+    assert_eq!(
+        model.monitor_usable_rect(1).unwrap(),
+        Rect::new(119, 102, 2729, 1666)
+    );
+
+    // smart_gaps removes outer gaps while preserving the reserved top bar margin.
+    model.configure_profiles(&cfg_smart_40, false);
+    let mut placements = Vec::new();
+    model.collect_visible_placements(&mut placements);
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].rect, model.monitor_spec(1).unwrap().work_rect);
+    assert_eq!(placements[0].rect.top(), orig_work_1.top() + 70);
+
+    // 40 -> 0 restores exact original OS work_rect and usable_rect with zero drift.
+    model.configure_profiles(&cfg_zero, false);
+    assert_eq!(model.monitor_spec(0).unwrap().work_rect, orig_work_0);
+    assert_eq!(model.monitor_usable_rect(0).unwrap(), orig_usable_0);
+    assert_eq!(model.monitor_spec(1).unwrap().work_rect, orig_work_1);
+    assert_eq!(model.monitor_usable_rect(1).unwrap(), orig_usable_1);
+}

@@ -121,8 +121,10 @@ impl LiveSession {
     /// Sends the bars what the desktop looks like now.
     pub(super) fn tell_bars(&self, event: &str) {
         if let Some(server) = &self.bars.server {
-            server.update_snapshot(build_bar_snapshot(self.controller.model(), &self.windows));
-            server.publish_event(event, json!({}));
+            let snap = build_bar_snapshot(self.controller.model(), &self.windows);
+            let payload = snap.event_payload(event);
+            server.update_snapshot(snap);
+            server.publish_event(event, payload);
         }
     }
 
@@ -142,7 +144,14 @@ impl LiveSession {
         }
         self.execute_and_animate(ManagerCommand::CloseWindow { window: Some(id) }, now_ns);
         if let Some(ws) = self.bars.server.as_ref() {
-            ws.publish_event("window_unmanaged", json!({ "handle": hwnd }));
+            ws.publish_event(
+                "window_unmanaged",
+                json!({
+                    "unmanagedId": format!("win-{}", id.0),
+                    "unmanagedHandle": hwnd,
+                    "handle": hwnd,
+                }),
+            );
         }
     }
 
@@ -495,7 +504,13 @@ impl LiveSession {
             if self.controller.model().window(win_id).is_none() {
                 self.windows.remove(hwnd);
             } else if let Some(ws) = self.bars.server.as_ref() {
-                ws.publish_event("window_managed", json!({ "handle": hwnd }));
+                let snap = build_bar_snapshot(self.controller.model(), &self.windows);
+                let mut payload = json!({ "handle": hwnd });
+                if let Some(managed_window) = snap.window_json(win_id) {
+                    payload["managedWindow"] = managed_window;
+                }
+                ws.update_snapshot(snap);
+                ws.publish_event("window_managed", payload);
             }
             if self.controller.model().focused_window() == Some(win_id) {
                 // The user goes on with this app.
@@ -840,7 +855,7 @@ impl LiveSession {
                     self.bars.binding_mode.1.clone(),
                     &self.windows,
                 );
-                let modes = snap.binding_modes_json();
+                let modes = snap.binding_modes_event_json();
                 ws.update_snapshot(snap);
                 ws.publish_event("binding_modes_changed", modes);
             }
@@ -941,6 +956,27 @@ impl LiveSession {
                     }
                     continue;
                 }
+                CompatCommand::DisableBindingMode { name } => {
+                    if KeyboardHookGuard::disable_binding_mode(&name) {
+                        let binding_mode = KeyboardHookGuard::mode_snapshot();
+                        let ((in_resize, _), _) = binding_mode;
+                        if binding_mode != self.bars.binding_mode {
+                            self.bars.binding_mode = binding_mode;
+                            if let Some(ws) = &self.bars.server {
+                                let snap = bar_snapshot_for_mode(
+                                    self.controller.model(),
+                                    in_resize,
+                                    self.bars.binding_mode.1.clone(),
+                                    &self.windows,
+                                );
+                                let modes = snap.binding_modes_event_json();
+                                ws.update_snapshot(snap);
+                                ws.publish_event("binding_modes_changed", modes);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 CompatCommand::Redraw => {
                     let highlighted = self.focus.hover.highlighted(
                         self.controller.model().focused_window(),
@@ -997,13 +1033,6 @@ impl LiveSession {
         );
         if let Some(ws) = self.bars.server.as_ref() {
             let snap = build_bar_snapshot(self.controller.model(), &self.windows);
-            let payload = match command {
-                ManagerCommand::TogglePause => {
-                    json!({ "isPaused": self.controller.model().is_paused() })
-                }
-                _ => json!({}),
-            };
-            ws.update_snapshot(snap);
             let (extras, event_name) = bar_events(
                 command,
                 transition,
@@ -1011,8 +1040,15 @@ impl LiveSession {
                 workspace_motion,
                 previous_layout != active_layout(self.controller.model()),
             );
-            for event in extras.into_iter().flatten() {
-                ws.publish_event(event, json!({}));
+            let extra_payloads: Vec<_> = extras
+                .into_iter()
+                .flatten()
+                .map(|event| (event, snap.event_payload(event)))
+                .collect();
+            let payload = snap.event_payload(event_name);
+            ws.update_snapshot(snap);
+            for (event, event_payload) in extra_payloads {
+                ws.publish_event(event, event_payload);
             }
             ws.publish_event(event_name, payload);
         }

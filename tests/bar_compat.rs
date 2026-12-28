@@ -170,7 +170,10 @@ fn websocket_server_serves_yasb_caelestia_queries_events_and_commands() {
     // 4. Query focused, paused, binding-modes, tiling-direction, app-metadata.
     let focused = ws_roundtrip(&mut client, "query focused");
     assert_eq!(focused["data"]["focused"]["handle"], 0x4242);
-    assert_eq!(ws_roundtrip(&mut client, "query paused")["data"], false);
+    assert_eq!(
+        ws_roundtrip(&mut client, "query paused")["data"]["paused"],
+        false
+    );
     assert_eq!(
         ws_roundtrip(&mut client, "query tiling-direction")["data"]["tilingDirection"],
         "horizontal"
@@ -498,4 +501,189 @@ fn live_win32_window_title_and_cloak_state_reflect_real_hwnd_changes() {
     .expect("disable DWMWA_CLOAK");
     assert_eq!(backend.cloak_state(raw), Some(CloakState::NONE));
     assert!(backend.is_uncloaked(raw));
+}
+
+#[test]
+fn zebar_initial_queries_metadata_events_and_commands() {
+    let mut model = WorkspaceModel::new(dual_specs(), 1).unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(HandleFingerprint {
+                hwnd: 0x6101,
+                pid: 301,
+            }),
+            monitor: Some(1),
+            workspace: Some(4),
+            floating: None,
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::OpenWindow {
+            window: WindowId(2),
+            handle: Some(HandleFingerprint {
+                hwnd: 0x6102,
+                pid: 302,
+            }),
+            monitor: Some(1),
+            workspace: Some(4),
+            floating: None,
+        },
+        2,
+    )
+    .unwrap();
+
+    let mut snap = BarStateSnapshot::from_model(&model, true, &|id| match id {
+        WindowId(1) => Some(BarWindowMeta {
+            process_name: "code".to_owned(),
+            class_name: "Chrome_WidgetWin_1".to_owned(),
+            title: "editor".to_owned(),
+        }),
+        WindowId(2) => Some(BarWindowMeta {
+            process_name: "wt".to_owned(),
+            class_name: "CASCADIA_HOSTING_WINDOW_CLASS".to_owned(),
+            title: "term".to_owned(),
+        }),
+        _ => None,
+    });
+    // Set custom display_name on monitor 1, workspace 2 ("p1").
+    snap.monitors[1].workspaces[1].display_name = "p1".to_owned();
+    assert_eq!(snap.resolve_workspace_name("p1"), Some((1, 2)));
+    // Global name still resolves ahead of display_name.
+    assert_eq!(snap.resolve_workspace_name("2"), Some((0, 2)));
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let server =
+        CompatWsServer::start("127.0.0.1:0", snap.clone(), Some(cmd_tx)).expect("start server");
+    let url = format!("ws://{}", server.local_addr());
+    let (mut client, _) =
+        connect(bar_request(&url, server.session_token())).expect("connect zebar client");
+
+    // 1. Zebar initial state queries.
+    let focused = ws_roundtrip(&mut client, "query focused");
+    assert_eq!(focused["data"]["focused"]["id"], "win-2");
+    assert_eq!(focused["data"]["focused"]["parentId"], "ws-1-4");
+    assert_eq!(focused["data"]["focused"]["displayState"], "shown");
+
+    let modes = ws_roundtrip(&mut client, "query binding-modes");
+    assert_eq!(modes["data"]["bindingModes"][0]["name"], "resize");
+    assert_eq!(modes["data"]["bindingModes"][0]["displayName"], "Resize");
+    assert_eq!(modes["data"]["bindingModes"][0]["keybindings"], json!([]));
+
+    let td = ws_roundtrip(&mut client, "query tiling-direction");
+    assert_eq!(td["data"]["tilingDirection"], "horizontal");
+    assert_eq!(td["data"]["directionContainer"]["id"], "ws-1-4");
+
+    assert_eq!(
+        ws_roundtrip(&mut client, "query paused")["data"]["paused"],
+        false
+    );
+
+    let mons = ws_roundtrip(&mut client, "query monitors");
+    let mon1 = &mons["data"]["monitors"][1];
+    assert_eq!(mon1["parentId"], "root");
+    assert_eq!(mon1["dpi"], 168);
+    assert_eq!(mon1["handle"], 0);
+    assert_eq!(mon1["devicePath"], Value::Null);
+    assert_eq!(mon1["hardwareId"], Value::Null);
+    assert!(mon1.get("tilingSize").is_none());
+    assert_eq!(mon1["childFocusOrder"][0], "ws-1-4");
+    let ws4 = &mon1["children"][3];
+    assert_eq!(ws4["parentId"], "mon-1");
+    assert_eq!(ws4["childFocusOrder"][0], "win-2");
+    assert_eq!(ws4["childFocusOrder"][1], "win-1");
+
+    let wins = ws_roundtrip(&mut client, "query windows");
+    let win_list = wins["data"]["windows"].as_array().unwrap();
+    assert_eq!(win_list.len(), 2);
+    assert_eq!(win_list[0]["parentId"], "ws-1-4");
+    assert_eq!(win_list[0]["displayState"], "shown");
+
+    // 2. sub --events all receives GlazeWM v3 event payloads.
+    let sub = ws_roundtrip(&mut client, "sub --events all");
+    assert_eq!(sub["success"], true);
+
+    for ev in [
+        "binding_modes_changed",
+        "tiling_direction_changed",
+        "focus_changed",
+        "focused_container_moved",
+        "pause_changed",
+        "workspace_activated",
+        "workspace_updated",
+        "monitor_updated",
+    ] {
+        server.publish_event(ev, snap.event_payload(ev));
+        let frame: Value = serde_json::from_str(&client.read().unwrap().into_text().unwrap())
+            .expect("valid event json");
+        assert_eq!(frame["messageType"], "event_subscription");
+        assert_eq!(frame["data"]["eventType"], ev);
+        match ev {
+            "binding_modes_changed" => {
+                assert_eq!(frame["data"]["newBindingModes"][0]["name"], "resize");
+                assert_eq!(
+                    frame["data"]["newBindingModes"][0]["keybindings"],
+                    json!([])
+                );
+            }
+            "tiling_direction_changed" => {
+                assert_eq!(frame["data"]["newTilingDirection"], "horizontal");
+                assert_eq!(frame["data"]["directionContainer"]["id"], "ws-1-4");
+            }
+            "focus_changed" | "focused_container_moved" => {
+                assert_eq!(frame["data"]["focusedContainer"]["id"], "win-2");
+            }
+            "pause_changed" => {
+                assert_eq!(frame["data"]["isPaused"], false);
+            }
+            "workspace_activated" => {
+                assert_eq!(frame["data"]["activatedWorkspace"]["id"], "ws-1-4");
+            }
+            "workspace_updated" => {
+                assert_eq!(frame["data"]["updatedWorkspace"]["id"], "ws-1-4");
+            }
+            "monitor_updated" => {
+                assert_eq!(frame["data"]["updatedMonitor"]["id"], "mon-1");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 3. Commands: leading --id, quoted args, and wm-disable-binding-mode.
+    let focus_resp = ws_roundtrip(&mut client, "command --id win-1 focus --workspace 2");
+    assert_eq!(focus_resp["success"], true);
+    assert_eq!(focus_resp["data"]["subjectContainerId"], "win-1");
+    assert_eq!(
+        cmd_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        CompatCommand::FocusWorkspace {
+            name: "2".to_owned(),
+        }
+    );
+
+    let quoted_resp = ws_roundtrip(
+        &mut client,
+        "command --subject-container-id win-2 focus --workspace \"p1\"",
+    );
+    assert_eq!(quoted_resp["success"], true);
+    assert_eq!(quoted_resp["data"]["subjectContainerId"], "win-2");
+    assert_eq!(
+        cmd_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        CompatCommand::FocusWorkspace {
+            name: "p1".to_owned(),
+        }
+    );
+
+    let disable_resp = ws_roundtrip(&mut client, "command wm-disable-binding-mode --name resize");
+    assert_eq!(disable_resp["success"], true);
+    assert_eq!(disable_resp["data"]["subjectContainerId"], Value::Null);
+    assert_eq!(
+        cmd_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        CompatCommand::DisableBindingMode {
+            name: "resize".to_owned(),
+        }
+    );
 }
