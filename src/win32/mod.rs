@@ -304,6 +304,9 @@ impl Win32Backend {
         unsafe extern "system" fn each(hwnd: HWND, order: LPARAM) -> BOOL {
             let order = unsafe { &mut *(order.0 as *mut Order<'_>) };
             let id = hwnd.0 as isize;
+            if border_overlay::is_border_overlay_hwnd(id) {
+                return true.into();
+            }
             if let Some(&fp) = order.windows.iter().find(|fp| fp.hwnd == id) {
                 order.found.push(RaisedWindow {
                     fp,

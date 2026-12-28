@@ -884,4 +884,29 @@ fn search_shell_never_enters_tiling_while_settings_tiles_and_its_overlays_stay_i
         ..Default::default()
     };
     assert_eq!(rules.evaluate(&bar_overlay), WindowRuleAction::Ignore);
+
+    // Even explicit user Tile / Float rules for MotionWMSettings cannot capture its tool overlays.
+    for action in [
+        WindowRuleAction::Tile,
+        WindowRuleAction::Float {
+            centered: true,
+            topmost: false,
+        },
+    ] {
+        let custom = RuleEngine::with_builtin_defaults(vec![WindowRule {
+            name: "custom-settings".into(),
+            process_equals: Some("MotionWMSettings".into()),
+            process_prefix: None,
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            patterns: Default::default(),
+            action,
+        }])
+        .unwrap();
+        assert_eq!(custom.evaluate(&settings_window), action);
+        assert_eq!(custom.evaluate(&bar_overlay), WindowRuleAction::Ignore);
+    }
 }

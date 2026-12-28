@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace MotionWM.Desktop
@@ -126,6 +127,7 @@ namespace MotionWM.Desktop
         string original;
         PictureBox preview;
         bool busy;
+        bool refreshPending;
 
         int Px(int n) { return (int)Math.Round(n * ratio); }
         Padding Pad(int x, int y) { return new Padding(Px(x), Px(y), Px(x), Px(y)); }
@@ -346,22 +348,36 @@ namespace MotionWM.Desktop
             check.Enabled = !value;
             revert.Enabled = !value;
             Cursor = value ? Cursors.WaitCursor : Cursors.Default;
+            if (!value && refreshPending)
+            {
+                refreshPending = false;
+                Navigate(page);
+            }
         }
 
         async void ValidateAndSave(bool apply)
         {
+            await ValidateAndSaveAsync(apply, ConfigStore.Validate);
+        }
+
+        internal async Task ValidateAndSaveAsync(bool apply, Func<string, string, string, bool, Task<string>> validator)
+        {
             if (busy) return;
             ValidateChildren();
             if (apply && !Dirty) { Changed(); return; }
+            string submitted = document.Text;
+            string baseline = original;
             SetBusy(true);
             status.Text = "Checking with MotionWM\u2026";
+            bool succeeded = false;
             try
             {
-                string response = await ConfigStore.Validate(path, original, document.Text, apply);
+                string response = await validator(path, baseline, submitted, apply);
+                succeeded = true;
                 if (!apply) status.Text = "Configuration valid";
                 else
                 {
-                    original = document.Text;
+                    original = submitted;
                     status.Text = response == null ? "Saved and applied" : "Saved to disk";
                     if (response != null)
                         MessageBox.Show(this, "File saved. MotionWM could not confirm the update.\n\n" + response,
@@ -369,7 +385,11 @@ namespace MotionWM.Desktop
                 }
             }
             catch (Exception ex) { Changed(); Error(ex); }
-            finally { SetBusy(false); }
+            finally
+            {
+                SetBusy(false);
+                if (succeeded && document.Text != submitted) Changed();
+            }
         }
 
         Label LabelFor(string value, Font font, Color color, DockStyle dock)
@@ -397,7 +417,11 @@ namespace MotionWM.Desktop
 
         internal void Navigate(int index)
         {
-            if (busy) return;
+            if (busy)
+            {
+                if (index == page) refreshPending = true;
+                return;
+            }
             if (index != TomlPage && !document.CanEdit)
             {
                 if (page != TomlPage) Navigate(TomlPage);

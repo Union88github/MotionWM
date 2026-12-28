@@ -362,6 +362,8 @@ impl RuleEngine {
         use WindowRuleAction::*;
         if id.process_name.eq_ignore_ascii_case("SnippingTool")
             || id.class_name.eq_ignore_ascii_case("tooltips_class32")
+            || (id.is_tool_window
+                && strip_exe_suffix(&id.process_name).eq_ignore_ascii_case("MotionWMSettings"))
         {
             return RuleDecision::fallback(Ignore, "system overlay");
         }

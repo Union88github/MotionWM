@@ -225,6 +225,34 @@ static class SettingsSmoke
             f.Navigate(4);
             checkTips(new[] { "shown_style", "Win+Q", "reset_shortcuts" });
 
+            // Edits made while Save is in flight must stay dirty, and same-page refreshes must not be dropped.
+            f.Navigate(1);
+            var inflightBorder = Find<NumericUpDown>(f, "border_width");
+            inflightBorder.Controls[1].Text = "4";
+            var gate = new TaskCompletionSource<string>();
+            string submittedText = null;
+            Task saveTask = f.ValidateAndSaveAsync(true, delegate(string p, string oldText, string newText, bool apply)
+            {
+                submittedText = newText;
+                return gate.Task;
+            });
+            inflightBorder.Controls[1].Text = "7";
+            Find<CheckBox>(f, "custom_border_radius").Checked = true;
+            f.Navigate(1);
+            Check(f.Controls.Find("border_radius", true).Length == 0,
+                "same-page refresh defers cleanly while save is in flight");
+            gate.SetResult(null);
+            saveTask.GetAwaiter().GetResult();
+            var origField = typeof(Settings).GetField("original", BindingFlags.Instance | BindingFlags.NonPublic);
+            string newOriginal = (string)origField.GetValue(f);
+            Check(newOriginal == submittedText &&
+                doc.Get("appearance", "border_width", "") == "7" &&
+                saveBtn.Enabled &&
+                f.Controls.Find("border_radius", true).Length == 1,
+                "in-flight edit stays dirty against submitted snapshot and deferred same-page refresh executes");
+            origField.SetValue(f, original);
+            doc.Text = original;
+
             f.Navigate(0);
             Find<CheckBox>(f, "smart_gaps").Checked = true;
             Find<NumericUpDown>(f, "scrolling_columns").Value = 3;

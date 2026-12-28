@@ -118,7 +118,8 @@ impl WindowOrder {
     pub fn front(&self, area: Rect, floats: &[isize]) -> Option<isize> {
         let mut normal = self.0[self.on_top().len()..].iter().copied();
         normal.find(|&h| {
-            Win32Backend::is_seen(h, area)
+            !super::border_overlay::is_border_overlay_hwnd(h)
+                && Win32Backend::is_seen(h, area)
                 && !floats.contains(&h)
                 && !floats.contains(&Win32Backend::root_owner(h))
         })
@@ -139,7 +140,11 @@ impl WindowOrder {
 
     /// The windows that belong to another one, also hidden ones, the lowest first.
     pub fn dialogs_of(&self, app: isize) -> Vec<isize> {
-        let is_dialog = |&h: &isize| h != app && Win32Backend::root_owner(h) == app;
+        let is_dialog = |&h: &isize| {
+            h != app
+                && !super::border_overlay::is_border_overlay_hwnd(h)
+                && Win32Backend::root_owner(h) == app
+        };
         self.0.iter().rev().copied().filter(is_dialog).collect()
     }
 
