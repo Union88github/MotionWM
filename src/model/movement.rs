@@ -225,6 +225,9 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             if managed.monitor != dst_mon {
                 entry.mode.relocate_float(src_usable, dst_usable);
+                if matches!(entry.mode, WindowMode::Floating { .. }) {
+                    entry.min_size = None;
+                }
             }
             if let Some(mode) = demoted {
                 entry.mode = mode;
@@ -589,10 +592,16 @@ impl WorkspaceModel {
             WindowMode::Tiling => {}
             WindowMode::NativeFullscreen { .. } => return Ok(()),
             _ => {
-                // In the style of Niri, one key does both: to the edge, and from there to the
-                // next display.
+                // In the style of Niri, one key does both: step toward the edge, and from there
+                // to the next display. Setting 100% preserves exact single-step edge snapping.
                 let stays = !self.monitors[monitor].options.is_niri();
-                if promote && (self.float_to_edge(focused, direction) || stays) {
+                let moved = promote
+                    && if self.floating_move_step_percent >= 100 {
+                        self.float_to_edge(focused, direction)
+                    } else {
+                        self.step_float(focused, direction)
+                    };
+                if promote && (moved || stays) {
                     return Ok(());
                 }
                 if let Some(adj) = self.adjacent_monitor(monitor, direction) {
@@ -639,6 +648,56 @@ impl WorkspaceModel {
             }
         }
         Ok(())
+    }
+
+    /// Moves a floating window by one configured step toward `direction`, clamped to `usable_rect`.
+    /// Returns whether the window moved.
+    fn step_float(&mut self, window: WindowId, direction: Direction) -> bool {
+        let step_percent = self.floating_move_step_percent.clamp(1, 100);
+        let Some(managed) = self.windows.get_mut(&window) else {
+            return false;
+        };
+        let WindowMode::Floating { rect, centered, .. } = &mut managed.mode else {
+            return false;
+        };
+        let usable = self.monitors[managed.monitor].usable_rect;
+        if usable.is_empty() {
+            return false;
+        }
+        let step =
+            |span: i32| ((i64::from(span) * i64::from(step_percent) + 50) / 100).max(1) as i32;
+        let before = (rect.x, rect.y);
+        match direction {
+            Direction::Left => {
+                let limit = usable.left().min(usable.right() - rect.width);
+                if rect.x > limit {
+                    rect.x = (rect.x - step(usable.width)).max(limit);
+                }
+            }
+            Direction::Right => {
+                let limit = usable.left().max(usable.right() - rect.width);
+                if rect.x < limit {
+                    rect.x = (rect.x + step(usable.width)).min(limit);
+                }
+            }
+            Direction::Up => {
+                let limit = usable.top().min(usable.bottom() - rect.height);
+                if rect.y > limit {
+                    rect.y = (rect.y - step(usable.height)).max(limit);
+                }
+            }
+            Direction::Down => {
+                let limit = usable.top().max(usable.bottom() - rect.height);
+                if rect.y < limit {
+                    rect.y = (rect.y + step(usable.height)).min(limit);
+                }
+            }
+        }
+        let moved = before != (rect.x, rect.y);
+        if moved {
+            *centered = false;
+        }
+        moved
     }
 
     /// Puts a floating window at this edge of its display. Says whether it was not there yet.
@@ -728,6 +787,7 @@ impl WorkspaceModel {
                 dst_ws.floating.push(fl);
                 if let Some(w) = self.windows.get_mut(&fl) {
                     w.mode.relocate_float(removed.usable_rect, fallback_usable);
+                    w.min_size = None;
                     w.monitor = fallback_idx;
                 }
                 migrated += 1;

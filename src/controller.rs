@@ -78,6 +78,11 @@ struct SettleTarget {
     corrected_once: bool,
     transferred: bool,
     rechecked_transfer: bool,
+    /// Set for manager-initiated floating placements so settle checks verify and reconcile them,
+    /// while spontaneous `LateAppResize` events on idle floats remain untouched.
+    verify_float: bool,
+    /// Use `set_float_bounds` (`SWP_NOSIZE` for fixed-size windows) on bounded retries.
+    preserve_float_size: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -468,6 +473,35 @@ impl<B: PlatformBackend> Controller<B> {
             {
                 ManagerCommand::EndUserDrag
             }
+            ManagerCommand::Resize {
+                axis,
+                delta_percent,
+            } if delta_percent != 0
+                && !self.model.is_paused()
+                && self.model.dragging_window().is_none() =>
+            {
+                if let Some(focused) = self.model.focused_window()
+                    && let Some(managed) = self.model.window(focused).copied()
+                    && matches!(managed.mode, WindowMode::Floating { .. })
+                    && let Some(fp) = managed.handle
+                {
+                    if self.backend.fixed_size(fp.hwnd) {
+                        ManagerCommand::Resize {
+                            axis,
+                            delta_percent: 0,
+                        }
+                    } else {
+                        if managed.min_size.is_none()
+                            && let Some(min) = self.backend.minimum_size(fp)
+                        {
+                            let _ = self.model.set_min_size(focused, Some(min));
+                        }
+                        command
+                    }
+                } else {
+                    command
+                }
+            }
             _ => command,
         };
         let mut transition = CommandDispatcher::dispatch(&mut self.model, command, now_ns)?;
@@ -561,13 +595,17 @@ impl<B: PlatformBackend> Controller<B> {
         }
 
         let now_ms = now_ns / 1_000_000;
+        let focused_is_floating = transition
+            .focused_window_after
+            .and_then(|id| self.model.window(id))
+            .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }));
         let kind = if slide.is_some() {
             TransitionKind::WorkspaceSwitch
         } else if resized.is_some() && transition.before != transition.after {
             // The neighbors have the whole way before them.
             TransitionKind::ReflowOrSwap
         } else {
-            classify_transition(command, &transition)
+            classify_transition(command, &transition, focused_is_floating)
         };
         // Classify by assigned slots before replacing the dragged tile's
         // starting pose with the actual frame at mouse release.
@@ -1197,6 +1235,16 @@ impl<B: PlatformBackend> Controller<B> {
                     continue;
                 }
                 let floating = matches!(managed.mode, WindowMode::Floating { .. });
+                // Keep `SWP_NOSIZE` for fixed-size windows on transfers and same-size floating
+                // moves, but use `set_bounds` when a floating window must unmaximize or change
+                // size (such as keyboard resize or exiting manager fullscreen).
+                let preserve_float_size = floating
+                    && (transferred
+                        || (!self.backend.is_window_maximized(fp.hwnd)
+                            && before_p.is_some_and(|b| {
+                                b.rect.width == after_p.rect.width
+                                    && b.rect.height == after_p.rect.height
+                            })));
                 let float_origin = before_p
                     .filter(|_| transferred && floating && self.backend.fixed_size(fp.hwnd))
                     .and_then(|p| {
@@ -1204,7 +1252,7 @@ impl<B: PlatformBackend> Controller<B> {
                             .monitor_usable_rect(p.monitor)
                             .map(|area| (area, p.rect))
                     });
-                let placement = if floating && transferred {
+                let placement = if preserve_float_size {
                     self.backend.set_float_bounds(fp, after_p.rect)
                 } else {
                     self.backend.set_bounds(fp, after_p.rect)
@@ -1226,6 +1274,8 @@ impl<B: PlatformBackend> Controller<B> {
                         corrected_once: false,
                         transferred,
                         rechecked_transfer: false,
+                        verify_float: floating,
+                        preserve_float_size,
                     },
                 );
             }
@@ -1571,6 +1621,8 @@ impl<B: PlatformBackend> Controller<B> {
                             corrected_once: false,
                             transferred: false,
                             rechecked_transfer: false,
+                            verify_float: false,
+                            preserve_float_size: false,
                         });
                 }
             }
@@ -1655,7 +1707,7 @@ impl<B: PlatformBackend> Controller<B> {
     fn observed_placement(
         &self,
         window: WindowId,
-        transfer: bool,
+        allow_float: bool,
     ) -> Result<(HandleFingerprint, Rect), SettleAction> {
         let invalid = SettleAction::SkippedHandleInvalid { window };
         let managed = self.model.window(window).ok_or(invalid)?;
@@ -1664,7 +1716,7 @@ impl<B: PlatformBackend> Controller<B> {
             return Err(invalid);
         }
         let eligible = matches!(managed.mode, WindowMode::Tiling)
-            || (transfer && matches!(managed.mode, WindowMode::Floating { .. }));
+            || (allow_float && matches!(managed.mode, WindowMode::Floating { .. }));
         if !eligible
             || self.model.active_workspace(managed.monitor) != Some(managed.workspace)
             || self.recovery.contains(fp)
@@ -1769,7 +1821,7 @@ impl<B: PlatformBackend> Controller<B> {
             let Some(mut entry) = self.settle_queue.remove(&id) else {
                 continue;
             };
-            let (fp, observed) = match self.observed_placement(id, entry.transferred) {
+            let (fp, observed) = match self.observed_placement(id, entry.verify_float) {
                 Ok(observation) => observation,
                 // The overlay still stands in for it. It has to be right once it shows up.
                 Err(_) if self.late.contains(id) => {
@@ -1832,9 +1884,9 @@ impl<B: PlatformBackend> Controller<B> {
             }
 
             if entry.corrected_once {
-                // Some fixed-size windows enforce their own size after WM_DPICHANGED.
-                // Remember the actual frame without requesting another resize.
-                if entry.transferred && self.model.accept_float_bounds(id, observed) {
+                // Floating windows can enforce their own frame (DPI scaling, cell snapping,
+                // or app-enforced minimums). Remember the actual frame instead of looping.
+                if entry.verify_float && self.model.accept_float_bounds(id, observed) {
                     actions.push(SettleAction::FloatAdjusted { window: id });
                     continue;
                 }
@@ -1858,7 +1910,7 @@ impl<B: PlatformBackend> Controller<B> {
             }
 
             // Bounded single retry: apply final bounds once and mark `corrected_once = true`.
-            let result = if entry.transferred
+            let result = if entry.preserve_float_size
                 && matches!(
                     self.model.window(id).map(|w| w.mode),
                     Some(WindowMode::Floating { .. })
@@ -2099,7 +2151,11 @@ fn add_leavers(
     tracks.splice(0..0, leavers);
 }
 
-fn classify_transition(command: ManagerCommand, transition: &ModelTransition) -> TransitionKind {
+fn classify_transition(
+    command: ManagerCommand,
+    transition: &ModelTransition,
+    focused_is_floating: bool,
+) -> TransitionKind {
     match command {
         ManagerCommand::DropTile { .. } if transition.before == transition.after => {
             TransitionKind::SmallAdjustment
@@ -2127,6 +2183,9 @@ fn classify_transition(command: ManagerCommand, transition: &ModelTransition) ->
             TransitionKind::MoveAndFollow
         }
         ManagerCommand::OpenWindow { .. } => TransitionKind::Open,
+        ManagerCommand::MoveDirection { .. } if focused_is_floating => {
+            TransitionKind::SmallAdjustment
+        }
         ManagerCommand::Resize { .. }
         | ManagerCommand::DragEdges { .. }
         | ManagerCommand::EndUserDrag => TransitionKind::SmallAdjustment,

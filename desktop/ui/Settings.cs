@@ -91,7 +91,7 @@ namespace MotionWM.Desktop
             { "motion.move_and_follow_ms", "Duration in milliseconds when moving a window to another workspace and following it (0 skips animation)." },
             { "motion.monitor_transfer_ms", "Duration in milliseconds when moving a window to another display (0 skips animation)." },
             { "motion.open_ms", "Duration in milliseconds for newly opened windows animating into place (0 skips animation)." },
-            { "motion.small_adjustment_ms", "Duration in milliseconds for incremental keyboard or drag resizes (0 skips animation)." },
+            { "motion.small_adjustment_ms", "Duration in milliseconds for incremental keyboard resizes, floating window moves, or drag returns (0 skips animation)." },
             { "motion.reflow_or_swap_ms", "Duration in milliseconds when tiles reflow after opening, closing, or changing layout (0 skips animation)." },
             { "motion.swap_ms", "Duration in milliseconds when swapping two tiles of the same size (0 skips animation)." },
             { "motion.border_ms", "Duration in milliseconds for fading the border color when focus changes (0 skips animation)." },
@@ -101,6 +101,7 @@ namespace MotionWM.Desktop
             { "layout.mouse_follows_focus", "Move the mouse pointer to the center of a window whenever focus changes via keyboard." },
             { "input.drag_with_win", "Hold Left Win and drag anywhere inside a window: left mouse button moves it, right button resizes it." },
             { "input.resize_step_percent", "Percentage of the display added or removed on each keyboard resize step (1\u201325%)." },
+            { "input.floating_move_step_percent", "Percentage of the display moved on each keyboard move step for floating windows (1\u2013100%; 100 snaps to the edge)." },
             { "input.route_launcher_to_cursor_monitor", "Open your launcher on the display where the mouse pointer currently sits." },
             { "input.bare_win_message", "Registered Windows message sent on a bare Left Win tap when a compatible launcher (such as Wincast) is running." },
             { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." }
@@ -600,7 +601,7 @@ namespace MotionWM.Desktop
                     Number("motion", "move_and_follow_ms", "Move and follow (ms)", 0, 2000, 145);
                     Number("motion", "monitor_transfer_ms", "Move across displays (ms)", 0, 2000, 220);
                     Number("motion", "open_ms", "Open a window (ms)", 0, 2000, 170);
-                    Number("motion", "small_adjustment_ms", "Resize (ms)", 0, 2000, 75);
+                    Number("motion", "small_adjustment_ms", "Resize and floating move (ms)", 0, 2000, 75);
                     Number("motion", "reflow_or_swap_ms", "Reflow or swap (ms)", 0, 2000, 180);
                     int reflow;
                     if (!Int32.TryParse(document.Get("motion", "reflow_or_swap_ms", "180"), out reflow)) reflow = 180;
@@ -614,6 +615,7 @@ namespace MotionWM.Desktop
                     Toggle("layout", "mouse_follows_focus", "Move pointer to focused window", false);
                     Toggle("input", "drag_with_win", "Hold Win and drag to move or resize windows", true);
                     Number("input", "resize_step_percent", "Keyboard resize step (%)", 1, 25, 2);
+                    Number("input", "floating_move_step_percent", "Floating window move step (%)", 1, 100, 5);
                     Toggle("input", "route_launcher_to_cursor_monitor", "Open launcher on pointer display", true);
                     var launcher = new TextBox { Name = "bare_win_message", Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
