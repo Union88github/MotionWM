@@ -35,7 +35,7 @@ sealed class MotionWMTray : ApplicationContext
     readonly MenuItem installUpdate = new MenuItem();
     readonly MenuItem checkUpdates = new MenuItem("Check for updates");
     readonly System.Windows.Forms.Timer rest = new System.Windows.Forms.Timer { Interval = 10000 };
-    readonly CancellationTokenSource updateCts = new CancellationTokenSource();
+    CancellationTokenSource updateCts = new CancellationTokenSource();
     WincastShortcut shortcut;
     RegisteredWaitHandle resume, leave;
     Task session;
@@ -351,6 +351,8 @@ sealed class MotionWMTray : ApplicationContext
             if (exiting) return;
             installUpdate.Text = "Starting installer...";
             AutoUpdater.LaunchInstaller(exePath);
+            // Hold the lock while Inno Setup invokes --exit so a second click cannot launch two installers.
+            await Task.Delay(15000, updateCts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -380,15 +382,22 @@ sealed class MotionWMTray : ApplicationContext
         catch (Exception) { }
     }
 
+    void ResetUpdateCancellation()
+    {
+        try { updateCts.Dispose(); }
+        catch (Exception) { }
+        updateCts = new CancellationTokenSource();
+    }
+
     async void StopSession(bool quit)
     {
+        exiting |= quit;
+        if (exiting) CancelUpdates();
         if (session == null)
         {
             ExitThread();
             return;
         }
-        exiting |= quit;
-        if (exiting) CancelUpdates();
         if (!tiling.Enabled) return;
         tiling.Enabled = false;
         var stopping = session;
@@ -418,7 +427,11 @@ sealed class MotionWMTray : ApplicationContext
         catch (Exception ex)
         {
             if (session != stopping) return;
-            exiting = false;
+            if (exiting)
+            {
+                exiting = false;
+                ResetUpdateCancellation();
+            }
             tiling.Enabled = true;
             ShowBalloon(5000, "Could not stop MotionWM", ex.Message, ToolTipIcon.Error, false);
         }
