@@ -276,4 +276,105 @@ mod tests {
         assert_eq!(session.controller.model().active_workspace(0), Some(2));
         assert_eq!(session.focuses(), third.id());
     }
+
+    #[test]
+    fn a_new_window_keeps_the_cut_off_column_on_the_overlay() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+        // Use real display bounds so Explorer's wallpaper exists for `stand_by`,
+        // clamping inside the primary work area for narrow (e.g. 1024px CI) screens.
+        let (_turn, template) = session_of_two();
+        let mut displays = template.desktop.displays.clone();
+        drop(template);
+        let config = "[layout]\nstyle = \"niri\"\nscrolling_direction = \"right\"\n\
+                      [motion]\nrenderer = \"hybrid\"\ncompositor_slides = true\n\
+                      reflow_or_swap_ms = 40";
+        let mut config = MotionConfig::clone(&MotionConfig::from_toml_str(config).unwrap());
+        config.appearance.rounded_corners = false;
+        if let Some(primary) = inspect_displays(config.gap_config())
+            .ok()
+            .and_then(|d| d.displays.into_iter().find(|d| d.is_primary))
+        {
+            let shift = (displays[1].work_rect.right() - primary.work_rect.right()).max(0);
+            if shift > 0 {
+                for d in &mut displays {
+                    let moved = Rect {
+                        x: (d.work_rect.x - shift).max(primary.work_rect.x),
+                        ..d.work_rect
+                    };
+                    (d.work_rect, d.monitor_rect) = (moved, moved);
+                }
+            }
+        }
+        let mut session = bare(displays, config, rules("tile"));
+
+        let area = session.area();
+        let place = Rect::new(area.x, area.y, 200, 260);
+        let [_first, second, third] = [(); 3].map(|()| App::normal(place));
+        for app in [&_first, &second, &third] {
+            assert_eq!(session.opens(app), WindowMode::Tiling);
+        }
+        session.runs(ManagerCommand::Column(ColumnChange::NextWidth));
+        session.runs(ManagerCommand::FocusDirection {
+            direction: Direction::Left,
+        });
+        assert_eq!(session.focuses(), second.id());
+        assert!(session.hides(&third));
+        assert_eq!(pictures(area).len(), 1);
+
+        let second_id = session.windows.by_hwnd[&second.id()].window_id;
+        let third_id = session.windows.by_hwnd[&third.id()].window_id;
+        let strips = session.controller.model().strips();
+        assert!(strips.is_picture(third_id));
+        let third_tile = strips.on(0).find(|t| t.window == third_id).unwrap().rect;
+
+        let attached = |session: &LiveSession, window: WindowId| {
+            let ActiveRenderer::Hybrid { compositor, .. } = &session.renderer else {
+                panic!("expected hybrid renderer");
+            };
+            compositor.attached_rect(area, window)
+        };
+        let is_ready = |session: &LiveSession| {
+            let ActiveRenderer::Hybrid { compositor, .. } = &session.renderer else {
+                return false;
+            };
+            compositor.is_ready(area)
+        };
+
+        // Cold path: `window_created` builds `stand_by` without a prior `get_ready`.
+        assert!(!session.renderer.covers(area));
+        assert!(!is_ready(&session));
+        let fourth = App::new(place);
+        session.window_created(fourth.id(), session.now());
+        assert!(session.renderer.covers(area));
+        assert_eq!(attached(&session, third_id), Some(third_tile));
+        assert_eq!(attached(&session, second_id), Some(second.rect()));
+        session.turn_for(500);
+        assert!(!session.renderer.covers(area));
+
+        // Reuse path: `get_ready` followed by `window_created` keeps the cut-off tile.
+        session.get_ready(session.now());
+        assert!(!session.renderer.covers(area));
+        assert!(is_ready(&session));
+        assert_eq!(attached(&session, third_id), Some(third_tile));
+        let fifth = App::new(place);
+        session.window_created(fifth.id(), session.now());
+        assert!(session.renderer.covers(area));
+        assert_eq!(attached(&session, third_id), Some(third_tile));
+        session.turn_for(500);
+        assert!(!session.renderer.covers(area));
+
+        // Safety: refuse to cover if a cut-off window cannot be attached.
+        let ActiveRenderer::Hybrid { compositor, .. } = &mut session.renderer else {
+            unreachable!();
+        };
+        compositor.empty_hidden_stages(u64::MAX);
+        assert!(!is_ready(&session));
+        unsafe {
+            let _ = ShowWindow(HWND(third.id() as *mut _), SW_HIDE);
+        }
+        let sixth = App::new(place);
+        session.window_created(sixth.id(), session.now());
+        assert!(!session.renderer.covers(area));
+    }
 }

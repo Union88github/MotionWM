@@ -257,6 +257,14 @@ impl HybridCompositor {
         stages.any(|s| s.area == area && !s.visible && s.is_ready(&order))
     }
 
+    /// Where a window stands on the overlay of this display, if it is attached there.
+    #[cfg(test)]
+    pub(crate) fn attached_rect(&self, area: Rect, window: WindowId) -> Option<Rect> {
+        let stage = self.stages.iter().find(|s| s.area == area)?;
+        let node = stage.nodes.get(&window).filter(|n| n.attached_to_scene)?;
+        Some(node.end_pose.rect)
+    }
+
     /// Whether the overlay lies above this display.
     pub fn covers(&self, area: Rect) -> bool {
         self.stages.iter().any(|s| s.area == area && s.visible)
