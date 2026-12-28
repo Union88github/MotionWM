@@ -318,7 +318,6 @@ impl RuleEngine {
         let mut rules = vec![
             // Always exclude MotionWM's own disposable visual lab surfaces.
             WindowRule::ignore_class("builtin-motionwm-lab", LAB_WINDOW_CLASS),
-            WindowRule::ignore_process("builtin-motionwm-settings", "MotionWMSettings"),
             // Keep Caelestia shell, Wincast launcher, and core Windows shell surfaces outside tiling.
             WindowRule::ignore_process("builtin-caelestia-shell", "caelestia-shell"),
             WindowRule::ignore_process("builtin-wincast", "Wincast"),

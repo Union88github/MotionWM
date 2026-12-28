@@ -61,6 +61,7 @@ namespace MotionWM.Desktop
                                     {
                                         if (form.WindowState == FormWindowState.Minimized)
                                             form.WindowState = FormWindowState.Normal;
+                                        form.EnsureOnScreen();
                                         form.Activate();
                                     });
                                 }

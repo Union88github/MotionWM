@@ -852,14 +852,13 @@ fn route_is_explainable_and_preserves_fixed_size_and_shell_exclusions() {
 }
 
 #[test]
-fn search_shell_and_settings_never_enter_the_tiling_model() {
+fn search_shell_never_enters_tiling_while_settings_tiles_and_its_overlays_stay_ignored() {
     let rules = RuleEngine::default();
     for name in [
         "SearchHost",
         "ShellExperienceHost",
         "StartMenuExperienceHost",
         "ShellHost",
-        "MotionWMSettings",
     ] {
         let id = WindowIdentity {
             process_name: name.into(),
@@ -868,4 +867,21 @@ fn search_shell_and_settings_never_enter_the_tiling_model() {
         };
         assert_eq!(rules.evaluate(&id), WindowRuleAction::Ignore);
     }
+
+    let settings_window = WindowIdentity {
+        process_name: "MotionWMSettings".into(),
+        title: "MotionWM Settings".into(),
+        is_resizable: true,
+        is_tool_window: false,
+        ..Default::default()
+    };
+    assert_eq!(rules.evaluate(&settings_window), WindowRuleAction::Tile);
+
+    let bar_overlay = WindowIdentity {
+        process_name: "MotionWMSettings".into(),
+        is_resizable: false,
+        is_tool_window: true,
+        ..Default::default()
+    };
+    assert_eq!(rules.evaluate(&bar_overlay), WindowRuleAction::Ignore);
 }

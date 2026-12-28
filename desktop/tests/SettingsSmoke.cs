@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -119,8 +120,99 @@ static class SettingsSmoke
         {
             var field = typeof(Settings).GetField("document", BindingFlags.Instance | BindingFlags.NonPublic);
             var doc = (Document)field.GetValue(f);
+            var chromeTip = (ToolTip)typeof(Settings).GetField("chromeTip", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(f);
+            var pageTip = (ToolTip)typeof(Settings).GetField("pageTip", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(f);
+            var tabs = (Button[])typeof(Settings).GetField("tabs", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(f);
+            var saveBtn = Find<Button>(f, "save");
+            var checkBtn = Find<Button>(f, "validate");
+            var reloadBtn = Find<Button>(f, "reload");
+
+            // Initial placement stays centered inside both landscape and narrow portrait displays.
+            Rectangle wide = Settings.CenteredBounds(new Rectangle(0, 0, 2880, 1752), new Size(1631, 1416), new Size(928, 770));
+            Check(wide.Width == 1631 && wide.Height == 1416 && wide.Left == 624 && wide.Top == 168,
+                "center settings cleanly on a wide primary display");
+            Rectangle portrait = Settings.CenteredBounds(new Rectangle(-1080, 0, 1080, 1870), new Size(1631, 1416), new Size(928, 770));
+            Check(portrait.Left >= -1080 && portrait.Right <= 0 && portrait.Top >= 0 && portrait.Bottom <= 1870 &&
+                portrait.Width == 1080 && portrait.Height == 1416,
+                "clamp and center settings inside a narrower negative-x portrait display");
+            Check(f.StartPosition == FormStartPosition.Manual, "use manual start position so cursor display bounds are honored");
+
+            // Chrome tooltips exist on all sidebar tabs and footer action buttons.
+            bool allTabsTipped = true;
+            foreach (var tab in tabs)
+                if (String.IsNullOrEmpty(chromeTip.GetToolTip(tab))) allTabsTipped = false;
+            Check(allTabsTipped &&
+                !String.IsNullOrEmpty(chromeTip.GetToolTip(saveBtn)) &&
+                !String.IsNullOrEmpty(chromeTip.GetToolTip(checkBtn)) &&
+                !String.IsNullOrEmpty(chromeTip.GetToolTip(reloadBtn)),
+                "sidebar tabs and footer buttons have tooltips");
+
             for (int i = 0; i < 6; i++) f.Navigate(i);
             Check(doc.Text == original, "opening all six pages is read-only");
+
+            // Typing directly into a NumericUpDown (including its inner edit box) enables Save immediately.
+            f.Navigate(1);
+            var borderField = Find<NumericUpDown>(f, "border_width");
+            Check(!saveBtn.Enabled, "save starts disabled before any edits");
+            Check(!String.IsNullOrEmpty(pageTip.GetToolTip(borderField)) &&
+                borderField.Controls.Count > 1 &&
+                !String.IsNullOrEmpty(pageTip.GetToolTip(borderField.Controls[1])),
+                "numeric fields and their inner edit box have tooltips");
+            borderField.Controls[1].Text = "4";
+            Check(saveBtn.Enabled && doc.Get("appearance", "border_width", "") == "4",
+                "typing a number enables Save immediately without waiting for focus loss");
+            borderField.Controls[1].Text = "99";
+            Check(doc.Get("appearance", "border_width", "") == "12",
+                "typing an above-maximum number clamps the document value cleanly");
+            borderField.Controls[1].Text = "";
+            Check(doc.Get("appearance", "border_width", "") == "12",
+                "clearing a numeric box does not corrupt the configuration");
+            borderField.Controls[1].Text = "0";
+            Check(doc.Get("appearance", "border_width", "") == "0" && !saveBtn.Enabled,
+                "restoring the original numeric text disables Save again");
+
+            var opacityField = Find<NumericUpDown>(f, "focused_opacity");
+            opacityField.Controls[1].Text = "8";
+            Check(saveBtn.Enabled && doc.Get("appearance", "focused_opacity", "") == "10" &&
+                opacityField.Controls[1].Text == "8",
+                "typing the first digit of a bounded number preserves the typed text while enabling Save");
+            opacityField.Controls[1].Text = "85";
+            Check(doc.Get("appearance", "focused_opacity", "") == "85",
+                "completing a multi-digit bounded number writes the full typed value");
+            opacityField.Controls[1].Text = "100";
+            Check(!saveBtn.Enabled, "restoring focused_opacity to 100 clears dirty state");
+
+            // Verify tooltips exist on every control across pages 0..4 (including Hyprland and Niri layout modes).
+            Action<string[]> checkTips = delegate(string[] names)
+            {
+                foreach (string name in names)
+                {
+                    var ctrl = Find<Control>(f, name);
+                    Check(!String.IsNullOrEmpty(pageTip.GetToolTip(ctrl)), "tooltip present on " + name);
+                }
+            };
+            f.Navigate(0);
+            checkTips(new[] { "style", "default_mode", "scrolling_columns", "local_workspaces_per_monitor",
+                "max_workspaces_per_monitor", "persistent_empty_workspaces", "smart_gaps",
+                "inner_logical_px", "outer_logical_px", "reserved_top_logical_px",
+                "reserved_bottom_logical_px", "reserved_left_logical_px", "reserved_right_logical_px" });
+            f.Navigate(1);
+            checkTips(new[] { "focused_border_hex", "unfocused_border_hex", "border_width",
+                "focused_opacity", "unfocused_opacity", "stack_tabs", "rounded_corners",
+                "hover_highlight", "hide_title_bars", "hide_taskbar", "enabled",
+                "trusted_clients", "add_zebar", "browse_bar", "remove_bar" });
+            f.Navigate(2);
+            checkTips(new[] { "enabled", "follow_windows", "renderer", "workspace_easing",
+                "window_easing", "workspace_switch_ms", "move_and_follow_ms", "monitor_transfer_ms",
+                "open_ms", "small_adjustment_ms", "reflow_or_swap_ms", "swap_ms", "border_ms",
+                "gpu_surface_cache", "adaptive_repaint_protection" });
+            f.Navigate(3);
+            checkTips(new[] { "focus_follows_cursor", "mouse_follows_focus", "drag_with_win",
+                "resize_step_percent", "route_launcher_to_cursor_monitor", "bare_win_message",
+                "check_on_startup" });
+            f.Navigate(4);
+            checkTips(new[] { "shown_style", "Win+Q", "reset_shortcuts" });
+
             f.Navigate(0);
             Find<CheckBox>(f, "smart_gaps").Checked = true;
             Find<NumericUpDown>(f, "scrolling_columns").Value = 3;
@@ -141,6 +233,9 @@ static class SettingsSmoke
                 f.Controls.Find("default_mode", true).Length == 0, "the style of Niri replaces the starting layout");
             Find<CheckBox>(f, "center_focused_column").Checked = true;
             var direction = Find<ComboBox>(f, "scrolling_direction");
+            Check(!String.IsNullOrEmpty(pageTip.GetToolTip(direction)) &&
+                !String.IsNullOrEmpty(pageTip.GetToolTip(Find<CheckBox>(f, "center_focused_column"))),
+                "niri layout controls have tooltips");
             direction.SelectedIndex = direction.FindStringExact("Down");
             Check(doc.Get("layout","scrolling_direction","") == "down" &&
                 doc.Get("layout","center_focused_column","") == "true", "strip controls edit the expected fields");
