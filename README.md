@@ -70,6 +70,8 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Win</kbd> + left mouse button | Move the window under the pointer |
 | <kbd>Win</kbd> + right mouse button | Resize it |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd> | Resize with the arrow keys, <kbd>Esc</kbd> to finish |
+| <kbd>Alt</kbd> + <kbd>+</kbd> / <kbd>-</kbd> | Resize the window wider or narrower |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>+</kbd> / <kbd>-</kbd> | Resize it taller or shorter, also inside a column |
 | <kbd>Alt</kbd> + <kbd>T</kbd> | Float or tile the app |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | Fill the display and back |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + arrow | Group the app with its neighbor |
@@ -81,7 +83,7 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 
 <kbd>Alt</kbd> + <kbd>Tab</kbd> follows the app you pick to its workspace. <kbd>Win</kbd> + <kbd>V</kbd>, <kbd>Win</kbd> + <kbd>Tab</kbd> and other Windows shortcuts stay as they are.
 
-With the [style of Niri](docs/scrolling.md#shortcuts), <kbd>Win</kbd> + arrow goes from window to window, and <kbd>Win</kbd> + <kbd>Shift</kbd> + arrow moves the app. **Settings → Shortcuts** [changes or removes shortcuts](docs/workspace-controls.md#customize-the-configuration), for each style on its own.
+With the [style of Niri](docs/scrolling.md#shortcuts), <kbd>Win</kbd> + arrow goes from window to window, and <kbd>Win</kbd> + <kbd>Shift</kbd> + arrow moves the app. There, <kbd>Win</kbd> + <kbd>Shift</kbd> + <kbd>+</kbd> / <kbd>-</kbd> also resizes the height. **Settings → Shortcuts** [changes or removes shortcuts](docs/workspace-controls.md#customize-the-configuration), for each style on its own.
 
 ## Configuration
 

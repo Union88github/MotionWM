@@ -271,7 +271,7 @@ impl HotkeyRouter {
         self.pending_binding = None;
         self.set_resize_step_percent(cfg.input.resize_step_percent);
         self.set_grabs_windows(cfg.input.drag_with_win);
-        self.arrows_focus = cfg.layout.style == LayoutStyle::Niri;
+        self.niri_style = cfg.layout.style == LayoutStyle::Niri;
         self.change_mode(Mode::Custom(None));
         self.held_direction = None;
     }
@@ -452,6 +452,68 @@ mod tests {
             assert_eq!(press(&config, "Win+Shift+Left"), shift);
             assert_eq!(press(&config, "Win+H"), goes);
         }
+    }
+
+    #[test]
+    fn the_resize_chords_work_in_both_styles_and_niri_has_its_own_height_keys() {
+        let step = |axis, delta_percent| {
+            (
+                InputAction::Command(M::Resize {
+                    axis,
+                    delta_percent,
+                }),
+                false,
+            )
+        };
+        for style in ["niri", "hyprland"] {
+            let config = format!("[layout]\nstyle = \"{style}\"");
+            assert_eq!(press(&config, "Alt+Plus"), step(ResizeAxis::Width, 2));
+            assert_eq!(press(&config, "Alt+Minus"), step(ResizeAxis::Width, -2));
+            assert_eq!(
+                press(&config, "Alt+Shift+Plus"),
+                step(ResizeAxis::Height, 2)
+            );
+            assert_eq!(
+                press(&config, "Alt+Shift+Minus"),
+                step(ResizeAxis::Height, -2)
+            );
+        }
+        let niri = "[layout]\nstyle = \"niri\"";
+        assert_eq!(press(niri, "Win+Shift+Plus"), step(ResizeAxis::Height, 2));
+        assert_eq!(press(niri, "Win+Shift+Minus"), step(ResizeAxis::Height, -2));
+        // Win + Alt + Up and Down still group vertically in the style of Niri.
+        for (keys, direction) in [
+            ("Win+Alt+Up", Direction::Up),
+            ("Win+Alt+Down", Direction::Down),
+        ] {
+            assert_eq!(
+                press(niri, keys),
+                (InputAction::Command(M::Stack(direction)), false)
+            );
+        }
+        let hyprland = "[layout]\nstyle = \"hyprland\"";
+        assert_eq!(
+            press(hyprland, "Win+Shift+Plus"),
+            (InputAction::PassThrough, false)
+        );
+        assert_eq!(
+            press(hyprland, "Win+Shift+Minus"),
+            (InputAction::PassThrough, false)
+        );
+        // Win and Plus or Minus alone stay with Windows, which zooms with them.
+        for keys in ["Win+Plus", "Win+Minus"] {
+            assert_eq!(press(niri, keys), (InputAction::PassThrough, false));
+        }
+        // The steps follow input.resize_step_percent.
+        let config = format!("[input]\nresize_step_percent = 5\n{niri}");
+        assert_eq!(
+            press(&config, "Win+Shift+Plus"),
+            step(ResizeAxis::Height, 5)
+        );
+        assert_eq!(
+            press(&config, "Alt+Shift+Minus"),
+            step(ResizeAxis::Height, -5)
+        );
     }
 
     #[test]

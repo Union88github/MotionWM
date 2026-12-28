@@ -227,8 +227,8 @@ pub struct HotkeyRouter {
     /// Whether Win and a mouse button take hold of windows.
     grabs_windows: bool,
     /// In the style of Niri, Win and an arrow go to the next window, and Shift takes the
-    /// focused one along. In the other style, both move it.
-    arrows_focus: bool,
+    /// focused one along. Win with Shift and Plus or Minus resizes the height.
+    niri_style: bool,
     /// What the mouse button that goes down next would take hold of.
     aim: Option<Grab>,
     /// The display that the wheel turns above.
@@ -258,7 +258,7 @@ impl HotkeyRouter {
             resize_step_percent: resize_step_percent.clamp(1, 25),
             held_direction: None,
             grabs_windows: true,
-            arrows_focus: false,
+            niri_style: false,
             aim: None,
             below_wheel: None,
             wheel_stepped: None,
@@ -340,13 +340,13 @@ impl HotkeyRouter {
         let bindings = std::mem::take(&mut self.bindings);
         let epoch = self.mode_epoch;
         let grabs_windows = self.grabs_windows;
-        let arrows_focus = self.arrows_focus;
+        let niri_style = self.niri_style;
         let in_overview = self.in_overview;
         *self = Self::new(self.resize_step_percent);
         self.mode_epoch = epoch.wrapping_add(1);
         self.bindings = bindings;
         self.grabs_windows = grabs_windows;
-        self.arrows_focus = arrows_focus;
+        self.niri_style = niri_style;
         self.in_overview = in_overview;
     }
 
@@ -670,7 +670,7 @@ impl HotkeyRouter {
             }
 
             if let Some(direction) = vk_arrow_direction(key) {
-                return InputAction::Command(match (self.arrows_focus, shift) {
+                return InputAction::Command(match (self.niri_style, shift) {
                     (true, false) => ManagerCommand::FocusDirection { direction },
                     (true, true) | (false, false) => ManagerCommand::MoveDirection { direction },
                     (false, true) => ManagerCommand::SwapDirection { direction },
@@ -695,6 +695,24 @@ impl HotkeyRouter {
                         return InputAction::Command(ManagerCommand::ToggleMinimized);
                     }
                     vk::KEY_O => return InputAction::ToggleOverview,
+                    _ => {}
+                }
+            }
+            if shift && self.niri_style {
+                let step = self.resize_step_percent;
+                match key {
+                    vk::OEM_PLUS => {
+                        return InputAction::Command(ManagerCommand::Resize {
+                            axis: ResizeAxis::Height,
+                            delta_percent: step,
+                        });
+                    }
+                    vk::OEM_MINUS => {
+                        return InputAction::Command(ManagerCommand::Resize {
+                            axis: ResizeAxis::Height,
+                            delta_percent: -step,
+                        });
+                    }
                     _ => {}
                 }
             }
