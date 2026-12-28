@@ -283,7 +283,7 @@ mod tests {
 
         // Use real display bounds so Explorer's wallpaper exists for `stand_by`,
         // clamping inside the primary work area for narrow (e.g. 1024px CI) screens.
-        let (turn, template) = session_of_two();
+        let (_turn, template) = session_of_two();
         let mut displays = template.desktop.displays.clone();
         drop(template);
         let config = "[layout]\nstyle = \"niri\"\nscrolling_direction = \"right\"\n\
@@ -376,6 +376,5 @@ mod tests {
         let sixth = App::new(place);
         session.window_created(sixth.id(), session.now());
         assert!(!session.renderer.covers(area));
-        drop(turn);
     }
 }
