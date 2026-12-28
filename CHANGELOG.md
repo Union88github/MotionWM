@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.3
+
+New:
+
+- Automatic update checks on startup (`[updates] check_on_startup = true`) and SHA-256 verified silent installer updates directly from the **MotionWM** tray menu.
+- Full Zebar compatibility and GlazeWM v3 WebSocket IPC parity: WebView2 host-process verification for `bar_compat.trusted_clients`, dynamic per-monitor margin reservation for connected non-AppBar bars (automatically reclaimed on exit), manual `[gaps] reserved_*_logical_px` margins, and **Settings → Appearance** controls for trusted status bars.
+- Native rounded window borders (`appearance.borders_enabled`, `appearance.border_width`, `appearance.border_radius`), automatic Windows light/dark theme border colors (`light_*`), distinct stacked window border colors (`stacked_*`), and stacked tab bar customization (`stack_bar_height`, `stack_bar_rounded`, background/active/hover/text colors).
+- Hover tooltips across **MotionWM Settings** pages, controls, tabs, and footer actions.
+
+Fixed:
+
+- **MotionWM Settings** is now managed by MotionWM (while `--bars` overlays remain excluded), opens centered inside the active cursor display's working area, enables **Save & apply** immediately while typing numbers, preserves scroll position on in-page toggles, and avoids WinForms flicker on tab switch, scroll, resize, and save.
+- Custom native border overlays are outset outside window frames so clicking inside an app never covers or flickers the border, without cross-thread input-queue coupling.
+- In Niri scrolling columns, columns whose shares sum to `<= 100%` (including two 50% columns on displays narrowed by a wide shell sidebar) borrow slack from sibling columns when one app has a slightly larger minimum width so both fit side-by-side without scrolling.
+
 ## 0.2.2
 
 New:
