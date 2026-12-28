@@ -238,3 +238,33 @@ fn the_model_method_works_without_the_dispatcher() {
     model.toggle_focus_floating().unwrap();
     assert_eq!(focused(&model), Some(10));
 }
+
+#[test]
+fn toggling_follows_promoted_stack_member_and_handles_native_fullscreen() {
+    use motionwm::layout::Direction;
+
+    // Stacked tiles: closing the active member while a float is focused promotes its
+    // group mate and toggling returns to that promoted tile without losing MRU order.
+    let mut hypr = model(STYLES[0].1);
+    tile(&mut hypr, 1);
+    tile(&mut hypr, 2);
+    tile(&mut hypr, 3);
+    float(&mut hypr, 10);
+    focus(&mut hypr, 2);
+    hypr.stack(Direction::Left).unwrap();
+    // Stack holds [2, 1] with 2 active. Focus 10, then close 2 so 1 replaces 2 in-place.
+    focus(&mut hypr, 10);
+    hypr.close_window(Some(WindowId(2))).unwrap();
+    assert_eq!(focused(&hypr), Some(10));
+    assert_eq!(toggle(&mut hypr), (Some(WindowId(10)), Some(WindowId(1))));
+    assert_eq!(toggle(&mut hypr), (Some(WindowId(1)), Some(WindowId(10))));
+
+    // Native fullscreen stays classified on its originating layer (tiled vs floating).
+    let mut niri = model(STYLES[1].1);
+    tile(&mut niri, 1);
+    float(&mut niri, 10);
+    focus(&mut niri, 10);
+    niri.set_native_fullscreen(WindowId(10), true).unwrap();
+    assert_eq!(toggle(&mut niri), (Some(WindowId(10)), Some(WindowId(1))));
+    assert_eq!(toggle(&mut niri), (Some(WindowId(1)), Some(WindowId(10))));
+}

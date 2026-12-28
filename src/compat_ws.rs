@@ -41,6 +41,10 @@ pub enum CompatCommand {
         axis: ResizeAxis,
         delta_percent: i32,
     },
+    ResizeStep {
+        axis: ResizeAxis,
+        grow: bool,
+    },
     ToggleFloating,
     ToggleFullscreen,
     ToggleMinimized,
@@ -1004,18 +1008,8 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["focus", "--direction", dir] => serde_json::from_value(json!(dir))
             .ok()
             .map(CompatCommand::FocusDirection),
-        ["resize", "--width", raw] => {
-            parse_resize_pct(raw).map(|delta_percent| CompatCommand::Resize {
-                axis: ResizeAxis::Width,
-                delta_percent,
-            })
-        }
-        ["resize", "--height", raw] => {
-            parse_resize_pct(raw).map(|delta_percent| CompatCommand::Resize {
-                axis: ResizeAxis::Height,
-                delta_percent,
-            })
-        }
+        ["resize", "--width", raw] => parse_resize_arg(ResizeAxis::Width, raw),
+        ["resize", "--height", raw] => parse_resize_arg(ResizeAxis::Height, raw),
         ["toggle-tiling-direction"] => Some(CompatCommand::ToggleTilingDirection),
         ["toggle-floating"] => Some(CompatCommand::ToggleFloating),
         ["toggle-fullscreen"] => Some(CompatCommand::ToggleFullscreen),
@@ -1026,6 +1020,17 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["toggle-overview"] => Some(CompatCommand::ToggleOverview),
         ["wm-exit"] => Some(CompatCommand::Exit),
         _ => None,
+    }
+}
+
+fn parse_resize_arg(axis: ResizeAxis, raw: &str) -> Option<CompatCommand> {
+    match raw {
+        "step" | "+step" => Some(CompatCommand::ResizeStep { axis, grow: true }),
+        "-step" => Some(CompatCommand::ResizeStep { axis, grow: false }),
+        _ => parse_resize_pct(raw).map(|delta_percent| CompatCommand::Resize {
+            axis,
+            delta_percent,
+        }),
     }
 }
 

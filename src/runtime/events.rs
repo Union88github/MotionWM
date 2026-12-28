@@ -896,6 +896,13 @@ impl LiveSession {
                     axis,
                     delta_percent,
                 },
+                CompatCommand::ResizeStep { axis, grow } => {
+                    let step = self.config.input.resize_step_percent;
+                    ManagerCommand::Resize {
+                        axis,
+                        delta_percent: if grow { step } else { -step },
+                    }
+                }
                 CompatCommand::ToggleTilingDirection => ManagerCommand::ToggleSplitAxis,
                 CompatCommand::ToggleFloating => ManagerCommand::ToggleFloating,
                 CompatCommand::ToggleFullscreen => ManagerCommand::ToggleFullscreen,

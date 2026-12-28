@@ -260,6 +260,20 @@ fn compat_command_parser_covers_bar_actions() {
         Some(CompatCommand::Direct(ManagerCommand::ToggleFocusFloating))
     );
     assert_eq!(
+        parse_compat_command(&["resize", "--width", "step"]),
+        Some(CompatCommand::ResizeStep {
+            axis: motionwm::layout::ResizeAxis::Width,
+            grow: true,
+        })
+    );
+    assert_eq!(
+        parse_compat_command(&["resize", "--height", "-step"]),
+        Some(CompatCommand::ResizeStep {
+            axis: motionwm::layout::ResizeAxis::Height,
+            grow: false,
+        })
+    );
+    assert_eq!(
         parse_compat_command(&["toggle-tiling-direction"]),
         Some(CompatCommand::ToggleTilingDirection)
     );

@@ -120,8 +120,8 @@ fn the_pointer_stays_when_the_mouse_is_down_paused_or_in_the_overview() {
     let command = ManagerCommand::Column(ColumnChange::Center);
     let focus = Some(WindowId(1));
     let before = Some(Rect::new(10, 10, 400, 600));
-    let after = Some(Rect::new(300, 10, 400, 600));
-    let rect = after.unwrap();
+    let rect = Rect::new(300, 10, 400, 600);
+    let after = Some(rect);
     let target = Some((
         (rect.center_x_2x() / 2) as i32,
         (rect.center_y_2x() / 2) as i32,
@@ -161,8 +161,8 @@ fn the_pointer_follows_focus_changes_and_moves_but_not_the_wheel() {
     let focus = Some(WindowId(1));
     let other = Some(WindowId(2));
     let before = Some(Rect::new(10, 10, 400, 600));
-    let after = Some(Rect::new(300, 10, 400, 600));
-    let rect = after.unwrap();
+    let rect = Rect::new(300, 10, 400, 600);
+    let after = Some(rect);
     let target = Some((
         (rect.center_x_2x() / 2) as i32,
         (rect.center_y_2x() / 2) as i32,

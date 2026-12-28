@@ -82,11 +82,19 @@ impl AuthoritativeWorkspace {
             .expect("stack has a slot");
         slot.id = new;
         self.dwindle.replace_leaf(old, new);
-        for id in &mut self.recent_focus {
+        let mut seen = false;
+        self.recent_focus.retain_mut(|id| {
             if *id == old {
                 *id = new;
             }
-        }
+            if *id == new {
+                let keep = !seen;
+                seen = true;
+                keep
+            } else {
+                true
+            }
+        });
         if self.focused_window == Some(old) {
             self.set_focus(Some(new));
         }

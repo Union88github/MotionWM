@@ -82,7 +82,7 @@ Use these in `[bindings]`, or send them from a bar. See [Workspace controls](wor
 | --- | --- |
 | `column --width next`, `column --width previous`, `column --width 40%` | Change the width of the focused column |
 | `column --fill`, `column --center` | Let it take the whole display, or put it in the middle |
-| `resize --width 5`, `resize --height -5` | Resize the focused column or window in percentage points |
+| `resize --width 5`, `resize --height -5`, `resize --height step` | Resize the focused column or window in percentage points or by `resize_step_percent` |
 | `focus --next-workspace`, `focus --prev-workspace` | Go to the next or the previous workspace |
 | `move --next-workspace`, `move --prev-workspace` | Take the focused window there |
 

@@ -233,6 +233,13 @@ impl Bindings {
                     axis,
                     delta_percent,
                 },
+                C::ResizeStep { axis, grow } => {
+                    let step = cfg.input.resize_step_percent;
+                    M::Resize {
+                        axis,
+                        delta_percent: if grow { step } else { -step },
+                    }
+                }
                 C::ToggleFloating => M::ToggleFloating,
                 C::ToggleFullscreen => M::ToggleFullscreen,
                 C::ToggleMinimized => M::ToggleMinimized,
@@ -423,11 +430,15 @@ mod tests {
                 if style != "both" && style != name {
                     continue;
                 }
-                let usual = format!("[layout]\nstyle = \"{name}\"\n");
-                let own = format!("{usual}[{name}.bindings]\n\"Ctrl+Alt+F12\" = \"{command}\"");
-                let does = press(&usual, keys);
-                assert_ne!(does, (InputAction::PassThrough, false), "{line}");
-                assert_eq!(does, press(&own, "Ctrl+Alt+F12"), "{line}");
+                for step in [2, 5] {
+                    let usual = format!(
+                        "[input]\nresize_step_percent = {step}\n[layout]\nstyle = \"{name}\"\n"
+                    );
+                    let own = format!("{usual}[{name}.bindings]\n\"Ctrl+Alt+F12\" = \"{command}\"");
+                    let does = press(&usual, keys);
+                    assert_ne!(does, (InputAction::PassThrough, false), "{line}");
+                    assert_eq!(does, press(&own, "Ctrl+Alt+F12"), "{line}");
+                }
                 assert!(
                     seen.insert((name, chord(keys, false))),
                     "{line} comes twice"
@@ -504,8 +515,14 @@ mod tests {
         for keys in ["Win+Plus", "Win+Minus"] {
             assert_eq!(press(niri, keys), (InputAction::PassThrough, false));
         }
-        // The steps follow input.resize_step_percent.
-        let config = format!("[input]\nresize_step_percent = 5\n{niri}");
+        // The steps follow input.resize_step_percent, including when rebound via Settings commands.
+        let config = format!(
+            "[input]\nresize_step_percent = 5\n{niri}\n[niri.bindings]\n\
+             \"Ctrl+Alt+F11\" = \"resize --height step\"\n\
+             \"Ctrl+Alt+F12\" = \"resize --height -step\"\n\
+             \"Ctrl+Alt+F9\" = \"resize --width +step\"\n\
+             \"Ctrl+Alt+F10\" = \"resize --width -step\"\n"
+        );
         assert_eq!(
             press(&config, "Win+Shift+Plus"),
             step(ResizeAxis::Height, 5)
@@ -514,6 +531,10 @@ mod tests {
             press(&config, "Alt+Shift+Minus"),
             step(ResizeAxis::Height, -5)
         );
+        assert_eq!(press(&config, "Ctrl+Alt+F11"), step(ResizeAxis::Height, 5));
+        assert_eq!(press(&config, "Ctrl+Alt+F12"), step(ResizeAxis::Height, -5));
+        assert_eq!(press(&config, "Ctrl+Alt+F9"), step(ResizeAxis::Width, 5));
+        assert_eq!(press(&config, "Ctrl+Alt+F10"), step(ResizeAxis::Width, -5));
     }
 
     #[test]
