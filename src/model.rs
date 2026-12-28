@@ -355,6 +355,8 @@ struct AuthoritativeMonitor {
     options: MonitorOptions,
     spec: MonitorSpec,
     os_work_rect: Rect,
+    /// Dynamic physical-pixel edge insets `(left, top, right, bottom)` detected from connected non-AppBar bars.
+    bar_insets_px: (i32, i32, i32, i32),
     usable_rect: Rect,
     inner_gap_px: i32,
     default_workspaces: usize,
@@ -496,6 +498,7 @@ impl WorkspaceModel {
                 options: MonitorOptions::default(),
                 spec,
                 os_work_rect,
+                bar_insets_px: (0, 0, 0, 0),
                 usable_rect,
                 inner_gap_px,
                 default_workspaces: LOCAL_WORKSPACES,

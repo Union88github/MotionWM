@@ -37,9 +37,10 @@ column_widths = [33.33, 50, 66.67, 83.33, 100]
 # 175% (168 DPI) -> 21 px inner / 14 px outer
 inner_logical_px = 12
 outer_logical_px = 8
-# Optional DPI-scaled reserved margins for non-docked bars (e.g., Zebar with dockToEdge: false).
-# Each edge must be <= 512 logical px. Example for a 40 px top Zebar bar:
-# reserved_top_logical_px = 40
+# Optional DPI-scaled reserved margins for non-docked bars that do not connect over
+# [bar_compat] (connected trusted bars such as Zebar are measured automatically per display).
+# Each edge must be <= 512 logical px.
+# reserved_top_logical_px = 0
 # reserved_right_logical_px = 0
 # reserved_bottom_logical_px = 0
 # reserved_left_logical_px = 0

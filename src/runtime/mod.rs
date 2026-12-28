@@ -88,7 +88,7 @@ pub mod live {
     use crate::controller::{
         Controller, ControllerError, ExternalWindowEvent, FocusPolicy, MotionIntent,
     };
-    use crate::displays::{DisplayInfo, inspect_displays};
+    use crate::displays::{DisplayInfo, detect_bar_insets, inspect_displays};
     use crate::input::{InputAction, WheelArea, broadcast_wincast_toggle_cached, cursor_position};
     use crate::ipc::{
         DEFAULT_INSTANCE_MUTEX, DEFAULT_IPC_PIPE, IpcRequest, IpcResponse, SingleInstanceGuard,
@@ -240,8 +240,8 @@ pub mod live {
     #[derive(Default)]
     struct DesktopState {
         displays: Vec<DisplayInfo>,
-        /// Whether configured reserved bar margins are currently applied to `displays`.
-        bar_margins_active: bool,
+        /// Host PIDs of connected external bars seen at the last display check.
+        connected_bar_pids: Vec<u32>,
         disconnected: Disconnected,
         refresh_at: Option<u64>,
         /// When Windows last told that something about the displays has changed.

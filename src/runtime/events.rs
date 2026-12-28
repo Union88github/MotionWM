@@ -180,6 +180,23 @@ impl LiveSession {
                 self.unmanage_window(hwnd, false, now_ns);
             }
         }
+        if let SystemEvent::WindowShown { hwnd }
+        | SystemEvent::WindowUncloaked { hwnd }
+        | SystemEvent::WindowHidden { hwnd }
+        | SystemEvent::LocationChanged { hwnd } = ev
+            && !self.desktop.connected_bar_pids.is_empty()
+            && !self.windows.by_hwnd.contains_key(&hwnd)
+            && Win32Backend::current_pid(hwnd)
+                .is_some_and(|pid| self.desktop.connected_bar_pids.contains(&pid))
+        {
+            let due = now_ms.saturating_add(150);
+            self.desktop.noticed_ms = now_ms;
+            self.desktop.refresh_at = Some(
+                self.desktop
+                    .refresh_at
+                    .map_or(due, |existing| existing.min(due)),
+            );
+        }
         match ev {
             SystemEvent::WindowCreated { hwnd } => self.window_created(hwnd, now_ns),
             SystemEvent::WindowShown { hwnd }

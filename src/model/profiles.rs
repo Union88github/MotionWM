@@ -133,6 +133,13 @@ impl AuthoritativeMonitor {
 }
 
 impl WorkspaceModel {
+    /// Sets per-monitor dynamic bar edge insets `(left, top, right, bottom)` in physical pixels.
+    pub fn set_bar_insets(&mut self, insets: &[(i32, i32, i32, i32)]) {
+        for (i, mon) in self.monitors.iter_mut().enumerate() {
+            mon.bar_insets_px = insets.get(i).copied().unwrap_or((0, 0, 0, 0));
+        }
+    }
+
     /// Takes a new configuration. Workspaces that it gives another layout than the `previous`
     /// one get that, also if the user has chosen one for them meanwhile.
     pub fn follow_config(
@@ -140,16 +147,6 @@ impl WorkspaceModel {
         previous: Option<&LayoutSection>,
         config: &MotionConfig,
         tabs: bool,
-    ) {
-        self.follow_config_with_reserved(previous, config, tabs, true);
-    }
-
-    pub fn follow_config_with_reserved(
-        &mut self,
-        previous: Option<&LayoutSection>,
-        config: &MotionConfig,
-        tabs: bool,
-        apply_reserved: bool,
     ) {
         let layout = &config.layout;
         let stay = if layout.persistent_empty_workspaces {
@@ -167,19 +164,10 @@ impl WorkspaceModel {
                 }
             }
         }
-        self.configure_profiles_with_reserved(config, tabs, apply_reserved);
+        self.configure_profiles(config, tabs);
     }
 
     pub fn configure_profiles(&mut self, cfg: &MotionConfig, tabs: bool) {
-        self.configure_profiles_with_reserved(cfg, tabs, true);
-    }
-
-    pub fn configure_profiles_with_reserved(
-        &mut self,
-        cfg: &MotionConfig,
-        tabs: bool,
-        apply_reserved: bool,
-    ) {
         for (index, mon) in self.monitors.iter_mut().enumerate() {
             let old_options = std::mem::take(&mut mon.options);
             mon.options = MonitorOptions {
@@ -193,12 +181,11 @@ impl WorkspaceModel {
                 tabs,
                 fixed_workspaces: cfg.fixed_workspaces(index),
             };
-            mon.spec.work_rect = if apply_reserved {
-                let (l, t, r, b) = cfg.gaps.reserved_px(mon.spec.dpi);
-                mon.os_work_rect.reserve_edges(l, t, r, b)
-            } else {
+            let (ml, mt, mr, mb) = cfg.gaps.reserved_px(mon.spec.dpi);
+            let (bl, bt, br, bb) = mon.bar_insets_px;
+            mon.spec.work_rect =
                 mon.os_work_rect
-            };
+                    .reserve_edges(ml.max(bl), mt.max(bt), mr.max(br), mb.max(bb));
             mon.spec.inner_gap_logical_px = cfg.gaps.inner_logical_px;
             mon.spec.outer_gap_logical_px = cfg.gaps.outer_logical_px;
             mon.usable_rect = mon.spec.usable_rect();

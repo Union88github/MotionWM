@@ -60,14 +60,16 @@ trusted_clients = ['C:\Program Files\glzr.io\Zebar\zebar.exe']
 
 WebView2-hosted bars such as Zebar are verified through their Microsoft Edge WebView2 process tree, so you only need the bar's own executable path. Only add programs you trust. They can read window titles, move windows, overwrite saved layouts and exit MotionWM. Set `enabled = false` to turn the listener off.
 
-Bars that register a Windows AppBar (such as Caelestia, or Zebar with `dockToEdge.enabled = true`) shrink the desktop work area automatically. For non-docked bars like Zebar's default `with-glazewm` preset (`40px` tall), reserve edge space in `[gaps]`:
+Bars that register a Windows AppBar (such as Caelestia, or Zebar with `dockToEdge.enabled = true`) shrink the desktop work area automatically. Connected non-AppBar bars (such as Zebar's default `with-glazewm` preset) are also measured and reserved dynamically per display while they run — and their space is reclaimed automatically when closed or when switching to a different bar.
+
+For standalone bars that do not connect over `bar_compat`, you can still set static edge margins in `[gaps]`:
 
 ```toml
 [gaps]
 reserved_top_logical_px = 40
 ```
 
-Reserved margins scale with each display's DPI and stay reserved even when `smart_gaps = true`. When `bar_compat.trusted_clients` is configured, reserved margins apply only while a trusted bar is connected and automatically release after the restart grace when the bar closes.
+Reserved margins scale with each display's DPI and stay reserved even when `smart_gaps = true`.
 
 You can restart the bar at any time. The windows wait for it and [stay in place](motion.md#when-a-bar-explorer-or-the-graphics-driver-starts-again). If it does not come back, they use its room after about 4 seconds.
 

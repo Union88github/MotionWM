@@ -85,12 +85,60 @@ pub struct DisplayInfo {
     pub local_workspaces: [u8; LOCAL_WORKSPACES],
 }
 
+/// Detects per-edge physical pixel insets `(left, top, right, bottom)` for
+/// non-AppBar status bars (e.g. Zebar with `dockToEdge: false`) whose visible
+/// windows sit along an edge inside `work_rect`.
+///
+/// Bars that already register a Windows AppBar (e.g. Caelestia or docked Zebar)
+/// lie outside `work_rect` and contribute zero extra inset (preventing double padding
+/// or stray margins when switching bars). Small widgets, tray windows, and centered
+/// dialogs/settings windows are ignored.
+pub fn detect_bar_insets(work_rect: Rect, dpi: u32, bar_rects: &[Rect]) -> (i32, i32, i32, i32) {
+    if work_rect.is_empty() || bar_rects.is_empty() {
+        return (0, 0, 0, 0);
+    }
+    let min_px = scale_logical_px(8, dpi).max(1);
+    let max_x = scale_logical_px(160, dpi).min(work_rect.width / 4);
+    let max_y = scale_logical_px(160, dpi).min(work_rect.height / 4);
+    let edge_snap = scale_logical_px(24, dpi);
+
+    let (mut left, mut top, mut right, mut bottom) = (0, 0, 0, 0);
+    for &bar in bar_rects {
+        let Some(overlap) = crate::timeline::intersect_rect(bar, work_rect) else {
+            continue;
+        };
+        if overlap.width * 2 >= work_rect.width
+            && overlap.height >= min_px
+            && overlap.height <= max_y
+        {
+            if overlap.top() - work_rect.top() <= edge_snap {
+                top = top.max(overlap.bottom() - work_rect.top());
+                continue;
+            }
+            if work_rect.bottom() - overlap.bottom() <= edge_snap {
+                bottom = bottom.max(work_rect.bottom() - overlap.top());
+                continue;
+            }
+        }
+        if overlap.height * 2 >= work_rect.height
+            && overlap.width >= min_px
+            && overlap.width <= max_x
+        {
+            if overlap.left() - work_rect.left() <= edge_snap {
+                left = left.max(overlap.right() - work_rect.left());
+            } else if work_rect.right() - overlap.right() <= edge_snap {
+                right = right.max(work_rect.right() - overlap.left());
+            }
+        }
+    }
+    (left, top, right, bottom)
+}
+
 impl DisplayInfo {
     /// Returns a copy whose `work_rect` and `usable_rect_from_work_area` exclude
-    /// the configured DPI-scaled reserved edge margins (clamping oversubscribed
-    /// margins rather than silently dropping the reservation).
-    pub fn with_reserved_margins(&self, gaps: GapConfig) -> Self {
-        let (l, t, r, b) = gaps.reserved_px(self.dpi_x);
+    /// the given physical-pixel edge insets `(left, top, right, bottom)`.
+    pub fn with_reserved_insets(&self, insets_px: (i32, i32, i32, i32), gaps: GapConfig) -> Self {
+        let (l, t, r, b) = insets_px;
         let work_rect = self.work_rect.reserve_edges(l, t, r, b);
         let outer_gap_px = scale_logical_px(gaps.outer_logical_px, self.dpi_x);
         Self {
@@ -99,6 +147,13 @@ impl DisplayInfo {
             usable_rect_from_work_area: work_rect.inset(outer_gap_px),
             ..self.clone()
         }
+    }
+
+    /// Returns a copy whose `work_rect` and `usable_rect_from_work_area` exclude
+    /// the configured DPI-scaled reserved edge margins (clamping oversubscribed
+    /// margins rather than silently dropping the reservation).
+    pub fn with_reserved_margins(&self, gaps: GapConfig) -> Self {
+        self.with_reserved_insets(gaps.reserved_px(self.dpi_x), gaps)
     }
 
     pub fn to_monitor_spec(&self, initial_workspace: u8, gaps: GapConfig) -> MonitorSpec {

@@ -523,7 +523,7 @@ namespace MotionWM.Desktop
                 Padding = new Padding(Px(18), Px(12), Px(18), Px(12)) };
             var header = LabelFor("Trusted status bar executables (restart MotionWM after changing)", Font, Ink, DockStyle.Top);
             header.Height = Px(26);
-            var hint = LabelFor("Trusted bars can read window titles and control MotionWM. For non-docked Zebar bars, set Reserved top margin to 40 on Layout.",
+            var hint = LabelFor("Connected bars (like Zebar) are measured and reserved automatically per display. Use Layout reserved margins only for non-IPC bars.",
                 small, Muted, DockStyle.Bottom);
             hint.Height = Px(22);
 

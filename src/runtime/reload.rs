@@ -61,23 +61,17 @@ pub(super) fn display_keys(displays: &[DisplayInfo]) -> Vec<String> {
 pub(super) fn effective_displays(
     raw: &[DisplayInfo],
     config: &MotionConfig,
-    reserve: bool,
+    bar_insets: &[(i32, i32, i32, i32)],
 ) -> Vec<DisplayInfo> {
     let gaps = config.gap_config();
-    if reserve {
-        raw.iter().map(|d| d.with_reserved_margins(gaps)).collect()
-    } else {
-        raw.iter()
-            .map(|d| {
-                let outer_gap_px = crate::layout::scale_logical_px(gaps.outer_logical_px, d.dpi_x);
-                DisplayInfo {
-                    outer_gap_px,
-                    usable_rect_from_work_area: d.work_rect.inset(outer_gap_px),
-                    ..d.clone()
-                }
-            })
-            .collect()
-    }
+    raw.iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let (ml, mt, mr, mb) = gaps.reserved_px(d.dpi_x);
+            let (bl, bt, br, bb) = bar_insets.get(i).copied().unwrap_or((0, 0, 0, 0));
+            d.with_reserved_insets((ml.max(bl), mt.max(bt), mr.max(br), mb.max(bb)), gaps)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -85,13 +79,13 @@ pub(super) fn desktop_model(
     displays: &[DisplayInfo],
     config: &MotionConfig,
 ) -> Option<WorkspaceModel> {
-    desktop_model_for(displays, config, true)
+    desktop_model_for(displays, config, &[])
 }
 
 pub(super) fn desktop_model_for(
     displays: &[DisplayInfo],
     config: &MotionConfig,
-    reserve: bool,
+    bar_insets: &[(i32, i32, i32, i32)],
 ) -> Option<WorkspaceModel> {
     if displays
         .iter()
@@ -105,7 +99,8 @@ pub(super) fn desktop_model_for(
         .map(|d| d.to_monitor_spec(1, config.gap_config()))
         .collect();
     let mut model = WorkspaceModel::new(specs, primary).ok()?;
-    model.follow_config_with_reserved(None, config, false, reserve);
+    model.set_bar_insets(bar_insets);
+    model.follow_config(None, config, false);
     Some(model)
 }
 
@@ -439,28 +434,34 @@ impl LiveSession {
         }
     }
 
-    /// Whether configured per-edge reserved margins should apply right now.
-    /// When `bar_compat.trusted_clients` is configured, margins follow whether an
-    /// external bar is connected so closing Zebar restores the full display.
-    pub(super) fn reserves_bar_margins(&self) -> bool {
-        if !self.config.gap_config().has_reserved() {
-            return false;
+    /// Measures visible top-level windows of connected external `trusted_clients`
+    /// bars to reserve space automatically for non-AppBar bars (such as Zebar)
+    /// without double-padding AppBars (such as Caelestia or docked Zebar).
+    pub(super) fn bar_insets_for(&self, raw_displays: &[DisplayInfo]) -> Vec<(i32, i32, i32, i32)> {
+        let pids = self
+            .bars
+            .server
+            .as_ref()
+            .map_or_else(Vec::new, CompatWsServer::connected_bar_pids);
+        if pids.is_empty() {
+            return vec![(0, 0, 0, 0); raw_displays.len()];
         }
-        if self.config.bar_compat.enabled && !self.config.bar_compat.trusted_clients.is_empty() {
-            self.bars
-                .server
-                .as_ref()
-                .is_some_and(CompatWsServer::has_external_client)
-        } else {
-            true
-        }
+        let rects = Win32Backend::visible_window_rects_for_pids(&pids);
+        raw_displays
+            .iter()
+            .map(|d| detect_bar_insets(d.work_rect, d.dpi_x, &rects))
+            .collect()
     }
 
     pub(super) fn refresh_displays(&mut self, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
-        let reserve = self.reserves_bar_margins();
-        if reserve != self.desktop.bar_margins_active {
-            self.desktop.bar_margins_active = reserve;
+        let pids = self
+            .bars
+            .server
+            .as_ref()
+            .map_or_else(Vec::new, CompatWsServer::connected_bar_pids);
+        if pids != self.desktop.connected_bar_pids {
+            self.desktop.connected_bar_pids = pids;
             self.desktop.noticed_ms = now_ms;
             self.desktop.refresh_at = Some(now_ms);
         }
@@ -512,8 +513,8 @@ impl LiveSession {
     /// Brings the windows, the overlays and the bars in line with the displays.
     pub(super) fn follow_displays(&mut self, raw_displays: Vec<DisplayInfo>, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
-        let reserve = self.reserves_bar_margins();
-        let displays = effective_displays(&raw_displays, &self.config, reserve);
+        let bar_insets = self.bar_insets_for(&raw_displays);
+        let displays = effective_displays(&raw_displays, &self.config, &bar_insets);
         let ignore_bar_wait = self
             .desktop
             .taskbar_changed_until_ms
@@ -539,7 +540,7 @@ impl LiveSession {
             return;
         }
         let Some(mut model) =
-            desktop_model_for(&raw_displays, &self.config, reserve).and_then(|next| {
+            desktop_model_for(&raw_displays, &self.config, &bar_insets).and_then(|next| {
                 refreshed_model(
                     self.controller.model(),
                     &self.desktop.displays,
@@ -552,10 +553,10 @@ impl LiveSession {
             self.desktop.retry(now_ms);
             return;
         };
-        model.configure_profiles_with_reserved(
+        model.set_bar_insets(&bar_insets);
+        model.configure_profiles(
             &self.config,
             tabs_available(&self.config, self.bars.server.as_ref()),
-            reserve,
         );
         self.let_go_of_edge();
         self.end_overview();
@@ -625,10 +626,8 @@ impl LiveSession {
         now_ns: u64,
     ) -> Result<(), ControllerError> {
         let tabs = tabs_available(&self.config, self.bars.server.as_ref());
-        let reserve = self.reserves_bar_margins();
-        self.desktop.bar_margins_active = reserve;
         let mut next = self.controller.model().clone();
-        next.follow_config_with_reserved(Some(previous), &self.config, tabs, reserve);
+        next.follow_config(Some(previous), &self.config, tabs);
         let stage_areas_changed = self.desktop.displays.iter().enumerate().any(|(i, d)| {
             next.monitor_spec(i)
                 .is_some_and(|s| s.work_rect != d.work_rect)

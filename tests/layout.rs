@@ -958,7 +958,7 @@ reserved_top_logical_px = 40
 
     // DisplayInfo::with_reserved_margins matches MonitorSpec::work_rect so compositor
     // stages (and Win+O overview board.area matching) stay aligned with the model.
-    model.configure_profiles_with_reserved(&cfg_40, false, true);
+    model.configure_profiles(&cfg_40, false);
     let raw_display = DisplayInfo {
         device_name: r"\\.\DISPLAY1".to_owned(),
         stable_id: r"\\?\DISPLAY#TEST".to_owned(),
@@ -985,8 +985,21 @@ reserved_top_logical_px = 40
         model.monitor_usable_rect(1).unwrap()
     );
 
-    // Turning reserved margins off (e.g. when Zebar closes) restores full OS work_rect.
-    model.configure_profiles_with_reserved(&cfg_40, false, false);
+    // Dynamic per-monitor bar insets apply independently per display and clear cleanly.
+    model.set_bar_insets(&[(0, 0, 0, 0), (0, 70, 0, 0)]);
+    model.configure_profiles(&cfg_zero, false);
+    assert_eq!(model.monitor_spec(0).unwrap().work_rect, orig_work_0);
+    assert_eq!(
+        model.monitor_spec(1).unwrap().work_rect,
+        Rect::from_ltrb(
+            orig_work_1.left(),
+            orig_work_1.top() + 70,
+            orig_work_1.right(),
+            orig_work_1.bottom()
+        )
+    );
+    model.set_bar_insets(&[]);
+    model.configure_profiles(&cfg_zero, false);
     assert_eq!(model.monitor_spec(1).unwrap().work_rect, orig_work_1);
     assert_eq!(model.monitor_usable_rect(1).unwrap(), orig_usable_1);
 
@@ -996,4 +1009,61 @@ reserved_top_logical_px = 40
     let clamped = small_work.reserve_edges(0, 1536, 0, 0);
     assert_eq!(clamped, Rect::new(0, 1079, 1920, 1));
     assert!(!clamped.is_empty());
+}
+
+#[test]
+fn detect_bar_insets_handles_non_appbar_bars_appbars_pills_and_ignores_dialogs() {
+    use motionwm::displays::detect_bar_insets;
+
+    let primary = Rect::new(0, 0, 2880, 1800);
+    let portrait = Rect::new(-1080, 0, 1080, 1920);
+
+    // Non-AppBar Zebar top bars on both displays (including stray 1079x210 & 24x24 tray windows).
+    let zebar_rects = [
+        Rect::new(0, 0, 2880, 70),
+        Rect::new(-1080, 0, 1080, 50),
+        Rect::new(0, 0, 1079, 210), // < 50% of 2880 -> ignored
+        Rect::new(0, 0, 24, 24),    // tray window -> ignored
+    ];
+    assert_eq!(detect_bar_insets(primary, 168, &zebar_rects), (0, 70, 0, 0));
+    assert_eq!(
+        detect_bar_insets(portrait, 120, &zebar_rects),
+        (0, 50, 0, 0)
+    );
+
+    // AppBar (Caelestia left sidebar or docked Zebar) already excluded from rcWork -> zero extra inset!
+    let caelestia_work = Rect::from_ltrb(105, 0, 2880, 1800);
+    assert_eq!(
+        detect_bar_insets(caelestia_work, 168, &[Rect::new(0, 0, 105, 1800)]),
+        (0, 0, 0, 0)
+    );
+    let docked_zebar_work = Rect::from_ltrb(0, 70, 2880, 1800);
+    assert_eq!(
+        detect_bar_insets(docked_zebar_work, 168, &[Rect::new(0, 0, 2880, 70)]),
+        (0, 0, 0, 0)
+    );
+
+    // Bottom bar, right sidebar, and floating pill bar with 10px top gap.
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(0, 1730, 2880, 70)]),
+        (0, 0, 0, 70)
+    );
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(2800, 0, 80, 1800)]),
+        (0, 0, 80, 0)
+    );
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(200, 10, 2480, 60)]),
+        (0, 70, 0, 0)
+    );
+
+    // Centered Settings dialog or tall window must never be treated as a bar.
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(900, 400, 1000, 800)]),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(0, 0, 2880, 600)]),
+        (0, 0, 0, 0)
+    );
 }

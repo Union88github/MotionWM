@@ -69,6 +69,7 @@ fn a_bar_without_header_support_needs_an_exact_executable_grant() {
     assert!(connect(format!("ws://{}", wrong.local_addr())).is_err());
     let granted = start(exe);
     assert!(!granted.has_external_client());
+    assert!(granted.connected_bar_pids().is_empty());
     let (mut internal, _) = connect(bar_request(
         &format!("ws://{}", granted.local_addr()),
         granted.session_token(),
@@ -82,12 +83,14 @@ fn a_bar_without_header_support_needs_an_exact_executable_grant() {
         !granted.has_external_client(),
         "bearer-token internal helper must not count as an external bar"
     );
+    assert!(granted.connected_bar_pids().is_empty());
     let (mut client, _) = connect(format!("ws://{}", granted.local_addr())).unwrap();
     assert_eq!(
         ws_roundtrip(&mut client, "query workspaces")["success"],
         true
     );
     assert!(granted.has_external_client());
+    assert_eq!(granted.connected_bar_pids(), vec![std::process::id()]);
     drop(client);
     let disconnected = (0..200).any(|_| {
         if !granted.has_external_client() {
@@ -100,6 +103,7 @@ fn a_bar_without_header_support_needs_an_exact_executable_grant() {
         disconnected,
         "external client count must drop on disconnect"
     );
+    assert!(granted.connected_bar_pids().is_empty());
     drop(internal);
     assert!(CompatWsServer::start("0.0.0.0:0", snap(), None).is_err());
     assert!(

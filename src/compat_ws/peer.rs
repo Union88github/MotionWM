@@ -60,28 +60,24 @@ impl Drop for ProcessHandle {
     }
 }
 
-pub(super) fn trusted(stream: &TcpStream, allowed: &[PathBuf]) -> bool {
+/// Returns the trusted host PID (`leaf_pid` for direct matches, or the trusted
+/// ancestor host PID for verified WebView2 helper chains).
+pub(super) fn trusted(stream: &TcpStream, allowed: &[PathBuf]) -> Option<u32> {
     if allowed.is_empty() {
-        return false;
+        return None;
     }
     let (Ok(client), Ok(server)) = (stream.peer_addr(), stream.local_addr()) else {
-        return false;
+        return None;
     };
     if !client.ip().is_loopback() || !server.ip().is_loopback() {
-        return false;
+        return None;
     }
-    let Some(leaf_pid) = owner(client, server) else {
-        return false;
-    };
-    let Some(leaf_handle) = ProcessHandle::open(leaf_pid) else {
-        return false;
-    };
-    let Some(leaf_path) = leaf_handle.image_path() else {
-        return false;
-    };
+    let leaf_pid = owner(client, server)?;
+    let leaf_handle = ProcessHandle::open(leaf_pid)?;
+    let leaf_path = leaf_handle.image_path()?;
     // Recheck while handles pin each process in case a PID was recycled.
     if matches_allowed(&leaf_path, allowed) {
-        return owner(client, server) == Some(leaf_pid);
+        return (owner(client, server) == Some(leaf_pid)).then_some(leaf_pid);
     }
     let ops = Win32ProcessOps { client, server };
     ancestor_chain_trusted(leaf_pid, leaf_handle, leaf_path, allowed, &ops)
@@ -213,7 +209,7 @@ fn ancestor_chain_trusted<O: ProcessOps>(
     leaf_path: PathBuf,
     allowed: &[PathBuf],
     ops: &O,
-) -> bool {
+) -> Option<u32> {
     // Keep every opened handle pinned until verification finishes so no PID in
     // the chain can be recycled before the final socket-owner recheck.
     let mut pinned = vec![leaf_handle];
@@ -222,40 +218,32 @@ fn ancestor_chain_trusted<O: ProcessOps>(
 
     for _ in 0..MAX_WEBVIEW_HOPS {
         if !ops.is_webview(&cur_path) {
-            return false;
+            return None;
         }
-        let Some(parent) = ops.parent_pid(cur_pid) else {
-            return false;
-        };
+        let parent = ops.parent_pid(cur_pid)?;
         if parent == 0 || parent == cur_pid {
-            return false;
+            return None;
         }
-        let Some(parent_handle) = ops.open(parent) else {
-            return false;
-        };
-        let Some(cur_handle) = pinned.last() else {
-            return false;
-        };
+        let parent_handle = ops.open(parent)?;
+        let cur_handle = pinned.last()?;
         let (Some(child_created), Some(parent_created)) = (
             ops.creation_time(cur_handle),
             ops.creation_time(&parent_handle),
         ) else {
-            return false;
+            return None;
         };
         if !creation_order_valid(child_created, parent_created) {
-            return false;
+            return None;
         }
-        let Some(parent_path) = ops.image_path(&parent_handle) else {
-            return false;
-        };
+        let parent_path = ops.image_path(&parent_handle)?;
         pinned.push(parent_handle);
         if matches_allowed(&parent_path, allowed) {
-            return ops.owner_matches(leaf_pid);
+            return ops.owner_matches(leaf_pid).then_some(parent);
         }
         cur_pid = parent;
         cur_path = parent_path;
     }
-    false
+    None
 }
 
 fn parent_pid(pid: u32) -> Option<u32> {
@@ -467,14 +455,18 @@ mod tests {
             let listener = TcpListener::bind(address).unwrap();
             let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().unwrap();
-            assert!(trusted(&stream, std::slice::from_ref(&exe)));
-            assert!(trusted(&stream, std::slice::from_ref(&upper)));
-            assert!(trusted(&stream, std::slice::from_ref(&lower)));
-            assert!(trusted(&stream, std::slice::from_ref(&verbatim)));
-            assert!(trusted(&stream, std::slice::from_ref(&slashed)));
-            assert!(!trusted(&stream, &[PathBuf::from(name)]));
-            assert!(!trusted(&stream, &[exe.with_file_name("other").join(name)]));
-            assert!(!trusted(&stream, &[]));
+            let self_pid = Some(std::process::id());
+            assert_eq!(trusted(&stream, std::slice::from_ref(&exe)), self_pid);
+            assert_eq!(trusted(&stream, std::slice::from_ref(&upper)), self_pid);
+            assert_eq!(trusted(&stream, std::slice::from_ref(&lower)), self_pid);
+            assert_eq!(trusted(&stream, std::slice::from_ref(&verbatim)), self_pid);
+            assert_eq!(trusted(&stream, std::slice::from_ref(&slashed)), self_pid);
+            assert_eq!(trusted(&stream, &[PathBuf::from(name)]), None);
+            assert_eq!(
+                trusted(&stream, &[exe.with_file_name("other").join(name)]),
+                None
+            );
+            assert_eq!(trusted(&stream, &[]), None);
         }
     }
 
@@ -556,7 +548,7 @@ mod tests {
             true,
         );
         let (h, p) = ops.open_leaf(10);
-        assert!(ancestor_chain_trusted(10, h, p, &allowed, &ops));
+        assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), Some(30));
         assert_eq!(
             ops.pinned_at_owner_check.borrow().as_deref(),
             Some(&[10, 20, 30][..])
@@ -573,7 +565,7 @@ mod tests {
             false,
         );
         let (h, p) = ops.open_leaf(10);
-        assert!(!ancestor_chain_trusted(10, h, p, &allowed, &ops));
+        assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), None);
         assert!(ops.live.borrow().is_empty());
 
         // cmd.exe -> zebar.exe rejected (non-WebView2 leaf never inherits parent trust).
@@ -585,7 +577,7 @@ mod tests {
             true,
         );
         let (h, p) = ops.open_leaf(10);
-        assert!(!ancestor_chain_trusted(10, h, p, &allowed, &ops));
+        assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), None);
         assert!(ops.live.borrow().is_empty());
 
         // msedgewebview2 -> cmd.exe -> zebar.exe rejected (intermediate breaks chain).
@@ -598,7 +590,7 @@ mod tests {
             true,
         );
         let (h, p) = ops.open_leaf(10);
-        assert!(!ancestor_chain_trusted(10, h, p, &allowed, &ops));
+        assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), None);
         assert!(ops.live.borrow().is_empty());
 
         // PID recycle (child created before parent) rejected.
@@ -611,7 +603,7 @@ mod tests {
             true,
         );
         let (h, p) = ops.open_leaf(10);
-        assert!(!ancestor_chain_trusted(10, h, p, &allowed, &ops));
+        assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), None);
         assert!(ops.live.borrow().is_empty());
 
         // Depth == 3 (3 hops) succeeds.
@@ -625,7 +617,7 @@ mod tests {
             true,
         );
         let (h, p) = ops.open_leaf(10);
-        assert!(ancestor_chain_trusted(10, h, p, &allowed, &ops));
+        assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), Some(40));
         assert!(ops.live.borrow().is_empty());
 
         // Depth > 3 (4 hops) rejected.
@@ -640,14 +632,14 @@ mod tests {
             true,
         );
         let (h, p) = ops.open_leaf(10);
-        assert!(!ancestor_chain_trusted(10, h, p, &allowed, &ops));
+        assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), None);
         assert!(ops.live.borrow().is_empty());
 
         // Self-parent and parent_pid == 0 terminate cleanly.
         for bad_parent in [0, 10] {
             let ops = FakeOps::new([(10, proc_entry(Some(bad_parent), 100, WEBVIEW_EXE))], true);
             let (h, p) = ops.open_leaf(10);
-            assert!(!ancestor_chain_trusted(10, h, p, &allowed, &ops));
+            assert_eq!(ancestor_chain_trusted(10, h, p, &allowed, &ops), None);
             assert!(ops.live.borrow().is_empty());
         }
     }

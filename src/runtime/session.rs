@@ -51,9 +51,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         .iter()
         .position(|d| d.is_primary)
         .unwrap_or(0);
-    let initial_reserve = config.gap_config().has_reserved()
-        && !(config.bar_compat.enabled && !config.bar_compat.trusted_clients.is_empty());
-    let model = desktop_model_for(&display_report.displays, &config, initial_reserve)
+    let model = desktop_model_for(&display_report.displays, &config, &[])
         .ok_or("No usable display geometry")?;
     let mut disconnected = Disconnected::default();
     let mut controller = Controller::new(model, backend, journal.clone());
@@ -82,7 +80,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = unsafe { PostThreadMessageW(ui_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
     });
-    let last_displays = effective_displays(&display_report.displays, &config, initial_reserve);
+    let last_displays = effective_displays(&display_report.displays, &config, &[]);
     let renderer = ActiveRenderer::new(&last_displays, origin, &config, Arc::clone(&wake_fn));
     let pacer_wake = Arc::clone(&wake_fn);
     let pacer = CompositorPacer::spawn(move |_| {
@@ -104,7 +102,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     });
     let bars = Bars::start(&initial, &config, &windows, compat_tx, &wake_fn);
     if tabs_available(&config, bars.server.as_ref()) {
-        initial.configure_profiles_with_reserved(&config, true, initial_reserve);
+        initial.configure_profiles(&config, true);
     }
     let _ipc_thread = spawn_ipc_server(ipc_tx, Arc::clone(&shutdown_flag), Arc::clone(&wake_fn));
 
@@ -140,7 +138,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         overview: Default::default(),
         desktop: DesktopState {
             displays: last_displays,
-            bar_margins_active: initial_reserve,
+            connected_bar_pids: Vec::new(),
             disconnected,
             shell: Win32Backend::shell_window(),
             ..Default::default()

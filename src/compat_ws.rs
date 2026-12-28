@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -652,8 +652,8 @@ struct SharedHub {
     cmd_tx: Option<Sender<CompatCommand>>,
     wake: Box<dyn Fn() + Send + Sync>,
     next_sub_id: AtomicU64,
-    /// Connected external bar clients authorized via `trusted_clients`.
-    external_clients: AtomicUsize,
+    /// Host PIDs of connected external bar clients authorized via `trusted_clients`.
+    external_hosts: Mutex<Vec<u32>>,
     /// When the last client that quit did so.
     left_at: Mutex<Option<Instant>>,
     shutdown: AtomicBool,
@@ -714,7 +714,7 @@ impl CompatWsServer {
             cmd_tx,
             wake: Box::new(wake),
             next_sub_id: AtomicU64::new(1),
-            external_clients: AtomicUsize::new(0),
+            external_hosts: Mutex::new(Vec::new()),
             left_at: Mutex::new(None),
             shutdown: AtomicBool::new(false),
         });
@@ -764,7 +764,25 @@ impl CompatWsServer {
 
     /// Whether at least one external `trusted_clients` bar is currently connected.
     pub fn has_external_client(&self) -> bool {
-        self.hub.external_clients.load(Ordering::Acquire) > 0
+        !self
+            .hub
+            .external_hosts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    }
+
+    /// Sorted, deduplicated host PIDs of currently connected `trusted_clients` bars.
+    pub fn connected_bar_pids(&self) -> Vec<u32> {
+        let mut pids = self
+            .hub
+            .external_hosts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
     }
 
     pub fn set_appearance(&self, a: &crate::config::AppearanceSection) {
@@ -840,21 +858,35 @@ impl Drop for CompatWsServer {
     }
 }
 
-struct ExternalClientGuard(Arc<SharedHub>);
+struct ExternalClientGuard {
+    hub: Arc<SharedHub>,
+    host_pid: u32,
+}
 
 impl ExternalClientGuard {
-    fn enter(hub: Arc<SharedHub>) -> Self {
-        hub.external_clients.fetch_add(1, Ordering::AcqRel);
+    fn enter(hub: Arc<SharedHub>, host_pid: u32) -> Self {
+        hub.external_hosts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(host_pid);
         (hub.wake)();
-        Self(hub)
+        Self { hub, host_pid }
     }
 }
 
 impl Drop for ExternalClientGuard {
     fn drop(&mut self) {
-        self.0.external_clients.fetch_sub(1, Ordering::AcqRel);
-        *self.0.left_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-        (self.0.wake)();
+        let mut hosts = self
+            .hub
+            .external_hosts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = hosts.iter().position(|&pid| pid == self.host_pid) {
+            hosts.swap_remove(pos);
+        }
+        drop(hosts);
+        *self.hub.left_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        (self.hub.wake)();
     }
 }
 
@@ -862,11 +894,14 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     #[cfg(windows)]
-    let trusted_peer =
-        !hub.trusted_clients.is_empty() && peer::trusted(&stream, &hub.trusted_clients);
+    let trusted_host_pid = if hub.trusted_clients.is_empty() {
+        None
+    } else {
+        peer::trusted(&stream, &hub.trusted_clients)
+    };
     #[cfg(not(windows))]
-    let trusted_peer = false;
-    let is_external = std::cell::Cell::new(false);
+    let trusted_host_pid: Option<u32> = None;
+    let external_host = std::cell::Cell::new(None);
     let authorize = |request: &Request, response: Response| {
         let authorized = request
             .headers()
@@ -876,8 +911,8 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
             .is_some_and(|token| token == hub.bearer);
         if authorized {
             Ok(response)
-        } else if trusted_peer {
-            is_external.set(true);
+        } else if let Some(host_pid) = trusted_host_pid {
+            external_host.set(Some(host_pid));
             Ok(response)
         } else {
             Err(tungstenite::http::Response::builder()
@@ -889,9 +924,9 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
     let Ok(mut ws) = accept_hdr(stream, authorize) else {
         return;
     };
-    let _external_guard = is_external
+    let _external_guard = external_host
         .get()
-        .then(|| ExternalClientGuard::enter(Arc::clone(&hub)));
+        .map(|host_pid| ExternalClientGuard::enter(Arc::clone(&hub), host_pid));
 
     let _ = ws.get_ref().set_nodelay(true);
     #[cfg(windows)]

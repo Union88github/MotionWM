@@ -500,6 +500,76 @@ impl Win32Backend {
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
     }
 
+    /// Returns physical-pixel rectangles of visible, uncloaked, non-minimized
+    /// top-level windows belonging to any PID in `pids`. Read-only.
+    pub fn visible_window_rects_for_pids(pids: &[u32]) -> Vec<Rect> {
+        use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        };
+        use windows::core::BOOL;
+
+        if pids.is_empty() {
+            return Vec::new();
+        }
+        struct Ctx<'a> {
+            pids: &'a [u32],
+            out: Vec<Rect>,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = unsafe { &mut *(lparam.0 as *mut Ctx<'_>) };
+            if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid == 0 || !ctx.pids.contains(&pid) {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            if unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+            let mut r = RECT::default();
+            let ok = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut r as *mut RECT).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                )
+            }
+            .is_ok()
+                || unsafe { GetWindowRect(hwnd, &mut r) }.is_ok();
+            if ok {
+                let rect = Rect::from_ltrb(r.left, r.top, r.right, r.bottom);
+                if !rect.is_empty() {
+                    ctx.out.push(rect);
+                }
+            }
+            BOOL(1)
+        }
+        let mut ctx = Ctx {
+            pids,
+            out: Vec::new(),
+        };
+        let _ = unsafe { EnumWindows(Some(cb), LPARAM((&mut ctx as *mut Ctx<'_>) as isize)) };
+        ctx.out
+    }
+
     /// Where the page starts in a window of Chromium, in pixels from the top of its frame.
     /// The tabs and the toolbar of a browser are above it. Chromium keeps a window for screen
     /// readers over each page.
