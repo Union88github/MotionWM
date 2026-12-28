@@ -72,6 +72,17 @@ static class SettingsSmoke
             new Document("[bindings]\n'Alt+T' = 'launch wt'").CanEdit, "guard unsupported TOML keys");
         var escaped = new Document("[input]\nbare_win_message = \"a\\\\b\\\"c\\u0021\"");
         Check(escaped.Get("input", "bare_win_message", "") == "a\\b\"c!", "decode escaped TOML strings");
+        var barDoc = new Document("[bar_compat]\nenabled = true\ntrusted_clients = [\n  'D:\\bar\\caelestia.exe', # primary\n  \"C:\\\\Program Files\\\\glzr.io\\\\Zebar\\\\zebar.exe\",\n]\n");
+        string[] parsedBars = barDoc.GetStringArray("bar_compat", "trusted_clients");
+        Check(barDoc.CanEdit && parsedBars.Length == 2 &&
+            parsedBars[0] == @"D:\bar\caelestia.exe" &&
+            parsedBars[1] == @"C:\Program Files\glzr.io\Zebar\zebar.exe",
+            "read multiline trusted_clients array with comments");
+        barDoc.SetStringArray("bar_compat", "trusted_clients", new[] { @"C:\Program Files\glzr.io\Zebar\zebar.exe" });
+        string[] updatedBars = barDoc.GetStringArray("bar_compat", "trusted_clients");
+        Check(updatedBars.Length == 1 && updatedBars[0] == @"C:\Program Files\glzr.io\Zebar\zebar.exe" &&
+            barDoc.Get("bar_compat", "enabled", "") == "true",
+            "replace multiline trusted_clients while keeping sibling keys");
         ShortcutLists();
         using (var f = new Settings(path))
         {
@@ -83,12 +94,16 @@ static class SettingsSmoke
             Find<CheckBox>(f, "smart_gaps").Checked = true;
             Find<NumericUpDown>(f, "scrolling_columns").Value = 3;
             Find<NumericUpDown>(f, "inner_logical_px").Value = 19;
+            Find<NumericUpDown>(f, "reserved_top_logical_px").Value = 40;
+            Find<NumericUpDown>(f, "reserved_bottom_logical_px").Value = 12;
             var layout = Find<ComboBox>(f, "default_mode");
             layout.SelectedIndex = layout.FindStringExact("Scrolling");
             Check(doc.Get("layout","default_mode","") == "scrolling" &&
                 doc.Get("layout","smart_gaps","") == "true" &&
                 doc.Get("layout","scrolling_columns","") == "3" &&
-                doc.Get("gaps","inner_logical_px","") == "19", "layout and gap controls edit separate sections");
+                doc.Get("gaps","inner_logical_px","") == "19" &&
+                doc.Get("gaps","reserved_top_logical_px","") == "40" &&
+                doc.Get("gaps","reserved_bottom_logical_px","") == "12", "layout and gap controls edit separate sections");
             Find<RadioButton>(f, "niri").Checked = true;
             f.Navigate(0);
             Check(doc.Get("layout","style","") == "niri" && Find<RadioButton>(f, "niri").Checked &&
@@ -135,6 +150,24 @@ static class SettingsSmoke
             f.Navigate(1);
             Find<NumericUpDown>(f, "border_width").Value = 3;
             Find<CheckBox>(f, "hide_taskbar").Checked = true;
+            Check(f.AddTrustedBar(@"C:\Program Files\glzr.io\Zebar\zebar.exe") &&
+                !f.AddTrustedBar(@"c:\program files\glzr.io\zebar\zebar.exe"),
+                "trusted bar helper adds path once case-insensitively");
+            f.Navigate(1);
+            var barList = Find<ListBox>(f, "trusted_clients");
+            Check(barList.Items.Count == 1 && (string)barList.Items[0] == @"C:\Program Files\glzr.io\Zebar\zebar.exe",
+                "trusted bar list shows configured executables");
+            var removeBtn = Find<Button>(f, "remove_bar");
+            Check(!removeBtn.Enabled, "remove button starts disabled without selection");
+            barList.SelectedIndex = 0;
+            Check(removeBtn.Enabled && f.RemoveTrustedBarAt(barList.SelectedIndex),
+                "remove enables on selection and removes trusted bar");
+            f.Navigate(1);
+            Check(Find<ListBox>(f, "trusted_clients").Items.Count == 0 &&
+                doc.GetStringArray("bar_compat", "trusted_clients").Length == 0,
+                "trusted bar list reflects removal");
+            Check(f.AddTrustedBar(@"C:\Program Files\glzr.io\Zebar\zebar.exe"),
+                "re-adding trusted bar succeeds for validation");
             f.Navigate(2);
             Find<NumericUpDown>(f, "workspace_switch_ms").Value = 177;
             f.Navigate(3);

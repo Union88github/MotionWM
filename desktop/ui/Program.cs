@@ -110,7 +110,7 @@ namespace MotionWM.Desktop
                         style = StyleSection.IsMatch(header);
                     }
                     else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
-                    else if (checkKeys && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|bindings|hyprland|niri)\s*=")) return false;
+                    else if (checkKeys && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|bar_compat|bindings|hyprland|niri)\s*=")) return false;
                 }
                 return true;
             }
@@ -182,6 +182,120 @@ namespace MotionWM.Desktop
         {
             return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"")
                 .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t") + "\"";
+        }
+
+        static string QuoteLiteralOrBasic(string s)
+        {
+            if (s.IndexOf('\'') < 0 && s.IndexOf('\r') < 0 && s.IndexOf('\n') < 0 && s.IndexOf('\t') < 0)
+                return "'" + s + "'";
+            return Quote(s);
+        }
+
+        // Locates a `key = [...]` value span (single-line or multi-line) within `section`.
+        bool FindArraySpan(string section, string key, out int valueStart, out int valueEnd)
+        {
+            valueStart = -1;
+            valueEnd = -1;
+            Match head = Section(section);
+            if (!head.Success) return false;
+            int secStart = head.Index + head.Length;
+            Match next = Header.Match(Text, secStart);
+            int secEnd = next.Success ? next.Index : Text.Length;
+            var keyRx = new Regex(@"(?m)^[ \t]*" + Regex.Escape(key) + @"[ \t]*=[ \t]*\[");
+            Match m = keyRx.Match(Text, secStart, secEnd - secStart);
+            if (!m.Success) return false;
+            int open = m.Index + m.Length - 1;
+            char quote = '\0';
+            bool escape = false;
+            bool inComment = false;
+            int depth = 0;
+            for (int i = open; i < secEnd; i++)
+            {
+                char c = Text[i];
+                if (inComment)
+                {
+                    if (c == '\n') inComment = false;
+                    continue;
+                }
+                if (quote != '\0')
+                {
+                    if (quote == '"' && !escape && c == '\\') { escape = true; continue; }
+                    if (!escape && c == quote) quote = '\0';
+                    escape = false;
+                    continue;
+                }
+                if (c == '#') { inComment = true; continue; }
+                if (c == '\'' || c == '"') { quote = c; continue; }
+                if (c == '[') depth++;
+                else if (c == ']')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        valueStart = open;
+                        valueEnd = i + 1;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        static readonly Regex ArrayItem = new Regex(@"""(?:\\.|[^""\\\r\n])*""|'[^'\r\n]*'");
+
+        public string[] GetStringArray(string section, string key)
+        {
+            int start, end;
+            if (!FindArraySpan(section, key, out start, out end)) return new string[0];
+            string inner = Text.Substring(start + 1, end - start - 2);
+            var list = new List<string>();
+            int pos = 0;
+            while (pos < inner.Length)
+            {
+                char c = inner[pos];
+                if (c == '#')
+                {
+                    int nl = inner.IndexOf('\n', pos);
+                    if (nl < 0) break;
+                    pos = nl + 1;
+                    continue;
+                }
+                if (c == '\'' || c == '"')
+                {
+                    Match item = ArrayItem.Match(inner, pos);
+                    if (!item.Success || item.Index != pos) break;
+                    list.Add(Plain(item.Value));
+                    pos = item.Index + item.Length;
+                    continue;
+                }
+                pos++;
+            }
+            return list.ToArray();
+        }
+
+        public void SetStringArray(string section, string key, IList<string> values)
+        {
+            if (!CanEdit) throw new InvalidOperationException("Use the TOML editor for this configuration.");
+            string nl = Text.Contains("\r\n") ? "\r\n" : "\n";
+            string raw;
+            if (values == null || values.Count == 0) raw = "[]";
+            else if (values.Count == 1) raw = "[" + QuoteLiteralOrBasic(values[0]) + "]";
+            else
+            {
+                var sb = new StringBuilder();
+                sb.Append("[").Append(nl);
+                for (int i = 0; i < values.Count; i++)
+                    sb.Append("    ").Append(QuoteLiteralOrBasic(values[i])).Append(",").Append(nl);
+                sb.Append("]");
+                raw = sb.ToString();
+            }
+            int start, end;
+            if (FindArraySpan(section, key, out start, out end))
+            {
+                Text = Text.Remove(start, end - start).Insert(start, raw);
+                return;
+            }
+            Set(section, key, raw);
         }
 
         public string Get(string section, string key, string fallback)
