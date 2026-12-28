@@ -634,6 +634,64 @@ fn a_strip_goes_on_below_the_frame_of_a_bar_at_its_free_end() {
     assert_eq!(desk.at(3), (1080, 495));
     let area = Rect::new(60, 60, 1020, 820);
     assert_eq!(desk.model.reaches(), [(area, area)]);
+    // A column hanging into a wide bar becomes a clipped picture instead of bleeding over it.
+    desk.change(ColumnChange::Width(40));
+    assert_eq!(desk.seen(), [1, 2]);
+    assert_eq!(desk.model.strips().pictures, [WindowId(3)]);
+}
+
+#[test]
+fn a_column_overflowing_into_a_wide_sidebar_is_clipped_at_the_work_area() {
+    // Mirrors a 2880x1800 @ 175% display with a 105 px left shell bar and a left portrait monitor.
+    let specs = vec![
+        MonitorSpec {
+            id: "d0".into(),
+            monitor_rect: Rect::new(-1080, 0, 1080, 1920),
+            work_rect: Rect::new(-1022, 10, 1012, 1900),
+            dpi: 120,
+            inner_gap_logical_px: 12,
+            outer_gap_logical_px: 8,
+            initial_workspace: 1,
+        },
+        MonitorSpec {
+            id: "d1".into(),
+            monitor_rect: Rect::new(0, 0, 2880, 1800),
+            work_rect: Rect::new(105, 18, 2757, 1764),
+            dpi: 168,
+            inner_gap_logical_px: 12,
+            outer_gap_logical_px: 8,
+            initial_workspace: 1,
+        },
+    ];
+    let config = MotionConfig::from_toml_str(
+        "[layout]\nstyle = \"niri\"\nscrolling_direction = \"right\"\n\
+         [gaps]\ninner_logical_px = 12\nouter_logical_px = 8",
+    )
+    .unwrap();
+    let mut model = WorkspaceModel::new(specs, 1).unwrap();
+    model.follow_config(None, &config, false);
+    let mut desk = Desk {
+        model,
+        config,
+        now: 1,
+    };
+    desk.open(1..=2);
+    // Window 1's minimum width (1404) exceeds 50% (1354) by 50 px, pushing its left edge to
+    // x = 69 (< 105, inside the shell sidebar) when window 2 is focused.
+    desk.run(ManagerCommand::LearnMinimum {
+        window: WindowId(1),
+        size: (1404, 877),
+    });
+    assert_eq!(desk.focused(), 2);
+    assert_eq!(desk.at(1), (69, 1404));
+    assert_eq!(desk.at(2), (1494, 1354));
+    assert_eq!(desk.model.strips().pictures, [WindowId(1)]);
+    assert_eq!(desk.seen(), [2]);
+    // Focusing window 1 brings it fully inside the usable area as a live window again.
+    desk.focus(1);
+    assert_eq!(desk.at(1), (119, 1404));
+    assert!(desk.model.strips().pictures.is_empty());
+    assert_eq!(desk.seen(), [1, 2]);
 }
 
 #[test]
