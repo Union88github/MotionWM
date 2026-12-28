@@ -16,6 +16,7 @@ sealed class MotionWMTray : ApplicationContext
     const int ErrAccessDenied = unchecked((int)0x80070005);
 
     enum StartupTaskState { Missing, Disabled, Enabled }
+    enum UpdateOp { Idle, Checking, Downloading, Launching }
 
     static readonly string Config = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MotionWM", "config.toml");
@@ -40,9 +41,8 @@ sealed class MotionWMTray : ApplicationContext
     RegisteredWaitHandle resume, leave;
     Task session;
     UpdateInfo availableUpdate;
+    UpdateOp updateOp = UpdateOp.Idle;
     bool exiting;
-    bool checkingUpdate;
-    bool installingUpdate;
     bool updateBalloonShown;
 
     const string StartSignal = @"Local\MotionWMTray.Start", ExitSignal = @"Local\MotionWMTray.Exit";
@@ -139,6 +139,7 @@ sealed class MotionWMTray : ApplicationContext
         menu.MenuItems.Add(installUpdate);
         menu.MenuItems.Add(checkUpdates);
         menu.MenuItems.Add("-");
+        RefreshUpdateMenu();
         var startup = menu.MenuItems.Add("Start with Windows", ToggleStartup);
         menu.Popup += delegate
         {
@@ -152,7 +153,7 @@ sealed class MotionWMTray : ApplicationContext
         tray.ContextMenu = menu;
         tray.BalloonTipClicked += delegate
         {
-            if (updateBalloonShown && availableUpdate != null && !installingUpdate && !exiting)
+            if (updateBalloonShown && availableUpdate != null && updateOp == UpdateOp.Idle && !exiting)
             {
                 updateBalloonShown = false;
                 InstallAvailableUpdate();
@@ -247,20 +248,40 @@ sealed class MotionWMTray : ApplicationContext
 
     static string UpdateInstallLabel(UpdateInfo update)
     {
-        bool installed = AutoUpdater.IsInstalledCopy(Application.StartupPath);
-        return (installed ? "Install update " : "Download update ") + update.Tag;
+        bool autoInstall = AutoUpdater.CanAutoInstall(Application.StartupPath, update);
+        return (autoInstall ? "Install update " : "Download update ") + update.Tag;
+    }
+
+    void RefreshUpdateMenu()
+    {
+        bool busy = exiting || updateOp != UpdateOp.Idle;
+        checkUpdates.Enabled = !busy;
+        checkUpdates.Text = updateOp == UpdateOp.Checking ? "Checking for updates..." : "Check for updates";
+        installUpdate.Visible = availableUpdate != null;
+        installUpdate.Enabled = !busy && availableUpdate != null;
+        if (availableUpdate == null)
+        {
+            installUpdate.Text = "";
+            return;
+        }
+        if (updateOp == UpdateOp.Downloading)
+            installUpdate.Text = "Downloading " + availableUpdate.Tag + "...";
+        else if (updateOp == UpdateOp.Launching)
+            installUpdate.Text = "Starting installer...";
+        else
+            installUpdate.Text = UpdateInstallLabel(availableUpdate);
     }
 
     async void CheckForUpdates(bool manual)
     {
-        if (exiting || checkingUpdate || installingUpdate) return;
-        checkingUpdate = true;
-        checkUpdates.Enabled = false;
-        checkUpdates.Text = "Checking for updates...";
-        UpdateCheckResult result;
+        if (exiting || updateOp != UpdateOp.Idle) return;
+        CancellationToken token = updateCts.Token;
+        updateOp = UpdateOp.Checking;
+        RefreshUpdateMenu();
+        UpdateCheckResult result = null;
         try
         {
-            result = await AutoUpdater.CheckAsync(AutoUpdater.CurrentVersion(), updateCts.Token);
+            result = await AutoUpdater.CheckAsync(AutoUpdater.CurrentVersion(), token);
         }
         catch (OperationCanceledException)
         {
@@ -272,37 +293,35 @@ sealed class MotionWMTray : ApplicationContext
         }
         finally
         {
-            checkingUpdate = false;
-            checkUpdates.Text = "Check for updates";
-            checkUpdates.Enabled = !installingUpdate && !exiting;
+            if (updateOp == UpdateOp.Checking) updateOp = UpdateOp.Idle;
+            RefreshUpdateMenu();
         }
-        if (exiting || result == null) return;
+        if (exiting || token.IsCancellationRequested || result == null) return;
         if (result.Status == UpdateCheckStatus.UpdateAvailable && result.Update != null)
         {
             availableUpdate = result.Update;
-            bool installed = AutoUpdater.IsInstalledCopy(Application.StartupPath);
-            installUpdate.Text = UpdateInstallLabel(result.Update);
-            installUpdate.Visible = true;
-            installUpdate.Enabled = true;
+            RefreshUpdateMenu();
+            bool autoInstall = AutoUpdater.CanAutoInstall(Application.StartupPath, result.Update);
             if (!manual)
             {
                 ShowBalloon(5000, "MotionWM " + result.Update.Tag + " is available",
-                    installed ? "Click here or choose Install update in the tray menu." : "Click here to open the release page.",
+                    autoInstall ? "Click here or choose Install update in the tray menu." : "Click here to open the release page.",
                     ToolTipIcon.Info, true);
             }
             else
             {
                 DialogResult answer = MessageBox.Show(
                     "MotionWM " + result.Update.Tag + " is available.\n\n" +
-                    (installed ? "Download, verify, and install it now?" : "Open the release page to download the portable ZIP?"),
+                    (autoInstall ? "Download, verify, and install it now?" : "Open the release page to download the portable ZIP?"),
                     "MotionWM Update", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if (answer == DialogResult.Yes) InstallAvailableUpdate();
+                if (answer == DialogResult.Yes && !exiting && updateOp == UpdateOp.Idle)
+                    InstallAvailableUpdate();
             }
         }
         else if (result.Status == UpdateCheckStatus.UpToDate)
         {
             availableUpdate = null;
-            installUpdate.Visible = false;
+            RefreshUpdateMenu();
             if (manual)
                 ShowBalloon(5000, "MotionWM is up to date",
                     "You are running MotionWM " + AutoUpdater.CurrentVersion() + ".", ToolTipIcon.Info, false);
@@ -317,10 +336,10 @@ sealed class MotionWMTray : ApplicationContext
 
     async void InstallAvailableUpdate()
     {
-        if (exiting || installingUpdate || availableUpdate == null) return;
+        if (exiting || updateOp != UpdateOp.Idle || availableUpdate == null) return;
         UpdateInfo target = availableUpdate;
         updateBalloonShown = false;
-        if (!AutoUpdater.IsInstalledCopy(Application.StartupPath))
+        if (!AutoUpdater.CanAutoInstall(Application.StartupPath, target))
         {
             if (!AutoUpdater.IsAllowedUrl(target.ReleaseUrl))
             {
@@ -339,40 +358,93 @@ sealed class MotionWMTray : ApplicationContext
             }
             return;
         }
-        installingUpdate = true;
-        installUpdate.Enabled = false;
-        installUpdate.Text = "Downloading " + target.Tag + "...";
-        checkUpdates.Enabled = false;
-        ShowBalloon(5000, "Downloading MotionWM " + target.Tag,
-            "MotionWM will restart once the download is verified.", ToolTipIcon.Info, false);
+        updateOp = UpdateOp.Downloading;
+        RefreshUpdateMenu();
+        CancellationToken token = updateCts.Token;
+        VerifiedInstaller verified = null;
+        string tempDir = null;
         try
         {
-            string exePath = await AutoUpdater.DownloadAndVerifyInstallerAsync(target, updateCts.Token);
-            if (exiting) return;
-            installUpdate.Text = "Starting installer...";
-            AutoUpdater.LaunchInstaller(exePath);
-            // Hold the lock while Inno Setup invokes --exit so a second click cannot launch two installers.
-            await Task.Delay(15000, updateCts.Token);
+            ShowBalloon(5000, "Downloading MotionWM " + target.Tag,
+                "MotionWM will restart once the download is verified.", ToolTipIcon.Info, false);
+            verified = await AutoUpdater.DownloadAndVerifyInstallerAsync(target, token);
+            if (exiting || token.IsCancellationRequested)
+            {
+                verified.DeleteArtifacts();
+                return;
+            }
+            updateOp = UpdateOp.Launching;
+            RefreshUpdateMenu();
+            Process setup = AutoUpdater.LaunchInstaller(verified);
+            tempDir = verified.TempDirectory;
+            int exitCode;
+            try
+            {
+                exitCode = await WaitForInstallerAsync(setup, token);
+            }
+            finally
+            {
+                setup.Dispose();
+            }
+            if (!exiting && exitCode != 0)
+            {
+                if (!String.IsNullOrEmpty(tempDir)) AutoUpdater.TryDeleteDirectory(tempDir);
+                ShowBalloon(5000, "Update failed", "The installer exited with code " + exitCode + ".",
+                    ToolTipIcon.Error, false);
+            }
         }
         catch (OperationCanceledException)
         {
-            if (exiting) return;
-            ShowBalloon(5000, "Update failed", "The update download was cancelled.", ToolTipIcon.Error, false);
+            if (verified != null) verified.DeleteArtifacts();
+            if (!exiting)
+                ShowBalloon(5000, "Update failed", "The update download was cancelled.", ToolTipIcon.Error, false);
         }
         catch (Exception ex)
         {
-            ShowBalloon(5000, "Update failed", ex.Message, ToolTipIcon.Error, false);
+            if (verified != null) verified.DeleteArtifacts();
+            if (!exiting)
+                ShowBalloon(5000, "Update failed", ex.Message, ToolTipIcon.Error, false);
         }
         finally
         {
-            if (!exiting)
+            if (verified != null)
             {
-                installingUpdate = false;
-                checkUpdates.Enabled = !checkingUpdate;
-                installUpdate.Enabled = true;
-                if (availableUpdate != null)
-                    installUpdate.Text = UpdateInstallLabel(availableUpdate);
+                try { verified.Dispose(); }
+                catch (Exception) { }
             }
+            if (updateOp == UpdateOp.Downloading || updateOp == UpdateOp.Launching)
+                updateOp = UpdateOp.Idle;
+            RefreshUpdateMenu();
+        }
+    }
+
+    static async Task<int> WaitForInstallerAsync(Process setup, CancellationToken token)
+    {
+        var completion = new TaskCompletionSource<int>();
+        if (setup == null)
+        {
+            completion.TrySetResult(-1);
+            return await completion.Task;
+        }
+        EventHandler onExited = delegate
+        {
+            int code = -1;
+            try { code = setup.ExitCode; }
+            catch (Exception) { }
+            completion.TrySetResult(code);
+        };
+        try
+        {
+            setup.EnableRaisingEvents = true;
+            setup.Exited += onExited;
+            if (setup.HasExited) onExited(setup, EventArgs.Empty);
+            using (token.Register(delegate { completion.TrySetCanceled(); }))
+                return await completion.Task;
+        }
+        finally
+        {
+            try { setup.Exited -= onExited; }
+            catch (Exception) { }
         }
     }
 
@@ -392,7 +464,11 @@ sealed class MotionWMTray : ApplicationContext
     async void StopSession(bool quit)
     {
         exiting |= quit;
-        if (exiting) CancelUpdates();
+        if (exiting)
+        {
+            CancelUpdates();
+            RefreshUpdateMenu();
+        }
         if (session == null)
         {
             ExitThread();
@@ -432,6 +508,7 @@ sealed class MotionWMTray : ApplicationContext
                 exiting = false;
                 ResetUpdateCancellation();
             }
+            RefreshUpdateMenu();
             tiling.Enabled = true;
             ShowBalloon(5000, "Could not stop MotionWM", ex.Message, ToolTipIcon.Error, false);
         }

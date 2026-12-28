@@ -6,6 +6,7 @@ using System.IO;
 using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,6 +20,11 @@ sealed class UpdateInfo
     public string InstallerUrl { get; set; }
     public string InstallerName { get; set; }
     public string ChecksumsUrl { get; set; }
+
+    public bool HasInstaller
+    {
+        get { return !String.IsNullOrEmpty(InstallerUrl) && !String.IsNullOrEmpty(ChecksumsUrl); }
+    }
 }
 
 enum UpdateCheckStatus { UpToDate, UpdateAvailable, Error }
@@ -28,6 +34,41 @@ sealed class UpdateCheckResult
     public UpdateCheckStatus Status { get; set; }
     public UpdateInfo Update { get; set; }
     public string ErrorMessage { get; set; }
+}
+
+sealed class VerifiedInstaller : IDisposable
+{
+    FileStream lockStream;
+
+    public string ExePath { get; private set; }
+    public string TempDirectory { get; private set; }
+
+    public VerifiedInstaller(string exePath, string tempDirectory, FileStream lockStream)
+    {
+        ExePath = exePath;
+        TempDirectory = tempDirectory;
+        this.lockStream = lockStream;
+    }
+
+    public void ReleaseLock()
+    {
+        FileStream stream = Interlocked.Exchange(ref lockStream, null);
+        if (stream == null) return;
+        try { stream.Dispose(); }
+        catch (Exception) { }
+    }
+
+    public void DeleteArtifacts()
+    {
+        ReleaseLock();
+        if (!String.IsNullOrEmpty(TempDirectory))
+            AutoUpdater.TryDeleteDirectory(TempDirectory);
+    }
+
+    public void Dispose()
+    {
+        ReleaseLock();
+    }
 }
 
 static class AutoUpdater
@@ -99,6 +140,7 @@ static class AutoUpdater
         Uri uri;
         if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out uri)) return false;
         if (!String.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+        if (uri.Port != 443) return false;
         if (uri.UserInfo.Length != 0) return false;
         string authority = AuthorityText(rawUrl);
         if (String.IsNullOrEmpty(authority) || authority.IndexOf('@') >= 0) return false;
@@ -180,19 +222,25 @@ static class AutoUpdater
                 if (asset == null) continue;
                 string name = Text(asset, "name");
                 string url = Text(asset, "browser_download_url");
-                if (String.Equals(name, installerName, StringComparison.Ordinal)) installerUrl = url;
-                else if (String.Equals(name, ChecksumsName, StringComparison.Ordinal)) checksumsUrl = url;
+                if (String.Equals(name, installerName, StringComparison.Ordinal))
+                {
+                    if (!IsAllowedUrl(url))
+                    {
+                        error = "The update release contains a disallowed address.";
+                        return null;
+                    }
+                    installerUrl = url;
+                }
+                else if (String.Equals(name, ChecksumsName, StringComparison.Ordinal))
+                {
+                    if (!IsAllowedUrl(url))
+                    {
+                        error = "The update release contains a disallowed address.";
+                        return null;
+                    }
+                    checksumsUrl = url;
+                }
             }
-        }
-        if (String.IsNullOrEmpty(installerUrl) || String.IsNullOrEmpty(checksumsUrl))
-        {
-            error = "The update release is missing the installer or checksums.";
-            return null;
-        }
-        if (!IsAllowedUrl(installerUrl) || !IsAllowedUrl(checksumsUrl))
-        {
-            error = "The update release contains a disallowed address.";
-            return null;
         }
         var info = new UpdateInfo();
         info.Version = version;
@@ -281,13 +329,43 @@ static class AutoUpdater
 
     public static bool VerifyFileSha256(string filePath, string expectedLowerHex)
     {
-        byte[] expected = ParseHexBytes(expectedLowerHex);
-        if (expected == null || String.IsNullOrEmpty(filePath)) return false;
+        if (ParseHexBytes(expectedLowerHex) == null || String.IsNullOrEmpty(filePath)) return false;
         try
         {
             if (!File.Exists(filePath)) return false;
-            using (var sha = SHA256.Create())
             using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                return VerifyStreamSha256(stream, expectedLowerHex);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static string ComputeSha256(Stream stream)
+    {
+        if (stream == null) return null;
+        using (var sha = SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(stream);
+            const string digits = "0123456789abcdef";
+            var text = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; ++i)
+            {
+                text.Append(digits[hash[i] >> 4]);
+                text.Append(digits[hash[i] & 0x0F]);
+            }
+            return text.ToString();
+        }
+    }
+
+    public static bool VerifyStreamSha256(Stream stream, string expectedLowerHex)
+    {
+        byte[] expected = ParseHexBytes(expectedLowerHex);
+        if (expected == null || stream == null) return false;
+        try
+        {
+            using (var sha = SHA256.Create())
             {
                 byte[] actual = sha.ComputeHash(stream);
                 if (actual == null || actual.Length != expected.Length) return false;
@@ -308,6 +386,28 @@ static class AutoUpdater
         if (String.IsNullOrEmpty(startupDir)) return false;
         try { return File.Exists(Path.Combine(startupDir, "unins000.exe")); }
         catch (Exception) { return false; }
+    }
+
+    public static bool IsElevated()
+    {
+        try
+        {
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+            {
+                if (identity == null) return false;
+                var principal = new WindowsPrincipal(identity);
+                return principal.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static bool CanAutoInstall(string startupDir, UpdateInfo update)
+    {
+        return update != null && update.HasInstaller && IsInstalledCopy(startupDir) && !IsElevated();
     }
 
     public static void CleanupOldDownloads()
@@ -504,14 +604,15 @@ static class AutoUpdater
         return "Could not check for updates.";
     }
 
-    public static Task<string> DownloadAndVerifyInstallerAsync(UpdateInfo update, CancellationToken ct)
+    public static Task<VerifiedInstaller> DownloadAndVerifyInstallerAsync(UpdateInfo update, CancellationToken ct)
     {
-        return Task.Run<string>(delegate { return DownloadAndVerify(update, ct); });
+        return Task.Run<VerifiedInstaller>(delegate { return DownloadAndVerify(update, ct); });
     }
 
-    static string DownloadAndVerify(UpdateInfo update, CancellationToken ct)
+    static VerifiedInstaller DownloadAndVerify(UpdateInfo update, CancellationToken ct)
     {
         if (update == null) throw new InvalidOperationException("The update information is missing.");
+        if (!update.HasInstaller) throw new InvalidOperationException("The update release does not include an installer.");
         if (!IsAllowedUrl(update.ChecksumsUrl) || !IsAllowedUrl(update.InstallerUrl))
             throw new InvalidOperationException("The update download address is not allowed.");
         if (update.Version == null) throw new InvalidOperationException("The update information is missing.");
@@ -530,16 +631,32 @@ static class AutoUpdater
         string tempDir = Path.Combine(Path.GetTempPath(),
             UpdateTempPrefix + VersionText(update.Version) + "-" + Guid.NewGuid().ToString("N"));
         bool completed = false;
+        FileStream lockStream = null;
         try
         {
             Directory.CreateDirectory(tempDir);
+            if ((File.GetAttributes(tempDir) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("The update download directory is not safe.");
             string target = Path.Combine(tempDir, installerName);
             using (var file = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 FetchToStream(update.InstallerUrl, file, MaxInstallerBytes, InstallerTimeoutMs, userAgent, "*/*", ct);
-            if (!VerifyFileSha256(target, expected))
+            ct.ThrowIfCancellationRequested();
+            lockStream = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!VerifyStreamSha256(lockStream, expected))
                 throw new InvalidOperationException("The update installer failed verification.");
+            var verified = new VerifiedInstaller(target, tempDir, lockStream);
             completed = true;
-            return target;
+            lockStream = null;
+            return verified;
+        }
+        catch (Exception)
+        {
+            if (lockStream != null)
+            {
+                try { lockStream.Dispose(); }
+                catch (Exception) { }
+            }
+            throw;
         }
         finally
         {
@@ -547,19 +664,35 @@ static class AutoUpdater
         }
     }
 
-    public static void LaunchInstaller(string verifiedExePath)
+    public static Process LaunchInstaller(VerifiedInstaller installer)
     {
-        if (String.IsNullOrEmpty(verifiedExePath))
-            throw new ArgumentException("Missing installer path.", "verifiedExePath");
-        var info = new ProcessStartInfo(verifiedExePath, "/SILENT /NORESTART /RESTARTTRAY=1");
+        if (installer == null)
+            throw new ArgumentNullException("installer");
+        if (String.IsNullOrEmpty(installer.ExePath))
+            throw new ArgumentException("Missing installer path.", "installer");
+        var info = new ProcessStartInfo(installer.ExePath, "/SILENT /NORESTART /RESTARTTRAY=1");
         info.UseShellExecute = false;
-        using (var process = Process.Start(info))
+        Process process;
+        try
         {
-            if (process == null) throw new InvalidOperationException("Could not start the installer.");
+            process = Process.Start(info);
         }
+        catch (Exception)
+        {
+            installer.DeleteArtifacts();
+            throw;
+        }
+        if (process == null)
+        {
+            installer.DeleteArtifacts();
+            throw new InvalidOperationException("Could not start the installer.");
+        }
+        // Windows now holds the running image lock, so the read lock can be released.
+        installer.ReleaseLock();
+        return process;
     }
 
-    static void TryDeleteDirectory(string path)
+    internal static void TryDeleteDirectory(string path)
     {
         try
         {
@@ -570,8 +703,13 @@ static class AutoUpdater
 
     static void EnableTls12()
     {
-        try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; }
-        catch (Exception) { }
+        // TLS 1.2 and TLS 1.3 only. Never keep SSL3, TLS 1.0 or TLS 1.1 enabled.
+        try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288; }
+        catch (Exception)
+        {
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; }
+            catch (Exception) { }
+        }
     }
 
     static string VersionText(Version version)

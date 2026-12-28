@@ -18,6 +18,8 @@ MotionWM checks GitHub Releases when the tray starts and notifies you when a new
 
 For a portable ZIP copy, clicking the notification or choosing **Download update** opens the release page on GitHub so you can download and unpack the new ZIP over your copy by hand. Your configuration in `%APPDATA%\MotionWM` stays as it is.
 
+MotionWM does not run the installer automatically when it is running as administrator. Clicking the notification or choosing **Download update** then opens the release page instead, so you can exit MotionWM and run the installer yourself.
+
 To turn the startup check off, clear **Check for updates on startup** under **Settings → Input**, or set this in `%APPDATA%\MotionWM\config.toml`:
 
 ```toml
