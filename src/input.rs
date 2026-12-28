@@ -753,6 +753,7 @@ impl HotkeyRouter {
             if shift {
                 return match key {
                     vk::KEY_F => InputAction::Command(ManagerCommand::ToggleFullscreen),
+                    vk::KEY_T => InputAction::Command(ManagerCommand::ToggleFocusFloating),
                     vk::OEM_PLUS => InputAction::Command(ManagerCommand::Resize {
                         axis: ResizeAxis::Height,
                         delta_percent: step,

@@ -74,6 +74,7 @@ impl FocusPolicy {
             | MoveToSlot { .. }
             | SwapDirection { .. }
             | ToggleFloating
+            | ToggleFocusFloating
             | ToggleFullscreen
             | ToggleMinimized => Self::Navigation(focus_changed),
             DropTile { .. } => Self::Drop(focus_changed),

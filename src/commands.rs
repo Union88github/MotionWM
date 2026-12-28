@@ -106,6 +106,7 @@ pub enum ManagerCommand {
         corner: (i32, i32),
     },
     ToggleFloating,
+    ToggleFocusFloating,
     ToggleFullscreen,
     SetNativeFullscreen {
         window: WindowId,
@@ -402,6 +403,9 @@ impl CommandDispatcher {
             }
             ManagerCommand::ToggleFloating => {
                 model.toggle_floating()?;
+            }
+            ManagerCommand::ToggleFocusFloating => {
+                model.toggle_focus_floating()?;
             }
             ManagerCommand::ToggleFullscreen => {
                 model.toggle_fullscreen()?;

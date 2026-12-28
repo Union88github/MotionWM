@@ -948,6 +948,7 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
             window: WindowId(id.strip_prefix("win-")?.parse().ok()?),
         })),
         ["focus", "--recent-workspace"] => Some(Direct(M::RecentWorkspace)),
+        ["focus", "--toggle-floating"] => Some(Direct(M::ToggleFocusFloating)),
         ["layout", "auto"] => Some(Direct(M::Layout(None))),
         ["stack", "--direction", dir] => {
             Some(Direct(M::Stack(serde_json::from_value(json!(dir)).ok()?)))

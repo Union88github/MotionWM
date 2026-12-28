@@ -82,8 +82,13 @@ impl AuthoritativeWorkspace {
             .expect("stack has a slot");
         slot.id = new;
         self.dwindle.replace_leaf(old, new);
+        for id in &mut self.recent_focus {
+            if *id == old {
+                *id = new;
+            }
+        }
         if self.focused_window == Some(old) {
-            self.focused_window = Some(new);
+            self.set_focus(Some(new));
         }
     }
 
@@ -170,7 +175,7 @@ impl WorkspaceModel {
             ws.stacks.push(vec![id, target]);
         }
         ws.replace_slot(target, id);
-        ws.focused_window = Some(id);
+        ws.set_focus(Some(id));
         let _ = ws.dwindle.set_focus(id);
         Ok(())
     }

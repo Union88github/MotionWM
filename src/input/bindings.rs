@@ -575,6 +575,26 @@ mod tests {
             assert_eq!(key(&mut r, vk, false), InputAction::Consume);
         }
     }
+
+    #[test]
+    fn alt_shift_t_switches_focus_between_tiled_and_floating_windows() {
+        let command = (InputAction::Command(M::ToggleFocusFloating), false);
+        for config in [
+            "[layout]".to_owned(),
+            "[layout]\nstyle = \"hyprland\"".to_owned(),
+            "[layout]\nstyle = \"niri\"".to_owned(),
+        ] {
+            assert_eq!(press(&config, "Alt+Shift+T"), command, "{config}");
+        }
+        let own = "[bindings]\n\"Ctrl+Alt+F12\" = \"focus --toggle-floating\"";
+        assert_eq!(press(own, "Ctrl+Alt+F12"), command);
+        // Alt+T still floats or tiles the focused window.
+        assert_eq!(
+            press("[layout]", "Alt+T"),
+            (InputAction::Command(M::ToggleFloating), false)
+        );
+    }
+
     #[test]
     fn page_keys_and_the_wheel_can_do_what_the_user_wants() {
         let step = |forward, takes_window| {

@@ -73,6 +73,7 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Alt</kbd> + <kbd>+</kbd> / <kbd>-</kbd> | Resize the window wider or narrower |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>+</kbd> / <kbd>-</kbd> | Resize it taller or shorter, also inside a column |
 | <kbd>Alt</kbd> + <kbd>T</kbd> | Float or tile the app |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> | Switch focus between tiled and floating windows |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | Fill the display and back |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + arrow | Group the app with its neighbor |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd> | [Scrolling columns](docs/scrolling.md) on this workspace |

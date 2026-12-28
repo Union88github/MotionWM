@@ -46,6 +46,7 @@ both | Win+O | toggle-overview | Show all workspaces
 both | Win+Q | close | Close the window
 both | Win+M | toggle-minimized | Minimize the window, and back
 both | Alt+T | toggle-floating | Float or tile the window
+both | Alt+Shift+T | focus --toggle-floating | Switch focus between tiled and floating windows
 both | Alt+Shift+F | toggle-fullscreen | Full screen, and back
 both | Alt+Shift+E | mode resize | Resize with the arrow keys
 both | Alt+Plus | resize --width 2 | Wider, one step

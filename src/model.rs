@@ -172,6 +172,9 @@ struct AuthoritativeWorkspace {
     /// The tiles, from the one that the user worked in last.
     #[serde(skip)]
     history: Vec<WindowId>,
+    /// The windows that had the focus, the most recent first, tiles and floats alike.
+    #[serde(skip)]
+    recent_focus: Vec<WindowId>,
     mode: LayoutMode,
     main_ratio_bps: u16,
     #[serde(default)]
@@ -198,6 +201,7 @@ impl Default for AuthoritativeWorkspace {
             strip: StripOptions::default(),
             view: View::default(),
             history: Vec::new(),
+            recent_focus: Vec::new(),
             mode: LayoutMode::EqualColumns,
             main_ratio_bps: DEFAULT_SPLIT_RATIO_BPS,
             stacks: Vec::new(),
@@ -219,6 +223,22 @@ impl AuthoritativeWorkspace {
             mode,
             ..Self::default()
         }
+    }
+
+    /// Gives a window the focus, and remembers it for switching between tiles and floats.
+    fn set_focus(&mut self, id: Option<WindowId>) {
+        self.focused_window = id;
+        if let Some(id) = id {
+            self.remember_focus(id);
+        }
+    }
+
+    fn remember_focus(&mut self, id: WindowId) {
+        if self.recent_focus.first() == Some(&id) {
+            return;
+        }
+        self.recent_focus.retain(|&w| w != id);
+        self.recent_focus.insert(0, id);
     }
 
     fn tiling_contains(&self, id: WindowId) -> bool {
@@ -260,7 +280,7 @@ impl AuthoritativeWorkspace {
         if self.scrolls() {
             self.dwindle.reorder(self.equal_tiles.iter().map(|t| t.id));
         }
-        self.focused_window = Some(id);
+        self.set_focus(Some(id));
         Ok(())
     }
 
@@ -318,13 +338,15 @@ impl AuthoritativeWorkspace {
                 || self.floating.contains(&fw)
                 || self.fullscreen == Some(fw))
         {
+            self.remember_focus(fw);
             return;
         }
         let last_used = || self.last_used_tile().filter(|_| self.scrolls());
-        self.focused_window = self
+        let focus = self
             .fullscreen
             .or_else(|| self.equal_tiles.get(last_used().unwrap_or(0)).map(|t| t.id))
             .or_else(|| self.floating.last().copied());
+        self.set_focus(focus);
     }
 }
 
@@ -741,7 +763,7 @@ impl WorkspaceModel {
             Some(rect) => {
                 let ws = &mut mon.workspaces[ws_idx];
                 ws.push_float(window, follow);
-                ws.focused_window = Some(window);
+                ws.set_focus(Some(window));
                 WindowMode::Floating {
                     rect,
                     centered: true,
@@ -757,7 +779,7 @@ impl WorkspaceModel {
         if follow {
             self.focused_monitor = target_mon;
         } else if let Some(full) = mon.workspaces[ws_idx].fullscreen {
-            mon.workspaces[ws_idx].focused_window = Some(full);
+            mon.workspaces[ws_idx].set_focus(Some(full));
         }
         self.windows.insert(
             window,
@@ -792,6 +814,7 @@ impl WorkspaceModel {
             ws.remove_tiled(id);
             ws.floating.retain(|&w| w != id);
             ws.forget_fullscreen(id);
+            ws.recent_focus.retain(|&w| w != id);
             ws.ensure_focus();
         }
         self.collapse_trailing_empty(managed.monitor);

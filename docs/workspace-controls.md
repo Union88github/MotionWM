@@ -130,6 +130,7 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | Command | Effect |
 | --- | --- |
 | `focus --workspace 3`, `focus --recent-workspace` | Switch workspace |
+| `focus --toggle-floating` | Switch focus between the tiled and floating windows |
 | `focus --next-workspace`, `focus --prev-workspace` | Go to the next or the previous workspace |
 | `move --workspace 3`, `send --workspace 3` | Move with or without following |
 | `move --next-workspace`, `move --prev-workspace` | Take the window to the next or the previous workspace |

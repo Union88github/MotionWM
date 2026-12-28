@@ -1024,6 +1024,7 @@ pub(super) fn bar_events(
         | ManagerCommand::SetLayoutMode { .. } => "tiling_direction_changed",
         ManagerCommand::FocusDirection { .. }
         | ManagerCommand::FocusWindow { .. }
+        | ManagerCommand::ToggleFocusFloating
         | ManagerCommand::ScrollStrip { .. } => "focus_changed",
         _ => "workspace_updated",
     };
