@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.2
+
+New:
+
+- Built-in Windows taskbar hiding across all displays via `appearance.hide_taskbar` and **Alt + Shift + B** (`toggle-taskbar`), restoring the taskbar automatically on pause or exit.
+- **Alt + Shift + T** (`focus --toggle-floating`) switches focus between the tiled and floating layers, remembering the most recently focused window on each layer.
+- Keyboard resize shortcuts are shown in **Settings → Shortcuts**: **Alt + =** / **Alt + -** for width, **Alt + Shift + =/+** / **Alt + Shift + -** for height, and **Win + Shift + =/+** / **Win + Shift + -** for height in the style of Niri. Step commands (`resize --width step`, `resize --height -step`) follow `input.resize_step_percent`.
+
+Fixed:
+
+- With `layout.mouse_follows_focus` enabled, **Win + Alt + C** (`column --center`) moves the pointer to the focused window when centering moves its column.
+- Maximized windows are un-maximized before tiling placement so they no longer get stuck or misaligned.
+
 ## 0.2.1
 
 Fixed:
