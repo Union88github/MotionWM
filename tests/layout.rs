@@ -1004,11 +1004,54 @@ reserved_top_logical_px = 40
     assert_eq!(model.monitor_usable_rect(1).unwrap(), orig_usable_1);
 
     // Oversized reservation (e.g. 512 logical px at 300% DPI = 1536 px on 1080 px display)
-    // clamps cleanly instead of silently reverting to 0 reservation or collapsing empty.
+    // clamps cleanly while leaving room for the outer gap so usable tiling space stays non-empty.
     let small_work = Rect::new(0, 0, 1920, 1080);
     let clamped = small_work.reserve_edges(0, 1536, 0, 0);
     assert_eq!(clamped, Rect::new(0, 1079, 1920, 1));
     assert!(!clamped.is_empty());
+
+    let clamped_with_gap = small_work.reserve_edges_for_gap(0, 1536, 0, 0, 24);
+    assert_eq!(clamped_with_gap.height, 49);
+    assert_eq!(clamped_with_gap.inset(24).height, 1);
+
+    let high_dpi_display = motionwm::displays::DisplayInfo {
+        device_name: "high-dpi".into(),
+        stable_id: "high-dpi".into(),
+        friendly_name: "High DPI".into(),
+        is_primary: true,
+        monitor_rect: small_work,
+        work_rect: small_work,
+        dpi_x: 288,
+        dpi_y: 288,
+        scale_percent: 300,
+        refresh_hz: Some(60),
+        inner_gap_px: 36,
+        outer_gap_px: 24,
+        usable_rect_from_work_area: small_work.inset(24),
+        local_workspaces: [1, 2, 3, 4],
+    };
+    let max_cfg = MotionConfig::from_toml_str(
+        "[gaps]\nouter_logical_px = 8\nreserved_top_logical_px = 512\n",
+    )
+    .unwrap();
+    let eff_high_dpi = high_dpi_display.with_reserved_margins(max_cfg.gap_config());
+    assert!(!eff_high_dpi.usable_rect_from_work_area.is_empty());
+    assert_eq!(eff_high_dpi.usable_rect_from_work_area.height, 1);
+
+    // Syncing raw OS work area + detected bar insets preserves dynamic bar space when
+    // manual reserved_top_logical_px is later lowered to 0.
+    model.configure_profiles(&cfg_40, false);
+    model.sync_work_area_inputs(&[orig_work_0, orig_work_1], &[(0, 0, 0, 0), (0, 70, 0, 0)]);
+    model.configure_profiles(&cfg_zero, false);
+    assert_eq!(
+        model.monitor_spec(1).unwrap().work_rect,
+        Rect::from_ltrb(
+            orig_work_1.left(),
+            orig_work_1.top() + 70,
+            orig_work_1.right(),
+            orig_work_1.bottom()
+        )
+    );
 }
 
 #[test]

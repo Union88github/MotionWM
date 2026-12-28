@@ -139,8 +139,10 @@ impl DisplayInfo {
     /// the given physical-pixel edge insets `(left, top, right, bottom)`.
     pub fn with_reserved_insets(&self, insets_px: (i32, i32, i32, i32), gaps: GapConfig) -> Self {
         let (l, t, r, b) = insets_px;
-        let work_rect = self.work_rect.reserve_edges(l, t, r, b);
         let outer_gap_px = scale_logical_px(gaps.outer_logical_px, self.dpi_x);
+        let work_rect = self
+            .work_rect
+            .reserve_edges_for_gap(l, t, r, b, outer_gap_px);
         Self {
             work_rect,
             outer_gap_px,
@@ -473,9 +475,9 @@ fn inspect_displays_windows(gaps: GapConfig) -> Result<DisplayReport, DisplayErr
         };
 
         let (l, t, r, b) = gaps.reserved_px(dpi_x);
-        let effective_work = work_rect.reserve_edges(l, t, r, b);
         let inner_gap_px = scale_logical_px(gaps.inner_logical_px, dpi_x);
         let outer_gap_px = scale_logical_px(gaps.outer_logical_px, dpi_x);
+        let effective_work = work_rect.reserve_edges_for_gap(l, t, r, b, outer_gap_px);
         let usable_rect_from_work_area = effective_work.inset(outer_gap_px);
 
         displays.push(DisplayInfo {

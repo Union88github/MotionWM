@@ -1409,6 +1409,19 @@ mod live {
         assert_eq!(model.focused_monitor(), 1);
         assert_eq!(model.focused_window(), Some(WindowId(2)));
 
+        let float_refusing = ManagerCommand::FloatRefusing {
+            window: WindowId(1),
+            actual: Rect::new(-1000, 100, 500, 500),
+        };
+        assert_eq!(
+            events::workspaces_affected_before(float_refusing, &model),
+            vec![(0, 2)]
+        );
+        assert_eq!(
+            events::affected_workspaces_for(float_refusing, &[], &model),
+            vec![(0, 2)]
+        );
+
         let close = ManagerCommand::CloseWindow {
             window: Some(WindowId(1)),
         };

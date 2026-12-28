@@ -520,7 +520,7 @@ namespace MotionWM.Desktop
 
         void TrustedBars()
         {
-            var card = new Panel { Height = Px(176), Dock = DockStyle.Top, BackColor = Color.White,
+            var card = new Panel { Height = Px(192), Dock = DockStyle.Top, BackColor = Color.White,
                 Padding = new Padding(Px(18), Px(12), Px(18), Px(12)) };
             var header = LabelFor("Trusted status bar executables (restart MotionWM after changing)", Font, Ink, DockStyle.Top);
             header.Height = Px(26);

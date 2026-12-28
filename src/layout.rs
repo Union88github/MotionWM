@@ -155,13 +155,28 @@ impl Rect {
     /// so a non-empty work area never silently reverts to zero reservation or collapses empty.
     #[inline]
     pub fn reserve_edges(self, left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        self.reserve_edges_for_gap(left, top, right, bottom, 0)
+    }
+
+    /// Reserves bar margins along each edge while keeping enough room for `outer_gap_px`
+    /// on both sides so `work_rect.inset(outer_gap_px)` stays non-empty whenever possible.
+    #[inline]
+    pub fn reserve_edges_for_gap(
+        self,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        outer_gap_px: i32,
+    ) -> Self {
         if self.is_empty() {
             return self;
         }
-        let max_x = (self.width - 1).max(0);
+        let min_span = outer_gap_px.max(0).saturating_mul(2).saturating_add(1);
+        let max_x = self.width.saturating_sub(min_span.min(self.width)).max(0);
         let l = left.clamp(0, max_x);
         let r = right.clamp(0, max_x - l);
-        let max_y = (self.height - 1).max(0);
+        let max_y = self.height.saturating_sub(min_span.min(self.height)).max(0);
         let t = top.clamp(0, max_y);
         let b = bottom.clamp(0, max_y - t);
         self.inset_edges(l, t, r, b)

@@ -792,4 +792,39 @@ fn zebar_initial_queries_metadata_events_and_commands() {
             name: "resize".to_owned(),
         }
     );
+
+    // Numeric workspace resolution must target the focused monitor before display-name
+    // matching when persistent_empty_workspaces = false and another monitor has workspace 2.
+    let mut sparse_model = WorkspaceModel::new(dual_specs(), 0).unwrap();
+    let sparse_cfg = motionwm::config::MotionConfig::from_toml_str(
+        "[layout]\npersistent_empty_workspaces = false\n",
+    )
+    .unwrap();
+    sparse_model.follow_config(None, &sparse_cfg, false);
+    CommandDispatcher::dispatch(
+        &mut sparse_model,
+        ManagerCommand::OpenWindow {
+            window: WindowId(10),
+            handle: Some(HandleFingerprint {
+                hwnd: 0x6201,
+                pid: 401,
+            }),
+            monitor: Some(1),
+            workspace: Some(2),
+            floating: None,
+        },
+        10,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut sparse_model,
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace: 1,
+        },
+        11,
+    )
+    .unwrap();
+    let sparse_snap = BarStateSnapshot::from_model(&sparse_model, false, &|_| None);
+    assert_eq!(sparse_snap.resolve_workspace_name("2"), Some((0, 2)));
 }

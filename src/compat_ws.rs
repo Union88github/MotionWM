@@ -429,18 +429,11 @@ impl BarStateSnapshot {
         }
     }
 
-    /// Resolves a workspace `name` (either global stride-based name, display name, or local `1..=max`) to `(monitor_idx, local_ws)`.
+    /// Resolves a workspace `name` (either global stride-based name, local `1..=max`, or custom display name) to `(monitor_idx, local_ws)`.
     pub fn resolve_workspace_name(&self, name: &str) -> Option<(usize, u8)> {
         for m in &self.monitors {
             for ws in &m.workspaces {
                 if ws.name == name {
-                    return Some((ws.monitor_index, ws.local_index));
-                }
-            }
-        }
-        for m in &self.monitors {
-            for ws in &m.workspaces {
-                if ws.display_name == name {
                     return Some((ws.monitor_index, ws.local_index));
                 }
             }
@@ -460,6 +453,13 @@ impl BarStateSnapshot {
                 let base = m_idx * MAX_LOCAL_WORKSPACES;
                 if num > base && num <= base + m.max_workspaces {
                     return Some((m_idx, (num - base) as u8));
+                }
+            }
+        }
+        for m in &self.monitors {
+            for ws in &m.workspaces {
+                if ws.display_name == name {
+                    return Some((ws.monitor_index, ws.local_index));
                 }
             }
         }

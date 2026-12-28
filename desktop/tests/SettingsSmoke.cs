@@ -105,6 +105,15 @@ static class SettingsSmoke
             quotedMulti.Text.IndexOf("trusted_clients", quotedMulti.Text.IndexOf("trusted_clients") + 1) < 0 &&
             quotedMulti.Get("bar_compat", "enabled", "") == "true",
             "replace quoted multiline trusted_clients while preserving key spelling");
+        var tripleQuoteDoc = new Document("[bar_compat]\nenabled = true\n");
+        string tripleQuotePath = @"C:\O'''Brien\zebar.exe";
+        tripleQuoteDoc.SetStringArray("bar_compat", "trusted_clients", new[] { tripleQuotePath });
+        string[] parsedTriple = tripleQuoteDoc.GetStringArray("bar_compat", "trusted_clients");
+        Check(tripleQuoteDoc.CanEdit && parsedTriple.Length == 1 && parsedTriple[0] == tripleQuotePath,
+            "keep paths with triple apostrophes editable by the form");
+        tripleQuoteDoc.SetStringArray("bar_compat", "trusted_clients", new string[0]);
+        Check(tripleQuoteDoc.CanEdit && tripleQuoteDoc.GetStringArray("bar_compat", "trusted_clients").Length == 0,
+            "remove path with triple apostrophes without breaking CanEdit");
         ShortcutLists();
         using (var f = new Settings(path))
         {

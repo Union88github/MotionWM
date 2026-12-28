@@ -1137,6 +1137,7 @@ pub(super) fn workspaces_affected_before(
         ManagerCommand::MinimizeWindow { window }
         | ManagerCommand::SetNativeFullscreen { window, .. }
         | ManagerCommand::LearnMinimum { window, .. }
+        | ManagerCommand::FloatRefusing { window, .. }
         | ManagerCommand::DropOnWorkspace { window, .. } => Some(window),
         ManagerCommand::DropTile { .. } => {
             model.dragging_window().or_else(|| model.focused_window())
@@ -1194,6 +1195,7 @@ pub(super) fn affected_workspaces_for(
         | ManagerCommand::MinimizeWindow { window }
         | ManagerCommand::SetNativeFullscreen { window, .. }
         | ManagerCommand::LearnMinimum { window, .. }
+        | ManagerCommand::FloatRefusing { window, .. }
         | ManagerCommand::DropOnWorkspace { window, .. } => Some(window),
         ManagerCommand::MoveAndFollow { window, .. } => window.or_else(|| model.focused_window()),
         ManagerCommand::DropTile { .. } | ManagerCommand::MoveToSlot { .. } => {

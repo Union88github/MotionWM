@@ -181,8 +181,10 @@ namespace MotionWM.Desktop
 
         public static string Quote(string s)
         {
-            return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"")
-                .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t") + "\"";
+            string escaped = s.Replace("\\", "\\\\").Replace("\"", "\\\"")
+                .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
+            if (escaped.Contains("'''")) escaped = escaped.Replace("'", "\\u0027");
+            return "\"" + escaped + "\"";
         }
 
         static string QuoteLiteralOrBasic(string s)
