@@ -43,6 +43,7 @@ static class AutoUpdater
     const int InstallerTimeoutMs = 120000;
     const string InstallerSuffix = "-x64-setup.exe";
     const string ChecksumsName = "SHA256SUMS.txt";
+    const string UpdateTempPrefix = "MotionWM-Update-";
 
     public static Version CurrentVersion()
     {
@@ -309,6 +310,46 @@ static class AutoUpdater
         catch (Exception) { return false; }
     }
 
+    public static void CleanupOldDownloads()
+    {
+        string root;
+        try { root = Path.GetTempPath(); }
+        catch (Exception) { return; }
+        CleanupOldDownloadsIn(root, DateTime.UtcNow);
+    }
+
+    public static void CleanupOldDownloadsIn(string root, DateTime utcNow)
+    {
+        if (String.IsNullOrEmpty(root)) return;
+        string[] directories;
+        try
+        {
+            if (!Directory.Exists(root)) return;
+            directories = Directory.GetDirectories(root);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+        for (int i = 0; i < directories.Length; ++i)
+        {
+            string directory = directories[i];
+            try
+            {
+                string name = Path.GetFileName(directory);
+                if (String.IsNullOrEmpty(name)) continue;
+                if (!name.StartsWith(UpdateTempPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                DateTime written = Directory.GetLastWriteTimeUtc(directory);
+                if (utcNow - written <= TimeSpan.FromHours(1)) continue;
+                Directory.Delete(directory, true);
+            }
+            catch (Exception)
+            {
+                // Best effort: a running installer may still hold a file in the directory.
+            }
+        }
+    }
+
     public static bool ReadCheckOnStartup(string configPath)
     {
         if (String.IsNullOrEmpty(configPath)) return true;
@@ -487,7 +528,7 @@ static class AutoUpdater
         string expected = ParseExpectedSha256(DecodeUtf8(sums), installerName);
         if (expected == null) throw new InvalidOperationException("The update checksum is missing.");
         string tempDir = Path.Combine(Path.GetTempPath(),
-            "MotionWM-Update-" + VersionText(update.Version) + "-" + Guid.NewGuid().ToString("N"));
+            UpdateTempPrefix + VersionText(update.Version) + "-" + Guid.NewGuid().ToString("N"));
         bool completed = false;
         try
         {
@@ -557,6 +598,26 @@ static class AutoUpdater
         }
     }
 
+    static bool HandleRedirect(HttpWebResponse response, ref string current, ref int redirects)
+    {
+        int status = (int)response.StatusCode;
+        if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308)
+            return false;
+        string location = response.Headers["Location"];
+        if (String.IsNullOrEmpty(location))
+            throw new InvalidOperationException("The update server sent an incomplete redirect.");
+        if (redirects >= MaxRedirects)
+            throw new InvalidOperationException("The update server redirected too many times.");
+        string next;
+        try { next = new Uri(new Uri(current), location).AbsoluteUri; }
+        catch (Exception) { throw new InvalidOperationException("The update server sent an invalid redirect."); }
+        if (!IsAllowedUrl(next))
+            throw new InvalidOperationException("The update server redirected to a disallowed address.");
+        ++redirects;
+        current = next;
+        return true;
+    }
+
     static void FetchToStream(string url, Stream destination, int maxBytes, int timeoutMs,
         string userAgent, string accept, CancellationToken ct)
     {
@@ -595,23 +656,9 @@ static class AutoUpdater
                 {
                     using (var response = (HttpWebResponse)request.GetResponse())
                     {
-                        int status = (int)response.StatusCode;
-                        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
-                        {
-                            string location = response.Headers["Location"];
-                            if (String.IsNullOrEmpty(location))
-                                throw new InvalidOperationException("The update server sent an incomplete redirect.");
-                            if (redirects >= MaxRedirects)
-                                throw new InvalidOperationException("The update server redirected too many times.");
-                            string next;
-                            try { next = new Uri(new Uri(current), location).AbsoluteUri; }
-                            catch (Exception) { throw new InvalidOperationException("The update server sent an invalid redirect."); }
-                            if (!IsAllowedUrl(next))
-                                throw new InvalidOperationException("The update server redirected to a disallowed address.");
-                            ++redirects;
-                            current = next;
+                        if (HandleRedirect(response, ref current, ref redirects))
                             continue;
-                        }
+                        int status = (int)response.StatusCode;
                         if (status < 200 || status > 299)
                             throw new InvalidOperationException("The update server returned HTTP " + status + ".");
                         long contentLength = response.ContentLength;
@@ -647,9 +694,13 @@ static class AutoUpdater
                     var httpResponse = ex.Response as HttpWebResponse;
                     if (httpResponse != null)
                     {
-                        int code = (int)httpResponse.StatusCode;
-                        httpResponse.Close();
-                        throw new InvalidOperationException("The update server returned HTTP " + code + ".");
+                        using (httpResponse)
+                        {
+                            if (HandleRedirect(httpResponse, ref current, ref redirects))
+                                continue;
+                            int code = (int)httpResponse.StatusCode;
+                            throw new InvalidOperationException("The update server returned HTTP " + code + ".");
+                        }
                     }
                     throw new InvalidOperationException("Could not reach the update server.");
                 }

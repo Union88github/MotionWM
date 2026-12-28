@@ -14,9 +14,9 @@ To go back to an older version, run its installer. An older version does not sta
 
 ## Updates
 
-MotionWM checks GitHub Releases when the tray starts. If a newer version is out, it downloads the installer and `SHA256SUMS.txt` from that release. It starts the installer only when the file's SHA-256 matches the checksum, so a damaged or replaced download stays unopened. The installer then closes MotionWM, replaces the files and starts the tray again.
+MotionWM checks GitHub Releases when the tray starts and notifies you when a newer version is out. You can also check at any time with **Check for updates** in the tray menu. If an update is available, click the notification or choose **Install update** in the tray menu. MotionWM downloads the installer and `SHA256SUMS.txt` from that release and starts the installer only when the file's SHA-256 matches the checksum, so a damaged or replaced download stays unopened. The installer then closes MotionWM, replaces the files and starts the tray again.
 
-For a portable copy, the update falls back to the ZIP from the same release and checks it against `SHA256SUMS.txt` the same way. To update by hand, unpack the new ZIP over your copy. Your configuration in `%APPDATA%\MotionWM` stays as it is.
+For a portable ZIP copy, clicking the notification or choosing **Download update** opens the release page on GitHub so you can download and unpack the new ZIP over your copy by hand. Your configuration in `%APPDATA%\MotionWM` stays as it is.
 
 To turn the startup check off, clear **Check for updates on startup** under **Settings → Input**, or set this in `%APPDATA%\MotionWM\config.toml`:
 

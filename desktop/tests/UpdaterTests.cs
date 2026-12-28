@@ -304,6 +304,53 @@ static class UpdaterTests
         Check(!AutoUpdater.IsInstalledCopy(Path.Combine(root, "missing-dir")), "missing directory is not an installed copy");
     }
 
+    static void CleanupTests(string root)
+    {
+        string cleanupRoot = Path.Combine(root, "cleanup");
+        Directory.CreateDirectory(cleanupRoot);
+        DateTime now = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+
+        string oldDir = Path.Combine(cleanupRoot, "MotionWM-Update-0.2.3-old");
+        Directory.CreateDirectory(oldDir);
+        File.WriteAllText(Path.Combine(oldDir, "MotionWM-0.2.3-x64-setup.exe"), "old");
+        Directory.SetLastWriteTimeUtc(oldDir, now.AddHours(-2));
+
+        string oldEmpty = Path.Combine(cleanupRoot, "MotionWM-Update-0.2.4-empty");
+        Directory.CreateDirectory(oldEmpty);
+        Directory.SetLastWriteTimeUtc(oldEmpty, now.AddHours(-25));
+
+        string fresh = Path.Combine(cleanupRoot, "MotionWM-Update-0.2.3-fresh");
+        Directory.CreateDirectory(fresh);
+        File.WriteAllText(Path.Combine(fresh, "MotionWM-0.2.3-x64-setup.exe"), "fresh");
+        Directory.SetLastWriteTimeUtc(fresh, now.AddMinutes(-30));
+
+        string unrelatedOld = Path.Combine(cleanupRoot, "Other-Update-0.2.3-old");
+        Directory.CreateDirectory(unrelatedOld);
+        Directory.SetLastWriteTimeUtc(unrelatedOld, now.AddHours(-2));
+
+        string unrelatedName = Path.Combine(cleanupRoot, "MotionWM-0.2.3");
+        Directory.CreateDirectory(unrelatedName);
+        Directory.SetLastWriteTimeUtc(unrelatedName, now.AddHours(-2));
+
+        AutoUpdater.CleanupOldDownloadsIn(cleanupRoot, now);
+
+        Check(!Directory.Exists(oldDir), "delete old update download directory and contents");
+        Check(!Directory.Exists(oldEmpty), "delete old empty update download directory");
+        Check(Directory.Exists(fresh), "keep fresh update download directory");
+        Check(Directory.Exists(unrelatedOld), "keep unrelated old directory");
+        Check(Directory.Exists(unrelatedName), "keep old directory with non-update name");
+
+        bool threw = false;
+        try
+        {
+            AutoUpdater.CleanupOldDownloadsIn(null, now);
+            AutoUpdater.CleanupOldDownloadsIn("", now);
+            AutoUpdater.CleanupOldDownloadsIn(Path.Combine(root, "missing-cleanup-root"), now);
+        }
+        catch (Exception) { threw = true; }
+        Check(!threw, "cleanup tolerates null, empty, and missing roots");
+    }
+
     static void ApiAndAsyncTests()
     {
         Check(AutoUpdater.ReleaseApiUrl == "https://api.github.com/repos/braces157/MotionWM/releases/latest", "release api url");
@@ -394,6 +441,7 @@ static class UpdaterTests
             ChecksumTests(root);
             ConfigTests(root);
             InstallCopyTests(root);
+            CleanupTests(root);
             ApiAndAsyncTests();
             Console.WriteLine("All " + passed + " updater checks passed.");
         }
