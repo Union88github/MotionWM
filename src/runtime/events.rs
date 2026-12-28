@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::ColumnChange;
 
 // Some apps briefly remove WS_VISIBLE while changing their frame. Recheck
 // after their show/minimize events have had a chance to arrive.
@@ -594,6 +595,67 @@ pub(super) fn command_start_ns(command: ManagerCommand, loop_ns: u64, origin: In
     }
 }
 
+/// What decides whether the pointer follows the focused window after a command.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) struct CursorFollow {
+    pub mouse_follows_focus: bool,
+    pub mouse_pressed: bool,
+    pub paused: bool,
+    pub overview_shown: bool,
+}
+
+/// Where the pointer goes after a command, if it follows the focused window. It goes to the
+/// middle of that window when the focus changes, when a command moves the window, or when
+/// centering its column moves it. A held mouse button, a pause, the overview, and the wheel
+/// keep the pointer where it is.
+pub(super) fn cursor_follow_target(
+    follow: CursorFollow,
+    command: ManagerCommand,
+    old_focus: Option<WindowId>,
+    new_focus: Option<WindowId>,
+    before: Option<Rect>,
+    after: Option<Rect>,
+) -> Option<(i32, i32)> {
+    if !follow.mouse_follows_focus
+        || follow.mouse_pressed
+        || follow.paused
+        || follow.overview_shown
+        || matches!(command, ManagerCommand::ScrollStrip { .. })
+    {
+        return None;
+    }
+    let new_focus = new_focus?;
+    let follows = old_focus != Some(new_focus)
+        || matches!(
+            command,
+            ManagerCommand::MoveDirection { .. }
+                | ManagerCommand::MoveToSlot { .. }
+                | ManagerCommand::SwapDirection { .. }
+                | ManagerCommand::MoveWorkspace { .. }
+                | ManagerCommand::MoveAndFollow { .. }
+        )
+        || (matches!(command, ManagerCommand::Column(ColumnChange::Center)) && before != after);
+    if !follows {
+        return None;
+    }
+    let rect = after?;
+    Some((
+        (rect.center_x_2x() / 2) as i32,
+        (rect.center_y_2x() / 2) as i32,
+    ))
+}
+
+/// The place of a window that a display shows now.
+pub(super) fn focused_place(model: &WorkspaceModel, window: Option<WindowId>) -> Option<Rect> {
+    let window = window?;
+    let mut tiles = Vec::new();
+    model.collect_visible_placements(&mut tiles);
+    tiles
+        .into_iter()
+        .find(|tile| tile.window == window)
+        .map(|tile| tile.rect)
+}
+
 impl LiveSession {
     pub(super) fn keyboard(
         &mut self,
@@ -693,6 +755,12 @@ impl LiveSession {
                             cmd
                         };
                         let old_focus = self.controller.model().focused_window();
+                        let tracking = self.config.layout.mouse_follows_focus
+                            && !matches!(cmd, ManagerCommand::ScrollStrip { .. });
+                        let old_place = (tracking
+                            && matches!(cmd, ManagerCommand::Column(ColumnChange::Center)))
+                        .then(|| focused_place(self.controller.model(), old_focus))
+                        .flatten();
                         if !self
                             .execute_and_animate(cmd, command_start_ns(cmd, now_ns, self.origin))
                         {
@@ -708,34 +776,26 @@ impl LiveSession {
                         {
                             self.activity.workspace_keys_applied += 1;
                         }
-                        if self.config.layout.mouse_follows_focus
-                            && !matches!(cmd, ManagerCommand::ScrollStrip { .. })
-                            && !mouse_pressed()
-                            && !self.controller.model().is_paused()
-                            && !self.overview.is_shown()
-                            && let Some(id) = self.controller.model().focused_window()
-                            && (old_focus != Some(id)
-                                || matches!(
-                                    cmd,
-                                    ManagerCommand::MoveDirection { .. }
-                                        | ManagerCommand::MoveToSlot { .. }
-                                        | ManagerCommand::SwapDirection { .. }
-                                        | ManagerCommand::MoveWorkspace { .. }
-                                        | ManagerCommand::MoveAndFollow { .. }
-                                ))
-                        {
-                            let mut tiles = Vec::new();
-                            self.controller
-                                .model()
-                                .collect_visible_placements(&mut tiles);
-                            if let Some(tile) = tiles.iter().find(|t| t.window == id) {
-                                let _ = unsafe {
-                                    windows::Win32::UI::WindowsAndMessaging::SetCursorPos(
-                                        (tile.rect.center_x_2x() / 2) as i32,
-                                        (tile.rect.center_y_2x() / 2) as i32,
-                                    )
-                                };
-                            }
+                        let new_focus = self.controller.model().focused_window();
+                        let new_place = tracking
+                            .then(|| focused_place(self.controller.model(), new_focus))
+                            .flatten();
+                        if let Some((x, y)) = cursor_follow_target(
+                            CursorFollow {
+                                mouse_follows_focus: self.config.layout.mouse_follows_focus,
+                                mouse_pressed: mouse_pressed(),
+                                paused: self.controller.model().is_paused(),
+                                overview_shown: self.overview.is_shown(),
+                            },
+                            cmd,
+                            old_focus,
+                            new_focus,
+                            old_place,
+                            new_place,
+                        ) {
+                            let _ = unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y)
+                            };
                         }
                     }
                     InputAction::Redraw => {
@@ -855,6 +915,13 @@ impl LiveSession {
                     axis,
                     delta_percent,
                 },
+                CompatCommand::ResizeStep { axis, grow } => {
+                    let step = self.config.input.resize_step_percent;
+                    ManagerCommand::Resize {
+                        axis,
+                        delta_percent: if grow { step } else { -step },
+                    }
+                }
                 CompatCommand::ToggleTilingDirection => ManagerCommand::ToggleSplitAxis,
                 CompatCommand::ToggleFloating => ManagerCommand::ToggleFloating,
                 CompatCommand::ToggleFullscreen => ManagerCommand::ToggleFullscreen,
@@ -989,6 +1056,7 @@ pub(super) fn bar_events(
         | ManagerCommand::SetLayoutMode { .. } => "tiling_direction_changed",
         ManagerCommand::FocusDirection { .. }
         | ManagerCommand::FocusWindow { .. }
+        | ManagerCommand::ToggleFocusFloating
         | ManagerCommand::ScrollStrip { .. } => "focus_changed",
         _ => "workspace_updated",
     };

@@ -6,6 +6,52 @@ enum SlotChange {
 }
 
 impl AuthoritativeWorkspace {
+    /// Whether this window can get the focus: it is on this workspace, not minimized and not
+    /// hidden behind a fullscreen app.
+    fn can_focus(&self, windows: &Windows, id: WindowId) -> bool {
+        self.shows(id)
+            && windows.get(&id).is_some_and(|w| {
+                !matches!(
+                    w.mode,
+                    WindowMode::Minimized { .. } | WindowMode::Fullscreen { .. }
+                )
+            })
+    }
+
+    /// The tiled window that the user worked in last, or the first one.
+    fn recent_tiled(&self, windows: &Windows) -> Option<WindowId> {
+        let tiled = |&id: &WindowId| {
+            self.equal_tiles.iter().any(|t| t.id == id) && self.can_focus(windows, id)
+        };
+        self.recent_focus
+            .iter()
+            .copied()
+            .find(tiled)
+            .or_else(|| self.equal_tiles.iter().map(|t| t.id).find(tiled))
+    }
+
+    /// The floating window that the user worked in last, or the one on top.
+    fn recent_floating(&self, windows: &Windows) -> Option<WindowId> {
+        let floating = |&id: &WindowId| {
+            self.floating.contains(&id)
+                && self.can_focus(windows, id)
+                && windows.get(&id).is_some_and(|w| {
+                    matches!(
+                        w.mode,
+                        WindowMode::Floating { .. }
+                            | WindowMode::NativeFullscreen {
+                                previous: NativeFullscreenPrevious::Floating { .. }
+                            }
+                    )
+                })
+        };
+        self.recent_focus
+            .iter()
+            .copied()
+            .find(floating)
+            .or_else(|| self.floating.iter().rev().copied().find(floating))
+    }
+
     fn rearrange(&mut self, slots: &mut [TilePlacement], from: usize, change: SlotChange) {
         let focused = slots[from].window;
         match change {
@@ -18,7 +64,7 @@ impl AuthoritativeWorkspace {
             tile.id = slot.window;
         }
         self.dwindle.reorder(self.equal_tiles.iter().map(|t| t.id));
-        self.focused_window = Some(focused);
+        self.set_focus(Some(focused));
         let _ = self.dwindle.set_focus(focused);
     }
 
@@ -110,6 +156,7 @@ impl WorkspaceModel {
             src_ws.remove_tiled(id);
             src_ws.floating.retain(|&w| w != id);
             src_ws.forget_fullscreen(id);
+            src_ws.recent_focus.retain(|&w| w != id);
             src_ws.ensure_focus();
         }
         let floats = matches!(
@@ -135,7 +182,7 @@ impl WorkspaceModel {
             }
             WindowMode::Floating { .. } => {
                 dst_ws.push_float(id, follow);
-                dst_ws.focused_window = Some(id);
+                dst_ws.set_focus(Some(id));
             }
             WindowMode::Fullscreen {
                 previous_was_floating,
@@ -153,7 +200,7 @@ impl WorkspaceModel {
                     dst_ws.floating.push(id);
                     demoted = Some(WindowMode::centered_float(dst_usable));
                 }
-                dst_ws.focused_window = Some(id);
+                dst_ws.set_focus(Some(id));
             }
             WindowMode::NativeFullscreen { previous } => match previous {
                 NativeFullscreenPrevious::Tiling => {
@@ -161,18 +208,18 @@ impl WorkspaceModel {
                 }
                 NativeFullscreenPrevious::Floating { .. } => {
                     dst_ws.push_float(id, follow);
-                    dst_ws.focused_window = Some(id);
+                    dst_ws.set_focus(Some(id));
                 }
             },
             WindowMode::Minimized { .. } => {
-                dst_ws.focused_window = Some(id);
+                dst_ws.set_focus(Some(id));
             }
         }
         if follow {
             self.monitors[dst_mon].activate(dst_ws_idx);
             self.focused_monitor = dst_mon;
         } else if let Some(full) = dst_ws.fullscreen {
-            dst_ws.focused_window = Some(full);
+            dst_ws.set_focus(Some(full));
         }
 
         if let Some(entry) = self.windows.get_mut(&id) {
@@ -214,11 +261,53 @@ impl WorkspaceModel {
         }
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
         ws.select_member(window);
-        ws.focused_window = Some(window);
+        ws.set_focus(Some(window));
         if ws.mode == LayoutMode::Dwindle {
             let _ = ws.dwindle.set_focus(window);
         }
         self.collapse_trailing_empty(managed.monitor);
+        Ok(())
+    }
+
+    /// Switches the focus between the tiled and the floating layer of the active workspace.
+    /// Nothing happens while paused, over a fullscreen app, or when the other layer is empty.
+    pub fn toggle_focus_floating(&mut self) -> Result<(), ModelError> {
+        if self.paused {
+            return Ok(());
+        }
+        let monitor = self.focused_monitor;
+        let ws_idx = self.monitors[monitor].active_workspace;
+        let mon = &self.monitors[monitor];
+        let ws = &mon.workspaces[ws_idx];
+        if ws.fullscreen.is_some() {
+            return Ok(());
+        }
+        let focused_floats = ws
+            .focused_window
+            .and_then(|id| self.windows.get(&id))
+            .is_some_and(|w| {
+                matches!(
+                    w.mode,
+                    WindowMode::Floating { .. }
+                        | WindowMode::NativeFullscreen {
+                            previous: NativeFullscreenPrevious::Floating { .. }
+                        }
+                )
+            });
+        let target = if focused_floats {
+            ws.recent_tiled(&self.windows)
+        } else {
+            ws.recent_floating(&self.windows)
+        };
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let ws = &mut self.monitors[monitor].workspaces[ws_idx];
+        ws.select_member(target);
+        ws.set_focus(Some(target));
+        if ws.mode == LayoutMode::Dwindle {
+            let _ = ws.dwindle.set_focus(target);
+        }
         Ok(())
     }
 
@@ -331,7 +420,7 @@ impl WorkspaceModel {
             if target != from {
                 let side = nearest_side(slots[target].rect, (x, y), None);
                 ws.put_beside(window, slots[target].window, side);
-                ws.focused_window = Some(window);
+                ws.set_focus(Some(window));
                 self.focused_monitor = dest;
             }
         } else if let Some(direction) = edge {
@@ -435,7 +524,7 @@ impl WorkspaceModel {
         let target = shown[closest_slot(&shown, at.0, at.1)];
         let axis = (!joins).then_some(ws.axis());
         ws.put_beside(window, target.window, nearest_side(target.rect, at, axis));
-        ws.focused_window = Some(window);
+        ws.set_focus(Some(window));
     }
 
     /// Only a flat row/column can fold adjacent swaps into a single insertion.
@@ -661,7 +750,7 @@ impl WorkspaceModel {
                 migrated += usize::from(!tiled);
             }
             if let Some(full) = dst_ws.fullscreen {
-                dst_ws.focused_window = Some(full);
+                dst_ws.set_focus(Some(full));
             }
         }
 

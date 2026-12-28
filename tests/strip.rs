@@ -5,7 +5,9 @@ use motionwm::config::MotionConfig;
 use motionwm::layout::{
     Direction, MonitorSpec, Rect, ResizeAxis, SplitAxis, TilePlacement, WindowId,
 };
-use motionwm::model::{ColumnChange, LayoutMode, ModelTransition, WindowMode, WorkspaceModel};
+use motionwm::model::{
+    ColumnChange, LayoutMode, ModelError, ModelTransition, WindowMode, WorkspaceModel,
+};
 use motionwm::timeline::intersect_rect;
 use std::sync::Arc;
 
@@ -299,6 +301,18 @@ fn windows_share_a_column() {
 }
 
 #[test]
+fn in_niri_stacking_up_groups_a_column_as_tabs() {
+    let mut desk = Desk::niri(2);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.focus(2);
+    desk.run(ManagerCommand::Stack(Up));
+    assert_eq!(
+        desk.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1)].as_slice())
+    );
+}
+
+#[test]
 fn a_column_moves_as_a_whole() {
     let mut desk = Desk::niri(4);
     desk.focus(3);
@@ -355,6 +369,114 @@ fn a_column_takes_other_widths() {
     assert_eq!(desk.at(2).0, 10 + (1000 - 292) / 2);
     desk.change(ColumnChange::Center);
     assert_eq!(desk.at(1).0, 10);
+}
+
+#[test]
+fn a_column_resizes_the_height_of_its_tiles() {
+    let mut desk = Desk::niri(2);
+    desk.run(ManagerCommand::Stack(Left));
+    let [top, bottom] = [desk.rect(1), desk.rect(2)];
+    assert_eq!([top.height, bottom.height], [395, 395]);
+    // The top tile keeps its top edge when it grows, and the bottom tile its bottom edge.
+    for (id, delta, anchor) in [
+        (1, 10, top.top()),
+        (2, 10, bottom.bottom()),
+        (1, -10, top.top()),
+        (2, -10, bottom.bottom()),
+    ] {
+        desk.focus(id);
+        let before = desk.rect(id);
+        desk.run(ManagerCommand::Resize {
+            axis: ResizeAxis::Height,
+            delta_percent: delta,
+        });
+        let after = desk.rect(id);
+        assert_eq!(
+            after.height > before.height,
+            delta > 0,
+            "{id}: {before:?} {after:?}"
+        );
+        if id == 1 {
+            assert_eq!(after.top(), anchor);
+        } else {
+            assert_eq!(after.bottom(), anchor);
+        }
+        let other = desk.rect(if id == 1 { 2 } else { 1 });
+        assert_eq!(after.height + other.height, 790);
+        assert_eq!([desk.rect(1).x, desk.rect(2).x], [top.x, top.x]);
+    }
+    // A tile that is alone in its column has no other height to share.
+    desk.run(ManagerCommand::Stack(Right));
+    let alone = desk.rect(2);
+    desk.focus(2);
+    desk.run(ManagerCommand::Resize {
+        axis: ResizeAxis::Height,
+        delta_percent: 10,
+    });
+    assert_eq!(desk.rect(2), alone);
+}
+
+#[test]
+fn a_tile_keeps_its_minimum_height_in_a_column() {
+    let mut desk = Desk::niri(2);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.run(ManagerCommand::LearnMinimum {
+        window: WindowId(2),
+        size: (1, 500),
+    });
+    assert_eq!([desk.rect(1).height, desk.rect(2).height], [290, 500]);
+    // Growing the top cannot take any more from the bottom.
+    desk.focus(1);
+    let before = (desk.rect(1), desk.rect(2));
+    let err = CommandDispatcher::dispatch(
+        &mut desk.model,
+        ManagerCommand::Resize {
+            axis: ResizeAxis::Height,
+            delta_percent: 10,
+        },
+        1,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ModelError::MinSizeRefused {
+            window: WindowId(2),
+            ..
+        }
+    ));
+    assert_eq!((desk.rect(1), desk.rect(2)), before);
+    // Growing the bottom is allowed, and its raw share comes closer to its minimum.
+    desk.focus(2);
+    desk.run(ManagerCommand::Resize {
+        axis: ResizeAxis::Height,
+        delta_percent: 10,
+    });
+    assert_eq!([desk.rect(1).height, desk.rect(2).height], [290, 500]);
+}
+
+#[test]
+fn on_a_portrait_display_the_height_resizes_a_row_and_the_width_its_tiles() {
+    let mut desk = Desk::new(NIRI, &[Rect::new(0, 0, 820, 1020)]);
+    desk.open(1..=2);
+    desk.focus(1);
+    desk.run(ManagerCommand::Stack(Down));
+    let [first, second] = [desk.rect(1), desk.rect(2)];
+    assert_eq!([first.width, second.width], [395, 395]);
+    assert_eq!([first.height, second.height], [495, 495]);
+    desk.focus(1);
+    desk.run(ManagerCommand::Resize {
+        axis: ResizeAxis::Height,
+        delta_percent: 10,
+    });
+    assert_eq!(desk.rect(1).height, 596);
+    assert_eq!(desk.rect(2).height, 596);
+    assert_eq!([desk.rect(1).width, desk.rect(2).width], [395, 395]);
+    desk.run(ManagerCommand::Resize {
+        axis: ResizeAxis::Width,
+        delta_percent: 10,
+    });
+    assert!(desk.rect(1).width > 395);
+    assert_eq!(desk.rect(1).height, 596);
 }
 
 #[test]

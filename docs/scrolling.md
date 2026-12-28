@@ -27,6 +27,9 @@ Then every workspace scrolls, and workspaces work [another way](#workspaces). Th
 | Win + Alt + W | Give the column the next width, and with Shift the one before |
 | Win + Alt + F | Let the column take the whole display, and back |
 | Win + Alt + C | Put the column in the middle |
+| Alt + =, - | Give the focused column more or less width (unshifted `=/+` key, named `Plus` in bindings) |
+| Alt + Shift + =/+, - | Make the focused window taller or shorter in its column |
+| Win + Shift + =/+, - | The same height resize, with Win |
 | Alt + Shift + E | Resize with the arrow keys |
 
 These are the shortcuts of the style of Niri. In a single scrolling workspace of the other style, the arrows work like in its other layouts: **Win + arrow** moves the column, and **Win + H, J, K, L** go from window to window. [**Settings → Shortcuts**](workspace-controls.md#customize-the-configuration) changes the keys of each style.
@@ -79,6 +82,7 @@ Use these in `[bindings]`, or send them from a bar. See [Workspace controls](wor
 | --- | --- |
 | `column --width next`, `column --width previous`, `column --width 40%` | Change the width of the focused column |
 | `column --fill`, `column --center` | Let it take the whole display, or put it in the middle |
+| `resize --width 5`, `resize --height -5`, `resize --height step` | Resize the focused column or window in percentage points or by `resize_step_percent` |
 | `focus --next-workspace`, `focus --prev-workspace` | Go to the next or the previous workspace |
 | `move --next-workspace`, `move --prev-workspace` | Take the focused window there |
 

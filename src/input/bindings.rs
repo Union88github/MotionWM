@@ -233,6 +233,13 @@ impl Bindings {
                     axis,
                     delta_percent,
                 },
+                C::ResizeStep { axis, grow } => {
+                    let step = cfg.input.resize_step_percent.clamp(1, 25);
+                    M::Resize {
+                        axis,
+                        delta_percent: if grow { step } else { -step },
+                    }
+                }
                 C::ToggleFloating => M::ToggleFloating,
                 C::ToggleFullscreen => M::ToggleFullscreen,
                 C::ToggleMinimized => M::ToggleMinimized,
@@ -272,7 +279,7 @@ impl HotkeyRouter {
         self.pending_binding = None;
         self.set_resize_step_percent(cfg.input.resize_step_percent);
         self.set_grabs_windows(cfg.input.drag_with_win);
-        self.arrows_focus = cfg.layout.style == LayoutStyle::Niri;
+        self.niri_style = cfg.layout.style == LayoutStyle::Niri;
         self.change_mode(Mode::Custom(None));
         self.held_direction = None;
     }
@@ -424,11 +431,15 @@ mod tests {
                 if style != "both" && style != name {
                     continue;
                 }
-                let usual = format!("[layout]\nstyle = \"{name}\"\n");
-                let own = format!("{usual}[{name}.bindings]\n\"Ctrl+Alt+F12\" = \"{command}\"");
-                let does = press(&usual, keys);
-                assert_ne!(does, (InputAction::PassThrough, false), "{line}");
-                assert_eq!(does, press(&own, "Ctrl+Alt+F12"), "{line}");
+                for step in [2, 5] {
+                    let usual = format!(
+                        "[input]\nresize_step_percent = {step}\n[layout]\nstyle = \"{name}\"\n"
+                    );
+                    let own = format!("{usual}[{name}.bindings]\n\"Ctrl+Alt+F12\" = \"{command}\"");
+                    let does = press(&usual, keys);
+                    assert_ne!(does, (InputAction::PassThrough, false), "{line}");
+                    assert_eq!(does, press(&own, "Ctrl+Alt+F12"), "{line}");
+                }
                 assert!(
                     seen.insert((name, chord(keys, false))),
                     "{line} comes twice"
@@ -453,6 +464,81 @@ mod tests {
             assert_eq!(press(&config, "Win+Shift+Left"), shift);
             assert_eq!(press(&config, "Win+H"), goes);
         }
+    }
+
+    #[test]
+    fn the_resize_chords_work_in_both_styles_and_niri_has_its_own_height_keys() {
+        let step = |axis, delta_percent| {
+            (
+                InputAction::Command(M::Resize {
+                    axis,
+                    delta_percent,
+                }),
+                false,
+            )
+        };
+        for style in ["niri", "hyprland"] {
+            let config = format!("[layout]\nstyle = \"{style}\"");
+            assert_eq!(press(&config, "Alt+Plus"), step(ResizeAxis::Width, 2));
+            assert_eq!(press(&config, "Alt+Minus"), step(ResizeAxis::Width, -2));
+            assert_eq!(
+                press(&config, "Alt+Shift+Plus"),
+                step(ResizeAxis::Height, 2)
+            );
+            assert_eq!(
+                press(&config, "Alt+Shift+Minus"),
+                step(ResizeAxis::Height, -2)
+            );
+        }
+        let niri = "[layout]\nstyle = \"niri\"";
+        assert_eq!(press(niri, "Win+Shift+Plus"), step(ResizeAxis::Height, 2));
+        assert_eq!(press(niri, "Win+Shift+Minus"), step(ResizeAxis::Height, -2));
+        // Win + Alt + Up and Down still group vertically in the style of Niri.
+        for (keys, direction) in [
+            ("Win+Alt+Up", Direction::Up),
+            ("Win+Alt+Down", Direction::Down),
+        ] {
+            assert_eq!(
+                press(niri, keys),
+                (InputAction::Command(M::Stack(direction)), false)
+            );
+        }
+        let hyprland = "[layout]\nstyle = \"hyprland\"";
+        assert_eq!(
+            press(hyprland, "Win+Shift+Plus"),
+            (InputAction::PassThrough, false)
+        );
+        assert_eq!(
+            press(hyprland, "Win+Shift+Minus"),
+            (InputAction::PassThrough, false)
+        );
+        // Win and Plus or Minus alone stay with Windows, which zooms with them.
+        for keys in ["Win+Plus", "Win+Minus"] {
+            assert_eq!(press(niri, keys), (InputAction::PassThrough, false));
+        }
+        // The steps follow input.resize_step_percent, including when rebound via Settings commands.
+        let config = format!(
+            "[input]\nresize_step_percent = 5\n{niri}\n[niri.bindings]\n\
+             \"Ctrl+Alt+F11\" = \"resize --height step\"\n\
+             \"Ctrl+Alt+F12\" = \"resize --height -step\"\n\
+             \"Ctrl+Alt+F9\" = \"resize --width +step\"\n\
+             \"Ctrl+Alt+F10\" = \"resize --width -step\"\n"
+        );
+        assert_eq!(
+            press(&config, "Win+Shift+Plus"),
+            step(ResizeAxis::Height, 5)
+        );
+        assert_eq!(
+            press(&config, "Alt+Shift+Minus"),
+            step(ResizeAxis::Height, -5)
+        );
+        assert_eq!(press(&config, "Ctrl+Alt+F11"), step(ResizeAxis::Height, 5));
+        assert_eq!(press(&config, "Ctrl+Alt+F12"), step(ResizeAxis::Height, -5));
+        assert_eq!(press(&config, "Ctrl+Alt+F9"), step(ResizeAxis::Width, 5));
+        assert_eq!(press(&config, "Ctrl+Alt+F10"), step(ResizeAxis::Width, -5));
+        // An out-of-range resize_step_percent is rejected cleanly without overflow on -step.
+        let overflow = "[input]\nresize_step_percent = -2147483648\n[bindings]\n\"Alt+Minus\" = \"resize --width -step\"\n";
+        assert!(MotionConfig::from_toml_str(overflow).is_err());
     }
 
     #[test]
@@ -514,6 +600,26 @@ mod tests {
             assert_eq!(key(&mut r, vk, false), InputAction::Consume);
         }
     }
+
+    #[test]
+    fn alt_shift_t_switches_focus_between_tiled_and_floating_windows() {
+        let command = (InputAction::Command(M::ToggleFocusFloating), false);
+        for config in [
+            "[layout]".to_owned(),
+            "[layout]\nstyle = \"hyprland\"".to_owned(),
+            "[layout]\nstyle = \"niri\"".to_owned(),
+        ] {
+            assert_eq!(press(&config, "Alt+Shift+T"), command, "{config}");
+        }
+        let own = "[bindings]\n\"Ctrl+Alt+F12\" = \"focus --toggle-floating\"";
+        assert_eq!(press(own, "Ctrl+Alt+F12"), command);
+        // Alt+T still floats or tiles the focused window.
+        assert_eq!(
+            press("[layout]", "Alt+T"),
+            (InputAction::Command(M::ToggleFloating), false)
+        );
+    }
+
     #[test]
     fn page_keys_and_the_wheel_can_do_what_the_user_wants() {
         let step = |forward, takes_window| {

@@ -398,7 +398,7 @@ impl WorkspaceModel {
         let focused = ws.focused_window;
         ws.remove_tiled(id);
         ws.floating.push(id);
-        ws.focused_window = focused;
+        ws.set_focus(focused);
         w.mode = WindowMode::Floating {
             rect: actual,
             centered: false,

@@ -336,6 +336,11 @@ impl Session {
                     ws.above_fullscreen = known.collect();
                 }
                 ws.focused_window = ws.focused_window.and_then(|w| remap.get(&w).copied());
+                ws.recent_focus = ws
+                    .recent_focus
+                    .iter()
+                    .filter_map(|w| remap.get(w).copied())
+                    .collect();
                 ws.main_ratio_bps = ws
                     .main_ratio_bps
                     .clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS);
@@ -438,7 +443,7 @@ impl Disconnected {
             let ws = &mut mon.workspaces[mon.active_workspace];
             ws.select_member(focused);
             let shown = Some(focused).filter(|&w| ws.shows(w));
-            ws.focused_window = shown.or(ws.fullscreen);
+            ws.set_focus(shown.or(ws.fullscreen));
         }
         next.paused = old.paused;
         next.generation = old.generation + 1;
@@ -475,6 +480,7 @@ impl WorkspaceModel {
             .expect("valid local workspace");
         let ws = &mut mon.workspaces[i];
         let prev = ws.focused_window;
+        let prev_history = ws.recent_focus.clone();
         win.mode.relocate_float(from, mon.usable_rect);
         win.monitor = monitor;
         win.workspace = workspace;
@@ -502,7 +508,11 @@ impl WorkspaceModel {
             }
         }
         let prev = prev.filter(|&w| ws.shows(w));
-        ws.focused_window = prev.or(ws.fullscreen).or(Some(win.id));
+        let target = prev.or(ws.fullscreen);
+        if target.is_some() {
+            ws.recent_focus = prev_history;
+        }
+        ws.set_focus(target.or(Some(win.id)));
         ws.ensure_focus();
         self.windows.insert(win.id, win);
     }
@@ -902,5 +912,75 @@ mod tests {
             assert!(Session::load(&path).is_none());
             fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn restored_focus_falls_back_to_the_first_tile_or_the_top_float() {
+        let open_four = |m: &mut WorkspaceModel| {
+            open(m, 1, 1, 1, None);
+            open(m, 2, 1, 1, None);
+            open(m, 3, 1, 1, Some(Rect::new(600, 300, 400, 300)));
+            open(m, 4, 1, 1, Some(Rect::new(650, 350, 400, 300)));
+        };
+        // Focused float: there is no tile history, so the first tile is the target.
+        let mut original = screens();
+        open_four(&mut original);
+        original.focus_window(WindowId(4)).unwrap();
+        let wire =
+            serde_json::to_value(Session::capture(&original, &keys(), ids(&original))).unwrap();
+        assert!(
+            wire["screens"][1]["workspaces"][0]
+                .get("recent_focus")
+                .is_none()
+        );
+        let saved: Session = serde_json::from_value(wire).unwrap();
+        let mut fresh = screens();
+        open_four(&mut fresh);
+        let live = ids(&fresh);
+        assert!(saved.restore(&mut fresh, &keys(), live, &[], &mut Disconnected::default()));
+        assert_eq!(fresh.focused_window(), Some(WindowId(4)));
+        fresh.toggle_focus_floating().unwrap();
+        assert_eq!(fresh.focused_window(), Some(WindowId(1)));
+
+        // Focused tile: without float history the last (top) float is the target.
+        let mut original = screens();
+        open_four(&mut original);
+        original.focus_window(WindowId(1)).unwrap();
+        let saved = Session::capture(&original, &keys(), ids(&original));
+        let mut fresh = screens();
+        open_four(&mut fresh);
+        let live = ids(&fresh);
+        assert!(saved.restore(&mut fresh, &keys(), live, &[], &mut Disconnected::default()));
+        assert_eq!(fresh.focused_window(), Some(WindowId(1)));
+        fresh.toggle_focus_floating().unwrap();
+        assert_eq!(fresh.focused_window(), Some(WindowId(4)));
+    }
+
+    #[test]
+    fn disconnect_reconcile_preserves_last_used_tile_in_focus_history() {
+        let mut old = screens();
+        // Surviving main monitor (index 1): tile 1, tile 2, and float 10.
+        open(&mut old, 1, 1, 1, None);
+        open(&mut old, 2, 1, 1, None);
+        open(&mut old, 10, 1, 1, Some(Rect::new(600, 300, 400, 300)));
+        // Disconnecting portrait monitor (index 0): tile 3.
+        open(&mut old, 3, 0, 1, None);
+
+        // User worked in tile 1, then switched focus to float 10.
+        old.focus_window(WindowId(1)).unwrap();
+        old.focus_window(WindowId(10)).unwrap();
+        assert_eq!(old.focused_window(), Some(WindowId(10)));
+
+        let next = WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        let mut dis = Disconnected::default();
+        let mut reconciled = dis
+            .reconcile(&old, &keys(), next, &["main".into()])
+            .unwrap();
+
+        // Reconciled tile 3 was appended without taking user focus; toggling from float 10
+        // must still return to tile 1, not tile 3.
+        assert_eq!(reconciled.focused_window(), Some(WindowId(10)));
+        reconciled.toggle_focus_floating().unwrap();
+        assert_eq!(reconciled.focused_window(), Some(WindowId(1)));
     }
 }

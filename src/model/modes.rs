@@ -119,6 +119,7 @@ impl WorkspaceModel {
             }
             other => other,
         };
+        ws.set_focus(Some(id));
 
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
@@ -178,6 +179,7 @@ impl WorkspaceModel {
             }
             WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. } => managed.mode,
         };
+        ws.set_focus(Some(id));
 
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
@@ -204,7 +206,7 @@ impl WorkspaceModel {
         let result = self.toggle_fullscreen();
         self.focused_monitor = seen.0;
         self.monitors[monitor].active_workspace = seen.1;
-        self.monitors[monitor].workspaces[ws_idx].focused_window = focused.or(Some(full));
+        self.monitors[monitor].workspaces[ws_idx].set_focus(focused.or(Some(full)));
         result
     }
 
@@ -308,7 +310,7 @@ impl WorkspaceModel {
             } => {
                 if previous_was_floating {
                     ws.push_float(id, true);
-                    ws.focused_window = Some(id);
+                    ws.set_focus(Some(id));
                     WindowMode::Floating {
                         rect: usable,
                         centered: true,

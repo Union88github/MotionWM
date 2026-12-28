@@ -46,8 +46,15 @@ both | Win+O | toggle-overview | Show all workspaces
 both | Win+Q | close | Close the window
 both | Win+M | toggle-minimized | Minimize the window, and back
 both | Alt+T | toggle-floating | Float or tile the window
+both | Alt+Shift+T | focus --toggle-floating | Switch focus between tiled and floating windows
 both | Alt+Shift+F | toggle-fullscreen | Full screen, and back
 both | Alt+Shift+E | mode resize | Resize with the arrow keys
+both | Alt+Plus | resize --width step | Wider, one step (=/+ key without Shift)
+both | Alt+Minus | resize --width -step | Narrower, one step
+both | Alt+Shift+Plus | resize --height step | Taller, one step
+both | Alt+Shift+Minus | resize --height -step | Shorter, one step
+niri | Win+Shift+Plus | resize --height step | Taller, one step, second shortcut
+niri | Win+Shift+Minus | resize --height -step | Shorter, one step, second shortcut
 both | Alt+P | wm-toggle-pause | Pause or resume tiling
 both | Alt+Shift+B | toggle-taskbar | Show or hide the taskbar
 both | Alt+Shift+R | wm-redraw | Put all windows in their places again

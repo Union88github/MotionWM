@@ -668,6 +668,11 @@ impl MotionConfig {
                 )));
             }
         }
+        if !(1..=25).contains(&self.input.resize_step_percent) {
+            return Err(ConfigError::Validation(
+                "input.resize_step_percent must be in 1..=25".to_owned(),
+            ));
+        }
         let bindings = Bindings::compile(self).map_err(ConfigError::Validation)?;
         let mut seen = std::collections::HashSet::new();
         for r in &self.auto_layouts {
@@ -683,11 +688,6 @@ impl MotionConfig {
         if self.gaps.inner_logical_px > 128 || self.gaps.outer_logical_px > 128 {
             return Err(ConfigError::Validation(
                 "logical gap values must be <= 128 px".to_owned(),
-            ));
-        }
-        if !(1..=25).contains(&self.input.resize_step_percent) {
-            return Err(ConfigError::Validation(
-                "input.resize_step_percent must be in 1..=25".to_owned(),
             ));
         }
         if self.input.bare_win_message.trim().is_empty() {
