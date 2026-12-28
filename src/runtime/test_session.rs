@@ -290,6 +290,7 @@ pub(super) fn bare(
             shell: Win32Backend::shell_window(),
             ..Default::default()
         },
+        taskbar: crate::win32::taskbar::TaskbarGuard::new(controller.recovery().clone()),
         shutdown_flag: Arc::default(),
         controller,
         config,

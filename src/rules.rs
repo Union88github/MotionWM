@@ -331,6 +331,7 @@ impl RuleEngine {
             WindowRule::ignore_process("builtin-yasb", "yasb"),
             WindowRule::ignore_process("builtin-zebar", "zebar"),
             WindowRule::ignore_class("builtin-shell-tray", "Shell_TrayWnd"),
+            WindowRule::ignore_class("builtin-shell-secondary-tray", "Shell_SecondaryTrayWnd"),
             WindowRule::ignore_class("builtin-progman", "Progman"),
             // Riot / League of Legends game and client surfaces.
             WindowRule::ignore_class("builtin-riot-window", "RiotWindowClass"),

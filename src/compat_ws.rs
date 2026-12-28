@@ -49,6 +49,8 @@ pub enum CompatCommand {
     Redraw,
     /// All workspaces at once, or back to one.
     ToggleOverview,
+    /// Show or hide the Windows taskbar.
+    ToggleTaskbar,
     Exit,
 }
 
@@ -1023,6 +1025,7 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["wm-reload-config"] => Some(CompatCommand::ReloadConfig),
         ["wm-redraw"] => Some(CompatCommand::Redraw),
         ["toggle-overview"] => Some(CompatCommand::ToggleOverview),
+        ["toggle-taskbar"] => Some(CompatCommand::ToggleTaskbar),
         ["wm-exit"] => Some(CompatCommand::Exit),
         _ => None,
     }

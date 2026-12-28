@@ -240,6 +240,7 @@ impl Bindings {
                 C::ReloadConfig => return Some(InputAction::ReloadConfig),
                 C::Redraw => return Some(InputAction::Redraw),
                 C::ToggleOverview => return Some(InputAction::ToggleOverview),
+                C::ToggleTaskbar => return Some(InputAction::ToggleTaskbar),
                 _ => return None,
             },
         };

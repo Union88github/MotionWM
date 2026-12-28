@@ -134,6 +134,7 @@ static class SettingsSmoke
             Check(doc.Get("hyprland.bindings","Win+Alt+X","") == "swap --direction left", "and has a list of its own");
             f.Navigate(1);
             Find<NumericUpDown>(f, "border_width").Value = 3;
+            Find<CheckBox>(f, "hide_taskbar").Checked = true;
             f.Navigate(2);
             Find<NumericUpDown>(f, "workspace_switch_ms").Value = 177;
             f.Navigate(3);
@@ -141,6 +142,7 @@ static class SettingsSmoke
             Find<CheckBox>(f, "drag_with_win").Checked = false;
             Find<NumericUpDown>(f, "resize_step_percent").Value = 4;
             Check(doc.Get("appearance","border_width","") == "3" &&
+                doc.Get("appearance","hide_taskbar","") == "true" &&
                 doc.Get("motion","workspace_switch_ms","") == "177" &&
                 doc.Get("layout","mouse_follows_focus","") == "true" &&
                 doc.Get("input","drag_with_win","") == "false" &&

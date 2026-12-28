@@ -250,6 +250,8 @@ pub mod live {
         shell_changed_ms: Option<u64>,
         /// Since when there is room that windows do not use yet.
         free_since_ms: Option<u64>,
+        /// Bypasses the bar-leaving delay right after MotionWM hides or restores the taskbar.
+        taskbar_changed_until_ms: Option<u64>,
         placement_pending: bool,
         /// How often the renderer that the user wants may still be tried again.
         renderer_tries: u32,
@@ -304,6 +306,7 @@ pub mod live {
         renderer: ActiveRenderer,
         origin: Instant,
         desktop: DesktopState,
+        taskbar: crate::win32::taskbar::TaskbarGuard,
         shutdown_flag: Arc<AtomicBool>,
         controller: Controller<Win32Backend>,
         config: Arc<MotionConfig>,

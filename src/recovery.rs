@@ -35,9 +35,26 @@ impl From<JournalEntry> for HandleFingerprint {
     }
 }
 
+/// State recorded before MotionWM hides the Windows taskbar so clean teardown,
+/// emergency stop, or `motionwm recover` can put it back the way the user had it.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TaskbarRecovery {
+    /// True if MotionWM turned on Windows' auto-hide flag (`ABS_AUTOHIDE`) so
+    /// restoring turns it back off.
+    pub restore_autohide: bool,
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 struct PersistedJournal {
     hidden_windows: Vec<JournalEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    taskbar: Option<TaskbarRecovery>,
+}
+
+#[derive(Clone, Default, Debug)]
+struct JournalState {
+    hidden: BTreeSet<JournalEntry>,
+    taskbar: Option<TaskbarRecovery>,
 }
 
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
@@ -46,37 +63,39 @@ pub struct RecoveryReport {
     pub restored: usize,
     pub skipped_stale: usize,
     pub failed: usize,
+    pub taskbar_restored: bool,
 }
 
-/// Independent crash & emergency-stop recovery journal tracking every window cloaked by MotionWM.
-/// Persists to disk on changes so an external `motionwm recover` invocation can uncloak every
-/// hidden window even if the main manager process crashes or hangs.
+/// Independent crash & emergency-stop recovery journal tracking every window cloaked by MotionWM
+/// and whether MotionWM hid the Windows taskbar. Persists to disk on changes so an external
+/// `motionwm recover` invocation can restore everything even if the main process crashes or hangs.
 #[derive(Clone, Debug)]
 pub struct RecoveryJournal {
     path: Option<PathBuf>,
-    hidden: Arc<Mutex<BTreeSet<JournalEntry>>>,
+    state: Arc<Mutex<JournalState>>,
 }
 
 impl RecoveryJournal {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            hidden: Arc::new(Mutex::new(BTreeSet::new())),
+            state: Arc::new(Mutex::new(JournalState::default())),
         }
     }
 
     pub fn with_file(path: PathBuf) -> Self {
-        let mut set = BTreeSet::new();
+        let mut state = JournalState::default();
         if let Ok(raw) = fs::read_to_string(&path)
             && let Ok(parsed) = serde_json::from_str::<PersistedJournal>(&raw)
         {
             for entry in parsed.hidden_windows {
-                set.insert(entry);
+                state.hidden.insert(entry);
             }
+            state.taskbar = parsed.taskbar;
         }
         Self {
             path: Some(path),
-            hidden: Arc::new(Mutex::new(set)),
+            state: Arc::new(Mutex::new(state)),
         }
     }
 
@@ -91,17 +110,47 @@ impl RecoveryJournal {
     }
 
     pub fn hidden_count(&self) -> usize {
-        self.hidden
+        self.state
             .lock()
             .expect("recovery journal lock poisoned")
+            .hidden
             .len()
     }
 
     pub fn contains(&self, fp: HandleFingerprint) -> bool {
-        self.hidden
+        self.state
             .lock()
             .expect("recovery journal lock poisoned")
+            .hidden
             .contains(&fp.into())
+    }
+
+    pub fn taskbar_recovery(&self) -> Option<TaskbarRecovery> {
+        self.state
+            .lock()
+            .expect("recovery journal lock poisoned")
+            .taskbar
+    }
+
+    pub fn record_taskbar_hidden(&self, record: TaskbarRecovery) -> std::io::Result<()> {
+        let mut guard = self.state.lock().expect("recovery journal lock poisoned");
+        let previous = guard.taskbar;
+        if previous == Some(record) {
+            return Ok(());
+        }
+        guard.taskbar = Some(record);
+        if let Err(err) = self.persist_locked(&guard) {
+            guard.taskbar = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn record_taskbar_restored(&self) {
+        let mut guard = self.state.lock().expect("recovery journal lock poisoned");
+        if guard.taskbar.take().is_some() {
+            let _ = self.persist_locked(&guard);
+        }
     }
 
     pub fn record_hidden(&self, fp: HandleFingerprint) -> std::io::Result<()> {
@@ -117,10 +166,10 @@ impl RecoveryJournal {
         if windows.len() == 0 {
             return Ok(Vec::new());
         }
-        let mut guard = self.hidden.lock().expect("recovery journal lock poisoned");
+        let mut guard = self.state.lock().expect("recovery journal lock poisoned");
         let mut added = Vec::with_capacity(windows.len());
         for fp in windows {
-            if guard.insert(fp.into()) {
+            if guard.hidden.insert(fp.into()) {
                 added.push(fp);
             }
         }
@@ -128,7 +177,7 @@ impl RecoveryJournal {
             && let Err(err) = self.persist_locked(&guard)
         {
             for fp in added {
-                guard.remove(&fp.into());
+                guard.hidden.remove(&fp.into());
             }
             return Err(err);
         }
@@ -143,31 +192,46 @@ impl RecoveryJournal {
         if windows.is_empty() {
             return;
         }
-        let mut guard = self.hidden.lock().expect("recovery journal lock poisoned");
-        let before = guard.len();
+        let mut guard = self.state.lock().expect("recovery journal lock poisoned");
+        let before = guard.hidden.len();
         for &fp in windows {
-            guard.remove(&fp.into());
+            guard.hidden.remove(&fp.into());
         }
-        if guard.len() != before {
+        if guard.hidden.len() != before {
             let _ = self.persist_locked(&guard);
         }
     }
 
-    /// Idempotently restores every hidden window whose handle still matches its original PID.
+    /// Idempotently restores every hidden window whose handle still matches its original PID,
+    /// plus the Windows taskbar if a prior session left it hidden.
     /// Safe to invoke twice or from an independent recovery process after a crash.
     pub fn restore_all<B: PlatformBackend>(&self, backend: &mut B) -> RecoveryReport {
-        self.restore(backend, true)
+        self.restore(backend, true, true)
+    }
+
+    /// Restores only cloaked windows, leaving any persisted taskbar record intact so a
+    /// restarting session with `hide_taskbar = true` does not flash the taskbar back on.
+    pub fn restore_windows_only<B: PlatformBackend>(&self, backend: &mut B) -> RecoveryReport {
+        self.restore(backend, true, false)
     }
 
     /// The watchdog can race a hide in progress. Only teardown may retire records.
     pub fn restore_snapshot<B: PlatformBackend>(&self, backend: &mut B) -> RecoveryReport {
-        self.restore(backend, false)
+        self.restore(backend, false, true)
     }
 
-    fn restore<B: PlatformBackend>(&self, backend: &mut B, retire: bool) -> RecoveryReport {
-        let entries: Vec<HandleFingerprint> = {
-            let guard = self.hidden.lock().expect("recovery journal lock poisoned");
-            guard.iter().copied().map(Into::into).collect()
+    fn restore<B: PlatformBackend>(
+        &self,
+        backend: &mut B,
+        retire: bool,
+        include_taskbar: bool,
+    ) -> RecoveryReport {
+        let (entries, taskbar): (Vec<HandleFingerprint>, Option<TaskbarRecovery>) = {
+            let guard = self.state.lock().expect("recovery journal lock poisoned");
+            (
+                guard.hidden.iter().copied().map(Into::into).collect(),
+                if include_taskbar { guard.taskbar } else { None },
+            )
         };
 
         let mut report = RecoveryReport {
@@ -191,13 +255,25 @@ impl RecoveryJournal {
             }
         }
 
+        if let Some(record) = taskbar {
+            match backend.restore_taskbar(record) {
+                Ok(()) => {
+                    report.taskbar_restored = true;
+                    if retire {
+                        self.record_taskbar_restored();
+                    }
+                }
+                Err(_) => report.failed += 1,
+            }
+        }
+
         if retire {
             self.record_visible_batch(&restored);
         }
         report
     }
 
-    fn persist_locked(&self, set: &BTreeSet<JournalEntry>) -> std::io::Result<()> {
+    fn persist_locked(&self, state: &JournalState) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -205,7 +281,8 @@ impl RecoveryJournal {
             fs::create_dir_all(parent)?;
         }
         let payload = PersistedJournal {
-            hidden_windows: set.iter().copied().collect(),
+            hidden_windows: state.hidden.iter().copied().collect(),
+            taskbar: state.taskbar,
         };
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, serde_json::to_vec(&payload)?)?;
@@ -237,4 +314,109 @@ pub fn signal_emergency_stop() -> bool {
 #[cfg(not(windows))]
 pub fn signal_emergency_stop() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Rect;
+    use crate::win32::PlatformError;
+
+    #[derive(Default)]
+    struct MockTaskbarBackend {
+        restored: Vec<TaskbarRecovery>,
+        fail_taskbar: bool,
+    }
+
+    impl PlatformBackend for MockTaskbarBackend {
+        fn is_window_valid(&self, _fp: HandleFingerprint) -> bool {
+            false
+        }
+        fn is_window_minimized(&self, _hwnd: isize) -> bool {
+            false
+        }
+        fn is_window_maximized(&self, _hwnd: isize) -> bool {
+            false
+        }
+        fn extended_frame_bounds(&self, _hwnd: isize) -> Option<Rect> {
+            None
+        }
+        fn set_bounds(&mut self, _fp: HandleFingerprint, _r: Rect) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn set_cloaked(&mut self, _fp: HandleFingerprint, _c: bool) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn focus_window(&mut self, _fp: HandleFingerprint) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn foreground_hwnd(&self) -> Option<isize> {
+            None
+        }
+        fn restore_taskbar(&mut self, record: TaskbarRecovery) -> Result<(), PlatformError> {
+            if self.fail_taskbar {
+                return Err(PlatformError::NoAnswer(0));
+            }
+            self.restored.push(record);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn taskbar_recovery_persists_and_restores_across_restarts() {
+        let dir =
+            std::env::temp_dir().join(format!("motionwm-taskbar-journal-{}", std::process::id()));
+        let path = dir.join("recovery-journal.json");
+        let _ = fs::remove_file(&path);
+
+        // Old journal JSON without a `taskbar` field still loads cleanly.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"hidden_windows":[]}"#).unwrap();
+        let legacy = RecoveryJournal::with_file(path.clone());
+        assert_eq!(legacy.taskbar_recovery(), None);
+
+        let record = TaskbarRecovery {
+            restore_autohide: true,
+        };
+        legacy.record_taskbar_hidden(record).unwrap();
+
+        let reloaded = RecoveryJournal::with_file(path.clone());
+        assert_eq!(reloaded.taskbar_recovery(), Some(record));
+
+        // Watchdog snapshot restores without retiring the record.
+        let mut backend = MockTaskbarBackend::default();
+        let snap = reloaded.restore_snapshot(&mut backend);
+        assert!(snap.taskbar_restored);
+        assert_eq!(backend.restored, vec![record]);
+        assert_eq!(reloaded.taskbar_recovery(), Some(record));
+
+        // Window-only recovery leaves the taskbar record intact for a restarting hide_taskbar session.
+        backend.restored.clear();
+        let win_only = reloaded.restore_windows_only(&mut backend);
+        assert!(!win_only.taskbar_restored);
+        assert!(backend.restored.is_empty());
+        assert_eq!(reloaded.taskbar_recovery(), Some(record));
+
+        // Failed restoration preserves the record so a later recovery can retry.
+        backend.fail_taskbar = true;
+        let failed = reloaded.restore_all(&mut backend);
+        assert!(!failed.taskbar_restored);
+        assert_eq!(failed.failed, 1);
+        assert_eq!(reloaded.taskbar_recovery(), Some(record));
+
+        // Full restoration retires the record both in memory and on disk.
+        backend.fail_taskbar = false;
+        let done = reloaded.restore_all(&mut backend);
+        assert!(done.taskbar_restored);
+        assert_eq!(done.failed, 0);
+        assert_eq!(backend.restored, vec![record]);
+        assert_eq!(reloaded.taskbar_recovery(), None);
+        assert_eq!(
+            RecoveryJournal::with_file(path.clone()).taskbar_recovery(),
+            None
+        );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
 }

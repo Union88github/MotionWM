@@ -80,6 +80,9 @@ impl LiveSession {
             .next_event(sys_rx, &self.windows.by_hwnd, now_ms)
         {
             if matches!(ev, SystemEvent::DisplayChanged | SystemEvent::PowerResume) {
+                if self.taskbar.is_hidden() {
+                    self.taskbar.rehide_all();
+                }
                 self.desktop.noticed_ms = now_ms;
                 self.desktop.refresh_at = Some(now_ms.saturating_add(150));
                 if matches!(ev, SystemEvent::DisplayChanged) {
@@ -166,6 +169,10 @@ impl LiveSession {
             SystemEvent::WindowShown { hwnd }
             | SystemEvent::WindowUncloaked { hwnd }
             | SystemEvent::Unminimized { hwnd } => {
+                if self.taskbar.is_hidden() && crate::win32::taskbar::is_taskbar_window(hwnd) {
+                    self.taskbar.rehide_hwnd(hwnd);
+                    return;
+                }
                 self.window_shown(
                     hwnd,
                     matches!(ev, SystemEvent::WindowUncloaked { .. }),
@@ -226,6 +233,9 @@ impl LiveSession {
                 }
             }
             SystemEvent::LocationChanged { hwnd } => {
+                if self.taskbar.is_hidden() && self.taskbar.rehide_tracked(hwnd) {
+                    return;
+                }
                 if let Some(meta) = self.windows.by_hwnd.get_mut(&hwnd)
                     && self.controller.model().dragging_window() != Some(meta.window_id)
                     && self.controller.backend().is_revealed(meta.fingerprint)
@@ -286,7 +296,10 @@ impl LiveSession {
                 self.pacer.set_active(false);
                 self.renderer.clear_capture();
             }
-            SystemEvent::WindowHidden { .. } | SystemEvent::WindowDestroyed { .. } => {}
+            SystemEvent::WindowDestroyed { hwnd } => {
+                self.taskbar.forget_hwnd(hwnd);
+            }
+            SystemEvent::WindowHidden { .. } => {}
         }
     }
 }
@@ -739,6 +752,12 @@ impl LiveSession {
                     }
                     InputAction::ToggleOverview => self.toggle_overview(now_ns),
                     InputAction::LeaveOverview => self.leave_overview(),
+                    InputAction::ToggleTaskbar => {
+                        if let Err(err) = self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns)
+                        {
+                            eprintln!("MotionWM taskbar toggle failed: {err}");
+                        }
+                    }
                     InputAction::ReloadConfig => reload_requested = true,
                     InputAction::ExitManager => {
                         self.shutdown_flag.store(true, Ordering::Release);
@@ -847,6 +866,12 @@ impl LiveSession {
                 }
                 CompatCommand::ToggleOverview => {
                     self.toggle_overview(now_ns);
+                    continue;
+                }
+                CompatCommand::ToggleTaskbar => {
+                    if let Err(err) = self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns) {
+                        eprintln!("MotionWM taskbar toggle failed: {err}");
+                    }
                     continue;
                 }
                 CompatCommand::Redraw => {

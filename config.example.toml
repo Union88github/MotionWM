@@ -51,6 +51,8 @@ border_width = 0
 focused_opacity = 100
 unfocused_opacity = 100
 hide_title_bars = false
+# Hide the Windows taskbar across all displays while MotionWM runs (Alt+Shift+B toggles it).
+hide_taskbar = false
 
 [motion]
 # Set enabled to false for instant placement everywhere, or set any duration

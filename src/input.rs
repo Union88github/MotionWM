@@ -44,6 +44,7 @@ pub mod vk {
     pub const KEY_7: u16 = 0x37;
     pub const KEY_8: u16 = 0x38;
     pub const KEY_9: u16 = 0x39;
+    pub const KEY_B: u16 = 0x42;
     pub const KEY_C: u16 = 0x43;
     pub const KEY_E: u16 = 0x45;
     pub const KEY_F: u16 = 0x46;
@@ -140,6 +141,8 @@ pub enum InputAction {
     ToggleOverview,
     /// Go back to one, if they are still there (Escape or Enter).
     LeaveOverview,
+    /// Show or hide the Windows taskbar (Alt + Shift + B).
+    ToggleTaskbar,
     /// Reload TOML configuration (Alt + Shift + O).
     ReloadConfig,
     /// Exit MotionWM cleanly and restore all hidden windows (Alt + Shift + Q).
@@ -747,6 +750,7 @@ impl HotkeyRouter {
                         self.change_mode(bindings::Mode::Resize);
                         InputAction::Consume
                     }
+                    vk::KEY_B => InputAction::ToggleTaskbar,
                     vk::KEY_R => InputAction::Redraw,
                     vk::KEY_O => InputAction::ReloadConfig,
                     vk::KEY_Q => InputAction::ExitManager,

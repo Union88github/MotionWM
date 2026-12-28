@@ -60,6 +60,8 @@ pub struct AppearanceSection {
     pub unfocused_opacity: u8,
     #[serde(default)]
     pub hide_title_bars: bool,
+    #[serde(default)]
+    pub hide_taskbar: bool,
 }
 
 const fn opaque() -> u8 {
@@ -89,6 +91,7 @@ impl Default for AppearanceSection {
             focused_opacity: 100,
             unfocused_opacity: 100,
             hide_title_bars: false,
+            hide_taskbar: false,
         }
     }
 }

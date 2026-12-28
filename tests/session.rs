@@ -688,3 +688,29 @@ fn stale_shift_and_win_after_snipping_shortcut_do_not_break_win_up_or_wincast() 
         InputAction::ToggleWincast
     );
 }
+
+#[test]
+fn hide_taskbar_config_and_default_shortcut_work() {
+    let default_cfg = MotionConfig::default();
+    assert!(!default_cfg.appearance.hide_taskbar);
+
+    let enabled_cfg = MotionConfig::from_toml_str("[appearance]\nhide_taskbar = true")
+        .expect("parse hide_taskbar");
+    assert!(enabled_cfg.appearance.hide_taskbar);
+
+    let mut router = HotkeyRouter::default();
+    router.configure(&enabled_cfg).expect("configure router");
+    assert!(!router.route(down(vk::LALT)).consume(false));
+    assert!(!router.route(down(vk::LSHIFT)).consume(false));
+    assert_eq!(
+        router.route(down(vk::KEY_B)).action,
+        InputAction::ToggleTaskbar
+    );
+    assert!(router.route(up(vk::KEY_B)).consume(false));
+    assert!(!router.route(up(vk::LSHIFT)).consume(false));
+    assert!(!router.route(up(vk::LALT)).consume(false));
+
+    let json = serde_json::to_string(&IpcRequest::ToggleTaskbar).expect("serialize ToggleTaskbar");
+    let decoded: IpcRequest = serde_json::from_str(&json).expect("deserialize ToggleTaskbar");
+    assert_eq!(decoded, IpcRequest::ToggleTaskbar);
+}

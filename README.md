@@ -77,6 +77,7 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Win</kbd> + mouse wheel | Scroll along the columns |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>W</kbd> | Give a scrolling column another width |
 | <kbd>Alt</kbd> + <kbd>P</kbd> | Pause or resume tiling |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>B</kbd> | Show or hide the Windows taskbar |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Q</kbd> | Stop tiling and restore all windows |
 
 <kbd>Alt</kbd> + <kbd>Tab</kbd> follows the app you pick to its workspace. <kbd>Win</kbd> + <kbd>V</kbd>, <kbd>Win</kbd> + <kbd>Tab</kbd> and other Windows shortcuts stay as they are.
@@ -155,6 +156,10 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 `.\desktop\package.ps1` builds the installer, the ZIP and their checksums with [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 When you report a motion problem, include the Windows build, refresh rates, scaling, the layout and the exact steps. Remove private window titles and messages from recordings first.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for branching, desktop safety rules, and required checks before opening a pull request.
 
 ## License
 
