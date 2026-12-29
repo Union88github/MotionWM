@@ -1015,7 +1015,11 @@ namespace MotionWM.Desktop
             field.Padding = new Padding(Px(23), 0, 0, 0);
             Color selected;
             try { selected = ColorTranslator.FromHtml(raw); }
-            catch (Exception) { selected = ColorTranslator.FromHtml(fallback); }
+            catch (Exception)
+            {
+                try { selected = ColorTranslator.FromHtml(fallback); }
+                catch (Exception) { selected = Color.Transparent; }
+            }
             field.Paint += delegate(object sender, PaintEventArgs e)
             {
                 using (var brush = new SolidBrush(selected))

@@ -489,6 +489,18 @@ static class SettingsSmoke
                     "loading unfocused_border_enabled = false round-trips UI state");
             }
             File.Delete(unfocusedOffPath);
+
+            string noneHexPath = Path.Combine(Path.GetDirectoryName(path), "unfocused-none.toml");
+            File.WriteAllText(noneHexPath, "[appearance]\nunfocused_border_hex = \"none\"\nstacked_focused_border_hex = \"#f9e2af\"\nlight_focused_border_hex = \"#1e66f5\"\n");
+            using (var noneHex = new Settings(noneHexPath))
+            {
+                noneHex.Navigate(1);
+                Check(Find<Button>(noneHex, "unfocused_border_hex").Text == "none" &&
+                    Find<Button>(noneHex, "stacked_unfocused_border_hex").Text == "none" &&
+                    Find<Button>(noneHex, "light_unfocused_border_hex").Text == "none",
+                    "unfocused_border_hex = \"none\" renders grouped and light swatches without crashing");
+            }
+            File.Delete(noneHexPath);
         }
     }
 }

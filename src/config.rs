@@ -272,7 +272,8 @@ impl AppearanceSection {
         if !self.rounded_corners {
             return WindowCornerStyle::Square;
         }
-        if !self.borders_enabled {
+        if !self.borders_enabled || (!self.focused_border_enabled && !self.unfocused_border_enabled)
+        {
             return WindowCornerStyle::Round;
         }
         match self.border_radius {
