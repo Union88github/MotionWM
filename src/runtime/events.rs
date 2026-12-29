@@ -105,7 +105,7 @@ impl LiveSession {
             }
         }
         if sync_borders
-            && self.config.appearance.borders_enabled
+            && self.config.appearance.has_any_border()
             && self.config.appearance.border_width > 0
             && !self.controller.model().is_paused()
             && !self.renderer.is_actively_visible()
@@ -548,7 +548,7 @@ impl LiveSession {
                     self.focus.hover.clear();
                     let highlighted = self.focus.hover.highlighted(
                         self.controller.model().focused_window(),
-                        self.config.appearance.hover_highlight,
+                        self.config.appearance.hover_highlight_active(),
                     );
                     reapply_visible_bounds(
                         &mut self.controller,
@@ -882,7 +882,7 @@ impl LiveSession {
                     InputAction::Redraw => {
                         let highlighted = self.focus.hover.highlighted(
                             self.controller.model().focused_window(),
-                            self.config.appearance.hover_highlight,
+                            self.config.appearance.hover_highlight_active(),
                         );
                         reapply_visible_bounds(
                             &mut self.controller,
@@ -1053,7 +1053,7 @@ impl LiveSession {
                 CompatCommand::Redraw => {
                     let highlighted = self.focus.hover.highlighted(
                         self.controller.model().focused_window(),
-                        self.config.appearance.hover_highlight,
+                        self.config.appearance.hover_highlight_active(),
                     );
                     reapply_visible_bounds(
                         &mut self.controller,

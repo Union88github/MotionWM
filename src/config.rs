@@ -68,6 +68,10 @@ impl Default for GapsSection {
 pub struct AppearanceSection {
     #[serde(default = "default_true")]
     pub borders_enabled: bool,
+    #[serde(default = "default_true")]
+    pub focused_border_enabled: bool,
+    #[serde(default = "default_true")]
+    pub unfocused_border_enabled: bool,
     #[serde(default = "default_focused_border")]
     pub focused_border_hex: String,
     #[serde(default = "default_unfocused_border")]
@@ -199,7 +203,10 @@ impl AppearanceSection {
         stacked: bool,
         is_light: bool,
     ) -> Option<&str> {
-        if !self.borders_enabled {
+        if !self.borders_enabled
+            || (highlighted && !self.focused_border_enabled)
+            || (!highlighted && !self.unfocused_border_enabled)
+        {
             return None;
         }
         let base = if highlighted {
@@ -217,25 +224,27 @@ impl AppearanceSection {
         } else {
             &self.unfocused_border_hex
         };
-        if !stacked {
-            return Some(base);
-        }
-        let grouped = if highlighted {
-            if is_light {
-                self.light_stacked_focused_border_hex
-                    .as_deref()
-                    .or(self.stacked_focused_border_hex.as_deref())
-            } else {
-                self.stacked_focused_border_hex.as_deref()
-            }
-        } else if is_light {
-            self.light_stacked_unfocused_border_hex
-                .as_deref()
-                .or(self.stacked_unfocused_border_hex.as_deref())
+        let selected = if !stacked {
+            base
         } else {
-            self.stacked_unfocused_border_hex.as_deref()
+            let grouped = if highlighted {
+                if is_light {
+                    self.light_stacked_focused_border_hex
+                        .as_deref()
+                        .or(self.stacked_focused_border_hex.as_deref())
+                } else {
+                    self.stacked_focused_border_hex.as_deref()
+                }
+            } else if is_light {
+                self.light_stacked_unfocused_border_hex
+                    .as_deref()
+                    .or(self.stacked_unfocused_border_hex.as_deref())
+            } else {
+                self.stacked_unfocused_border_hex.as_deref()
+            };
+            grouped.unwrap_or(base)
         };
-        Some(grouped.unwrap_or(base))
+        (!is_disabled_border_value(selected)).then_some(selected)
     }
 
     /// Resolves the active border color using the detected Windows light/dark theme.
@@ -257,13 +266,32 @@ impl AppearanceSection {
         }
     }
 
+    /// True when at least one focused border state is enabled and has a color.
+    pub fn has_focused_border(&self) -> bool {
+        self.active_border_hex(true, false).is_some()
+            || self.active_border_hex(true, true).is_some()
+    }
+
+    /// True when at least one border state (focused or unfocused, normal or stacked) is active.
+    pub fn has_any_border(&self) -> bool {
+        self.has_focused_border()
+            || self.active_border_hex(false, false).is_some()
+            || self.active_border_hex(false, true).is_some()
+    }
+
+    /// Hover highlighting only applies when a focused border color exists; otherwise hovering an
+    /// unfocused window would hide its border and invert highlighting onto the focused window.
+    pub fn hover_highlight_active(&self) -> bool {
+        self.hover_highlight && self.has_focused_border()
+    }
+
     /// Native Windows 11 DWM corner preference so the window's clipped corner matches the
     /// configured border radius instead of leaving an 8 px curved gap behind a sharper border.
-    pub const fn effective_window_corner_style(&self) -> WindowCornerStyle {
+    pub fn effective_window_corner_style(&self) -> WindowCornerStyle {
         if !self.rounded_corners {
             return WindowCornerStyle::Square;
         }
-        if !self.borders_enabled {
+        if !self.has_any_border() {
             return WindowCornerStyle::Round;
         }
         match self.border_radius {
@@ -320,6 +348,8 @@ impl Default for AppearanceSection {
     fn default() -> Self {
         Self {
             borders_enabled: true,
+            focused_border_enabled: true,
+            unfocused_border_enabled: true,
             focused_border_hex: default_focused_border(),
             unfocused_border_hex: default_unfocused_border(),
             stacked_focused_border_hex: None,
@@ -1051,6 +1081,16 @@ impl MotionConfig {
                     .light_stacked_unfocused_border_hex
                     .as_deref(),
             ),
+        ] {
+            if let Some(hex) = hex
+                && !is_valid_border_hex_or_none(hex)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "appearance.{label} must be #RRGGBB or \"none\" (got '{hex}')"
+                )));
+            }
+        }
+        for (label, hex) in [
             (
                 "stack_bar_bg_hex",
                 Some(self.appearance.stack_bar_bg_hex.as_str()),
@@ -1190,6 +1230,15 @@ impl MotionConfig {
     }
 }
 
+pub(crate) fn is_disabled_border_value(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none")
+}
+
+pub(crate) fn is_valid_border_hex_or_none(s: &str) -> bool {
+    is_disabled_border_value(s) || is_valid_hex_color(s)
+}
+
 pub(crate) fn is_valid_hex_color(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
@@ -1241,6 +1290,125 @@ mod tests {
         a.borders_enabled = false;
         assert_eq!(a.effective_border_hex(true, false, false), None);
         assert_eq!(a.effective_border_hex(true, true, true), None);
+    }
+
+    #[test]
+    fn per_state_border_toggles_and_none_values() {
+        let defaults = MotionConfig::from_toml_str("").unwrap();
+        assert!(defaults.appearance.focused_border_enabled);
+        assert!(defaults.appearance.unfocused_border_enabled);
+
+        let unfocused_off = MotionConfig::from_toml_str(
+            r##"
+            [appearance]
+            unfocused_border_enabled = false
+            focused_border_hex = "#112233"
+            unfocused_border_hex = "#445566"
+            stacked_focused_border_hex = "#778899"
+            stacked_unfocused_border_hex = "#aabbcc"
+            light_focused_border_hex = "#ddeeff"
+            light_unfocused_border_hex = "#111111"
+            light_stacked_unfocused_border_hex = "#222222"
+            "##,
+        )
+        .unwrap();
+        let a = &unfocused_off.appearance;
+        assert_eq!(a.effective_border_hex(true, false, false), Some("#112233"));
+        assert_eq!(a.effective_border_hex(true, true, false), Some("#778899"));
+        assert_eq!(a.effective_border_hex(true, false, true), Some("#ddeeff"));
+        assert_eq!(a.effective_border_hex(false, false, false), None);
+        assert_eq!(a.effective_border_hex(false, true, false), None);
+        assert_eq!(a.effective_border_hex(false, false, true), None);
+        assert_eq!(a.effective_border_hex(false, true, true), None);
+
+        let focused_off = MotionConfig::from_toml_str(
+            r##"
+            [appearance]
+            focused_border_enabled = false
+            focused_border_hex = "#112233"
+            unfocused_border_hex = "#445566"
+            stacked_focused_border_hex = "#778899"
+            stacked_unfocused_border_hex = "#aabbcc"
+            "##,
+        )
+        .unwrap();
+        let a = &focused_off.appearance;
+        assert_eq!(a.effective_border_hex(true, false, false), None);
+        assert_eq!(a.effective_border_hex(true, true, false), None);
+        assert_eq!(a.effective_border_hex(true, false, true), None);
+        assert_eq!(a.effective_border_hex(false, false, false), Some("#445566"));
+        assert_eq!(a.effective_border_hex(false, true, false), Some("#aabbcc"));
+
+        // Explicit "none" (case-insensitive, trimmed) and "" disable without falling back.
+        let none_overrides = MotionConfig::from_toml_str(
+            r##"
+            [appearance]
+            focused_border_hex = " NONE "
+            unfocused_border_hex = "#222222"
+            stacked_unfocused_border_hex = "none"
+            light_unfocused_border_hex = ""
+            light_stacked_unfocused_border_hex = "   "
+            "##,
+        )
+        .unwrap();
+        let a = &none_overrides.appearance;
+        assert_eq!(a.effective_border_hex(true, false, false), None);
+        assert_eq!(a.effective_border_hex(true, true, false), None);
+        assert_eq!(a.effective_border_hex(false, false, false), Some("#222222"));
+        // Explicit "none" on stacked unfocused does NOT fall back to unfocused_border_hex.
+        assert_eq!(a.effective_border_hex(false, true, false), None);
+        // Explicit "" on light unfocused does NOT fall back to dark unfocused_border_hex.
+        assert_eq!(a.effective_border_hex(false, false, true), None);
+        // Explicit "   " on light stacked unfocused does NOT fall back to dark/normal.
+        assert_eq!(a.effective_border_hex(false, true, true), None);
+
+        // Explicit "none" on light_stacked_unfocused overrides a configured dark stacked color.
+        let light_stacked_none = MotionConfig::from_toml_str(
+            r##"
+            [appearance]
+            unfocused_border_hex = "#222222"
+            stacked_unfocused_border_hex = "#444444"
+            light_unfocused_border_hex = "#666666"
+            light_stacked_unfocused_border_hex = "None"
+            "##,
+        )
+        .unwrap();
+        let a = &light_stacked_none.appearance;
+        assert_eq!(a.effective_border_hex(false, true, false), Some("#444444"));
+        assert_eq!(a.effective_border_hex(false, true, true), None);
+
+        // Invalid hex strings remain rejected for border fields, and "none" is rejected for bar colors.
+        for bad in [
+            "[appearance]\nfocused_border_hex = \"#123\"",
+            "[appearance]\nunfocused_border_hex = \"red\"",
+            "[appearance]\nstacked_unfocused_border_hex = \"#gggggg\"",
+            "[appearance]\nstack_bar_bg_hex = \"none\"",
+        ] {
+            assert!(
+                MotionConfig::from_toml_str(bad).is_err(),
+                "expected err for {bad}"
+            );
+        }
+
+        // Corner style treats all-"none" borders the same as disabled toggles, and hover
+        // highlighting is disabled when no focused border is active.
+        let all_none = MotionConfig::from_toml_str(
+            r##"
+            [appearance]
+            border_radius = 0
+            focused_border_hex = "none"
+            unfocused_border_hex = ""
+            "##,
+        )
+        .unwrap();
+        assert!(!all_none.appearance.has_any_border());
+        assert!(!all_none.appearance.hover_highlight_active());
+        assert_eq!(
+            all_none.appearance.effective_window_corner_style(),
+            WindowCornerStyle::Round
+        );
+        assert!(!focused_off.appearance.hover_highlight_active());
+        assert!(unfocused_off.appearance.hover_highlight_active());
     }
 
     #[test]

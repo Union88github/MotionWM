@@ -55,6 +55,8 @@ namespace MotionWM.Desktop
             { "gaps.reserved_left_logical_px", "Extra left screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
             { "gaps.reserved_right_logical_px", "Extra right screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
             { "appearance.borders_enabled", "Show colored borders around managed windows. Turn off to disable custom and DWM accent borders." },
+            { "appearance.focused_border_enabled", "Show a border around the focused (or hovered) window. Turn off to hide the focused border." },
+            { "appearance.unfocused_border_enabled", "Show a border around unfocused windows. Turn off to show borders only on the focused (or hovered) window." },
             { "appearance.focused_border_hex", "Border color for the currently focused window. Click to choose a hex color." },
             { "appearance.unfocused_border_hex", "Border color for unfocused managed windows. Click to choose a hex color." },
             { "appearance.border_width", "Custom border overlay thickness in logical pixels (1\u201312). Set to 0 to keep native Windows borders." },
@@ -489,25 +491,32 @@ namespace MotionWM.Desktop
                     break;
                 case 1:
                     bool bordersOn = document.Get("appearance", "borders_enabled", "true") == "true";
+                    bool focusedBorderOn = document.Get("appearance", "focused_border_enabled", "true") == "true";
+                    bool unfocusedBorderOn = document.Get("appearance", "unfocused_border_enabled", "true") == "true";
                     bool customRadius = document.Get("appearance", "border_radius", "") != "";
-                    bool groupedBorders = document.Get("appearance", "stacked_focused_border_hex", "") != ""
-                        || document.Get("appearance", "stacked_unfocused_border_hex", "") != ""
-                        || document.Get("appearance", "light_stacked_focused_border_hex", "") != ""
-                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "") != "";
-                    bool lightBorders = document.Get("appearance", "light_focused_border_hex", "") != ""
-                        || document.Get("appearance", "light_unfocused_border_hex", "") != ""
-                        || document.Get("appearance", "light_stacked_focused_border_hex", "") != ""
-                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "") != "";
+                    bool groupedBorders = document.Get("appearance", "stacked_focused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "stacked_unfocused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_stacked_focused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "\0") != "\0";
+                    bool lightBorders = document.Get("appearance", "light_focused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_unfocused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_stacked_focused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "\0") != "\0";
                     bool tabsOn = document.Get("appearance", "stack_tabs", "true") == "true";
                     ToggleRefresh("appearance", "borders_enabled", "Show window borders", true);
                     if (bordersOn)
                     {
-                        Swatch("appearance", "focused_border_hex", "Focused border", "#ceb8f8");
-                        Swatch("appearance", "unfocused_border_hex", "Unfocused border", "#47434f");
-                        Number("appearance", "border_width", "Border width (px, 0 uses Windows)", 0, 12, 0);
+                        ToggleRefresh("appearance", "focused_border_enabled", "Show focused border", true);
+                        if (focusedBorderOn)
+                            Swatch("appearance", "focused_border_hex", "Focused border", "#ceb8f8");
+                        ToggleRefresh("appearance", "unfocused_border_enabled", "Show unfocused border", true);
+                        if (unfocusedBorderOn)
+                            Swatch("appearance", "unfocused_border_hex", "Unfocused border", "#47434f");
+                        if (focusedBorderOn || unfocusedBorderOn)
+                            Number("appearance", "border_width", "Border width (px, 0 uses Windows)", 0, 12, 0);
                     }
                     Toggle("appearance", "rounded_corners", "Rounded corners", true);
-                    if (bordersOn)
+                    if (bordersOn && (focusedBorderOn || unfocusedBorderOn))
                     {
                         OptionalToggle("custom_border_radius", "Custom border radius", customRadius, on =>
                         {
@@ -539,8 +548,10 @@ namespace MotionWM.Desktop
                         string unfocusedFallback = document.Get("appearance", "unfocused_border_hex", "#47434f");
                         if (groupedBorders)
                         {
-                            Swatch("appearance", "stacked_focused_border_hex", "Stacked focused border", focusedFallback);
-                            Swatch("appearance", "stacked_unfocused_border_hex", "Stacked unfocused border", unfocusedFallback);
+                            if (focusedBorderOn)
+                                Swatch("appearance", "stacked_focused_border_hex", "Stacked focused border", focusedFallback);
+                            if (unfocusedBorderOn)
+                                Swatch("appearance", "stacked_unfocused_border_hex", "Stacked unfocused border", unfocusedFallback);
                         }
                         OptionalToggle("light_mode_borders", "Different borders in Windows light mode", lightBorders, on =>
                         {
@@ -559,16 +570,20 @@ namespace MotionWM.Desktop
                         });
                         if (lightBorders)
                         {
-                            Swatch("appearance", "light_focused_border_hex", "Light mode focused border", focusedFallback);
-                            Swatch("appearance", "light_unfocused_border_hex", "Light mode unfocused border", unfocusedFallback);
+                            if (focusedBorderOn)
+                                Swatch("appearance", "light_focused_border_hex", "Light mode focused border", focusedFallback);
+                            if (unfocusedBorderOn)
+                                Swatch("appearance", "light_unfocused_border_hex", "Light mode unfocused border", unfocusedFallback);
                             if (groupedBorders)
                             {
                                 string lightFocused = document.Get("appearance", "light_focused_border_hex", focusedFallback);
                                 string lightUnfocused = document.Get("appearance", "light_unfocused_border_hex", unfocusedFallback);
                                 string lightStackedFocusedFallback = document.Get("appearance", "stacked_focused_border_hex", lightFocused);
                                 string lightStackedUnfocusedFallback = document.Get("appearance", "stacked_unfocused_border_hex", lightUnfocused);
-                                Swatch("appearance", "light_stacked_focused_border_hex", "Light mode stacked focused", lightStackedFocusedFallback);
-                                Swatch("appearance", "light_stacked_unfocused_border_hex", "Light mode stacked unfocused", lightStackedUnfocusedFallback);
+                                if (focusedBorderOn)
+                                    Swatch("appearance", "light_stacked_focused_border_hex", "Light mode stacked focused", lightStackedFocusedFallback);
+                                if (unfocusedBorderOn)
+                                    Swatch("appearance", "light_stacked_unfocused_border_hex", "Light mode stacked unfocused", lightStackedUnfocusedFallback);
                             }
                         }
                     }
@@ -994,13 +1009,23 @@ namespace MotionWM.Desktop
         void Swatch(string section, string key, string label, string fallback)
         {
             string raw = document.Get(section, key, fallback);
-            var field = ButtonFor(raw, Canvas, Ink);
+            bool disabled = section == "appearance" && key.EndsWith("_border_hex")
+                && (raw.Trim().Length == 0 || string.Equals(raw.Trim(), "none", StringComparison.OrdinalIgnoreCase));
+            var field = ButtonFor(disabled ? "none" : raw, Canvas, Ink);
             field.Name = key;
             field.Height = Px(32);
             field.Padding = new Padding(Px(23), 0, 0, 0);
+            Color pickerStart;
+            try { pickerStart = ColorTranslator.FromHtml(fallback); }
+            catch (Exception) { pickerStart = Color.FromArgb(206, 184, 248); }
             Color selected;
-            try { selected = ColorTranslator.FromHtml(raw); }
-            catch (Exception) { selected = ColorTranslator.FromHtml(fallback); }
+            if (disabled) selected = Color.Transparent;
+            else
+            {
+                try { selected = ColorTranslator.FromHtml(raw); }
+                catch (Exception) { selected = pickerStart; }
+                pickerStart = selected;
+            }
             field.Paint += delegate(object sender, PaintEventArgs e)
             {
                 using (var brush = new SolidBrush(selected))
@@ -1008,10 +1033,13 @@ namespace MotionWM.Desktop
             };
             field.Click += delegate
             {
-                using (var dialog = new ColorDialog { Color = selected, FullOpen = true })
+                using (var dialog = new ColorDialog { Color = disabled ? pickerStart : selected, FullOpen = true })
                 {
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    if (disabled && (dialog.Color.ToArgb() & 0xffffff) == (pickerStart.ToArgb() & 0xffffff)) return;
+                    disabled = false;
                     selected = dialog.Color;
+                    pickerStart = selected;
                     field.Text = "#" + (selected.ToArgb() & 0xffffff).ToString("X6");
                     Set(section, key, Document.Quote(field.Text));
                     if (section == "appearance" && key.EndsWith("_border_hex") && IsHandleCreated)

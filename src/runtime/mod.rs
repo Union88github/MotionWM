@@ -613,7 +613,7 @@ pub mod live {
                         if let Some(id) = pf.expected_window {
                             let highlighted = self.focus.hover.highlighted(
                                 self.controller.model().focused_window(),
-                                self.config.appearance.hover_highlight,
+                                self.config.appearance.hover_highlight_active(),
                             );
                             if let Some(meta) = self.windows.get(id) {
                                 decorate(&mut self.controller, meta, highlighted, &self.config);
@@ -631,7 +631,7 @@ pub mod live {
                                 self.check_floats(now_ms);
                                 let highlighted = self.focus.hover.highlighted(
                                     self.controller.model().focused_window(),
-                                    self.config.appearance.hover_highlight,
+                                    self.config.appearance.hover_highlight_active(),
                                 );
                                 if let Some(meta) = self.windows.get(id) {
                                     decorate(&mut self.controller, meta, highlighted, &self.config);
@@ -686,7 +686,7 @@ pub mod live {
                         self.clear_hover_highlight(now_ms);
                         let highlighted = self.focus.hover.highlighted(
                             self.controller.model().focused_window(),
-                            self.config.appearance.hover_highlight,
+                            self.config.appearance.hover_highlight_active(),
                         );
                         for maybe_hwnd in [self.focus.last_foreground, foreground] {
                             if let Some(hwnd) = maybe_hwnd
@@ -707,7 +707,8 @@ pub mod live {
         }
 
         fn pointer_enabled(&self) -> bool {
-            self.config.appearance.hover_highlight || self.config.layout.focus_follows_cursor
+            self.config.appearance.hover_highlight_active()
+                || self.config.layout.focus_follows_cursor
         }
 
         fn can_poll_pointer(&self) -> bool {
@@ -773,7 +774,7 @@ pub mod live {
                 && !self.controller.model().is_cut_off(window)
             {
                 self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
-            } else if self.config.appearance.hover_highlight
+            } else if self.config.appearance.hover_highlight_active()
                 && let Some((old_hi, new_hi)) = changed
             {
                 for id in [old_hi, new_hi].into_iter().flatten() {
@@ -794,7 +795,7 @@ pub mod live {
                 let highlighted = self
                     .focus
                     .hover
-                    .highlighted(focused, self.config.appearance.hover_highlight);
+                    .highlighted(focused, self.config.appearance.hover_highlight_active());
                 for id in [Some(prev_hovered), focused].into_iter().flatten() {
                     if let Some(meta) = self.windows.get(id) {
                         decorate(&mut self.controller, meta, highlighted, &self.config);
@@ -815,7 +816,7 @@ pub mod live {
 
         pub(super) fn sync_border_overlays(&mut self) {
             let appearance = &self.config.appearance;
-            if !appearance.borders_enabled || appearance.border_width == 0 {
+            if !appearance.has_any_border() || appearance.border_width == 0 {
                 self.controller.backend_mut().clear_border_overlays();
                 return;
             }
@@ -832,7 +833,7 @@ pub mod live {
             let highlighted = self
                 .focus
                 .hover
-                .highlighted(model.focused_window(), appearance.hover_highlight);
+                .highlighted(model.focused_window(), appearance.hover_highlight_active());
             let mut placements = Vec::with_capacity(16);
             model.collect_visible_placements(&mut placements);
 
@@ -869,11 +870,10 @@ pub mod live {
                     .unwrap_or(p.rect);
                 let stacked = model.stack_members(p.window).is_some_and(|s| s.len() > 1);
                 let is_highlighted = highlighted == Some(p.window);
-                let rgb = self.controller.backend().border_rgb(fp).or_else(|| {
-                    appearance
-                        .active_border_hex(is_highlighted, stacked)
-                        .and_then(crate::config::parse_hex_rgb)
-                });
+                let rgb = appearance
+                    .active_border_hex(is_highlighted, stacked)
+                    .and_then(crate::config::parse_hex_rgb)
+                    .map(|fallback| self.controller.backend().border_rgb(fp).unwrap_or(fallback));
                 if let Some(rgb) = rgb {
                     targets.push(crate::win32::border_overlay::BorderOverlayTarget {
                         fp,
@@ -1048,7 +1048,7 @@ pub mod live {
         ) {
             let highlighted = self.focus.hover.highlighted(
                 transition.focused_window_after,
-                self.config.appearance.hover_highlight,
+                self.config.appearance.hover_highlight_active(),
             );
             let mut decorated = [None; 8];
             let mut decorated_len = 0usize;
