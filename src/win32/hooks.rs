@@ -620,7 +620,12 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, alt_down: bool, tag: usize
     }
     let mut wake = old_mode != state.router.custom_mode_id();
     // With another modifier, the user may scroll or click in the app.
-    if matches!(ev.vk, vk::LWIN | vk::LALT) || state.router.win_down() || is_command_key_down() {
+    if matches!(ev.vk, vk::LWIN | vk::LALT)
+        || alt_down
+        || state.router.win_down()
+        || state.router.is_alt_held()
+        || is_command_key_down()
+    {
         COMMAND_KEY_TIME.store(time, Ordering::Relaxed);
     }
     // While a key repeats, it already counts as down.

@@ -275,9 +275,7 @@ impl LiveSession {
             // Reconcile keyboard state if an elevated window briefly took focus, and
             // refresh stale (>30 s) resting snapshots opportunistically while idle.
             SystemEvent::ForegroundChanged { hwnd } => {
-                if Win32Backend::current_pid(hwnd).is_some_and(Win32Backend::is_out_of_reach) {
-                    KeyboardHookGuard::reconcile_uipi();
-                }
+                self.note_foreground_uipi(Some(hwnd));
                 if !self.renderer.is_visible() {
                     warm_visible_cache(
                         self.controller.model(),

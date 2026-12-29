@@ -92,7 +92,7 @@ sealed class WincastShortcut : IDisposable
                         continue;
                     }
                     string inner = UnquoteSimple(line.Substring(1, close - 1).Trim());
-                    inInput = String.Equals(inner, "input", StringComparison.OrdinalIgnoreCase);
+                    inInput = String.Equals(inner, "input", StringComparison.Ordinal);
                     continue;
                 }
                 int equals = FindUnquoted(line, '=');
@@ -102,7 +102,7 @@ sealed class WincastShortcut : IDisposable
                 if (inInput)
                 {
                     string key = UnquoteSimple(rawKey);
-                    if (String.Equals(key, "bare_win_message", StringComparison.OrdinalIgnoreCase))
+                    if (String.Equals(key, "bare_win_message", StringComparison.Ordinal))
                         TryParseTomlString(value, ref result);
                 }
                 else if (topLevel)
@@ -112,9 +112,14 @@ sealed class WincastShortcut : IDisposable
                     {
                         string prefix = UnquoteSimple(rawKey.Substring(0, dot).Trim());
                         string suffix = UnquoteSimple(rawKey.Substring(dot + 1).Trim());
-                        if (String.Equals(prefix, "input", StringComparison.OrdinalIgnoreCase) &&
-                            String.Equals(suffix, "bare_win_message", StringComparison.OrdinalIgnoreCase))
+                        if (String.Equals(prefix, "input", StringComparison.Ordinal) &&
+                            String.Equals(suffix, "bare_win_message", StringComparison.Ordinal))
                             TryParseTomlString(value, ref result);
+                    }
+                    else if (String.Equals(UnquoteSimple(rawKey), "input", StringComparison.Ordinal)
+                        && value.Length >= 2 && value[0] == '{' && value[value.Length - 1] == '}')
+                    {
+                        TryParseInlineInputTable(value.Substring(1, value.Length - 2), ref result);
                     }
                 }
             }
@@ -241,8 +246,43 @@ sealed class WincastShortcut : IDisposable
             if (pendingSyntheticWinUp > 0) --pendingSyntheticWinUp;
             return false;
         }
-        PostMessage(receiver, toggle, IntPtr.Zero, IntPtr.Zero);
-        return true;
+        return PostMessage(receiver, toggle, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    static void TryParseInlineInputTable(string body, ref string result)
+    {
+        int start = 0;
+        char quote = '\0';
+        for (int i = 0; i <= body.Length; ++i)
+        {
+            if (i < body.Length)
+            {
+                char c = body[i];
+                if (quote == '\0')
+                {
+                    if (c == '"' || c == '\'') { quote = c; continue; }
+                    if (c != ',') continue;
+                }
+                else if (quote == '"')
+                {
+                    if (c == '\\') { ++i; continue; }
+                    if (c == '"') quote = '\0';
+                    continue;
+                }
+                else
+                {
+                    if (c == '\'') quote = '\0';
+                    continue;
+                }
+            }
+            string entry = body.Substring(start, i - start).Trim();
+            start = i + 1;
+            int eq = FindUnquoted(entry, '=');
+            if (eq < 0) continue;
+            string key = UnquoteSimple(entry.Substring(0, eq).Trim());
+            if (String.Equals(key, "bare_win_message", StringComparison.Ordinal))
+                TryParseTomlString(entry.Substring(eq + 1).Trim(), ref result);
+        }
     }
 
     static void TryParseTomlString(string value, ref string result)
@@ -250,13 +290,50 @@ sealed class WincastShortcut : IDisposable
         if (value.Length < 2) return;
         char q = value[0];
         if ((q != '"' && q != '\'') || value[value.Length - 1] != q) return;
+        if (value.Length >= 6 && value[1] == q && value[2] == q) return;
         string inner = value.Substring(1, value.Length - 2);
         if (q == '\'')
         {
             result = inner;
             return;
         }
-        result = inner.Replace("\\\"", "\"").Replace("\\\\", "\\");
+        var sb = new System.Text.StringBuilder(inner.Length);
+        for (int i = 0; i < inner.Length; ++i)
+        {
+            char c = inner[i];
+            if (c != '\\') { sb.Append(c); continue; }
+            if (++i >= inner.Length) return;
+            switch (inner[i])
+            {
+                case 'b': sb.Append('\b'); break;
+                case 't': sb.Append('\t'); break;
+                case 'n': sb.Append('\n'); break;
+                case 'f': sb.Append('\f'); break;
+                case 'r': sb.Append('\r'); break;
+                case '"': sb.Append('"'); break;
+                case '\\': sb.Append('\\'); break;
+                case 'u':
+                    if (i + 4 >= inner.Length) return;
+                    int u4;
+                    if (!Int32.TryParse(inner.Substring(i + 1, 4), System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out u4)) return;
+                    if (u4 >= 0xD800 && u4 <= 0xDFFF) return;
+                    sb.Append((char)u4);
+                    i += 4;
+                    break;
+                case 'U':
+                    if (i + 8 >= inner.Length) return;
+                    int u8;
+                    if (!Int32.TryParse(inner.Substring(i + 1, 8), System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out u8)) return;
+                    if (u8 < 0 || u8 > 0x10FFFF || (u8 >= 0xD800 && u8 <= 0xDFFF)) return;
+                    sb.Append(Char.ConvertFromUtf32(u8));
+                    i += 8;
+                    break;
+                default: return;
+            }
+        }
+        result = sb.ToString();
     }
 
     static string StripComment(string line)

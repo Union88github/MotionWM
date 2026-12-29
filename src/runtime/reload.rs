@@ -638,7 +638,8 @@ impl LiveSession {
             focused,
             &self.config,
         );
-        self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+        let current_fg = self.controller.backend().foreground_hwnd();
+        self.set_last_foreground(current_fg);
         self.check_floats(now_ms);
         ensure_bars(
             &mut self.bars.child,

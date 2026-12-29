@@ -586,6 +586,13 @@ pub mod live {
             self.focus.foreground_elevated = elevated;
         }
 
+        fn set_last_foreground(&mut self, hwnd: Option<isize>) {
+            if hwnd != self.focus.last_foreground {
+                self.note_foreground_uipi(hwnd);
+                self.focus.last_foreground = hwnd;
+            }
+        }
+
         fn sync_foreground(&mut self, now_ns: u64) -> Option<isize> {
             let now_ms = now_ns / 1_000_000;
             // Alt+Tab can reveal a shell-cloaked HWND before the workspace changes.
@@ -653,7 +660,8 @@ pub mod live {
                         } else if self.controller.model().focused_window().is_none() {
                             self.controller.backend_mut().focus_desktop();
                         }
-                        self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+                        let current_fg = self.controller.backend().foreground_hwnd();
+                        self.set_last_foreground(current_fg);
                         false
                     }
                     FocusPollAction::IgnoreStale => {

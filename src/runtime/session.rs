@@ -221,7 +221,8 @@ impl LiveSession {
         );
         self.sync_border_overlays();
         self.tell_bars("workspace_updated");
-        self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+        let current_fg = self.controller.backend().foreground_hwnd();
+        self.set_last_foreground(current_fg);
         Ok(())
     }
 
@@ -1209,7 +1210,8 @@ impl LiveSession {
                 now_ns / 1_000_000,
             ));
         }
-        self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+        let current_fg = self.controller.backend().foreground_hwnd();
+        self.set_last_foreground(current_fg);
         self.check_floats(now_ns / 1_000_000);
         if matches!(command, ManagerCommand::TogglePause) && !self.controller.model().is_paused() {
             self.manage_new_windows(now_ns);
