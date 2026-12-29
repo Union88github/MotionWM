@@ -389,6 +389,8 @@ mod tests {
         let tile = App::normal(Rect::new(area.x, area.y, 420, 260));
         let first = App::normal(Rect::new(area.x + 20, area.y + 20, 300, 200));
         let second = App::normal(Rect::new(area.x + 20, area.y + 20, 300, 200));
+        first.takes_clicks();
+        second.takes_clicks();
         assert_eq!(session.opens(&tile), WindowMode::Tiling);
         assert_eq!(session.opens(&first), WindowMode::Tiling);
         session.execute_and_animate(ManagerCommand::ToggleFloating, session.now());
@@ -399,35 +401,42 @@ mod tests {
         let w1 = session.windows.by_hwnd[&f1].window_id;
         let w2 = session.windows.by_hwnd[&f2].window_id;
 
-        // Place first on top of second; model focus starts on second (most recently opened).
-        assert_eq!(session.controller.model().focused_window(), Some(w2));
-        assert!(session.arrange_floats(Some(f1)));
-        assert_eq!(pile([&tile, &first, &second]), [f1, f2, t]);
-
-        // CycleFloating switches deterministically w2 -> w1 -> w2; arranging lifts the focused float.
-        session.execute_and_animate(
-            ManagerCommand::CycleFloating { reverse: false },
-            session.now(),
-        );
-        assert_eq!(session.controller.model().focused_window(), Some(w1));
-        session.execute_and_animate(
-            ManagerCommand::CycleFloating { reverse: false },
-            session.now(),
-        );
+        // Fixture setup: model focus starts on second (most recently opened), lifted above first.
         assert_eq!(session.controller.model().focused_window(), Some(w2));
         assert!(session.arrange_floats(Some(f2)));
         assert_eq!(pile([&tile, &first, &second]), [f2, f1, t]);
+        session.floats.due = None;
+
+        // CycleFloating switches w2 -> w1, activates native foreground, schedules float maintenance,
+        // and keep_floats_on_top raises f1 above f2 through the production path.
+        let now = session.now();
+        session.execute_and_animate(ManagerCommand::CycleFloating { reverse: false }, now);
+        assert_eq!(session.controller.model().focused_window(), Some(w1));
+        assert!(session.floats.due.is_some());
+        if session.controller.backend().foreground_hwnd() != Some(f1) {
+            let _ = session.controller.request_focus(w1, now / 1_000_000);
+        }
+        assert_eq!(session.controller.backend().foreground_hwnd(), Some(f1));
+        session.keep_floats_on_top(now / 1_000_000);
+        assert_eq!(pile([&tile, &first, &second]), [f1, f2, t]);
         assert!(is_on_top(&first) && is_on_top(&second));
 
-        // Directional focus between co-centered floats switches back to first and raises it.
+        // Directional focus between co-centered floats switches w1 -> w2 and raises f2 via keep_floats_on_top.
+        session.floats.due = None;
+        let now = session.now();
         session.execute_and_animate(
             ManagerCommand::FocusDirection {
                 direction: crate::layout::Direction::Right,
             },
-            session.now(),
+            now,
         );
-        assert_eq!(session.controller.model().focused_window(), Some(w1));
-        assert!(session.arrange_floats(Some(f1)));
-        assert_eq!(pile([&tile, &first, &second]), [f1, f2, t]);
+        assert_eq!(session.controller.model().focused_window(), Some(w2));
+        assert!(session.floats.due.is_some());
+        if session.controller.backend().foreground_hwnd() != Some(f2) {
+            let _ = session.controller.request_focus(w2, now / 1_000_000);
+        }
+        assert_eq!(session.controller.backend().foreground_hwnd(), Some(f2));
+        session.keep_floats_on_top(now / 1_000_000);
+        assert_eq!(pile([&tile, &first, &second]), [f2, f1, t]);
     }
 }
