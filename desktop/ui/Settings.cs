@@ -102,6 +102,11 @@ namespace MotionWM.Desktop
             { "input.drag_with_win", "Hold Left Win and drag anywhere inside a window: left mouse button moves it, right button resizes it." },
             { "input.resize_step_percent", "Percentage of the display added or removed on each keyboard resize step (1\u201325%)." },
             { "input.floating_move_step_percent", "Percentage of the display moved on each keyboard move step for floating windows (1\u2013100%; 100 snaps to the edge)." },
+            { "input.tiled_resize_step", "Optional resize step for tiled windows, e.g. \"3%\", 2.5, or \"40px\". Leave blank to use Keyboard resize step (%)." },
+            { "input.floating_resize_step", "Optional resize step for floating windows, e.g. \"5%\" or \"80px\". Leave blank to fall back to tiled resize step." },
+            { "input.floating_move_step", "Optional keyboard move step for floating windows, e.g. \"5%\" or \"64px\". Leave blank to use Floating window move step (%)." },
+            { "input.tiled_resize_presets", "Optional comma-separated preset list for tiled windows, e.g. 33%, 50%, 66% or 600px, 960px, 1280px." },
+            { "input.floating_resize_presets", "Optional comma-separated preset list for floating windows, e.g. 40%, 60%, 80% or 640px, 960px, 1280px." },
             { "input.route_launcher_to_cursor_monitor", "Open your launcher on the display where the mouse pointer currently sits." },
             { "input.bare_win_message", "Registered Windows message sent on a bare Left Win tap when a compatible launcher (such as Wincast) is running." },
             { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." }
@@ -616,6 +621,11 @@ namespace MotionWM.Desktop
                     Toggle("input", "drag_with_win", "Hold Win and drag to move or resize windows", true);
                     Number("input", "resize_step_percent", "Keyboard resize step (%)", 1, 25, 2);
                     Number("input", "floating_move_step_percent", "Floating window move step (%)", 1, 100, 5);
+                    OptionalSizeAmount("input", "tiled_resize_step", "Tiled resize step (% or px)");
+                    OptionalSizeAmount("input", "floating_resize_step", "Floating resize step (% or px)");
+                    OptionalSizeAmount("input", "floating_move_step", "Floating move step (% or px)");
+                    OptionalSizeList("input", "tiled_resize_presets", "Tiled resize presets");
+                    OptionalSizeList("input", "floating_resize_presets", "Floating resize presets");
                     Toggle("input", "route_launcher_to_cursor_monitor", "Open launcher on pointer display", true);
                     var launcher = new TextBox { Name = "bare_win_message", Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
@@ -848,6 +858,52 @@ namespace MotionWM.Desktop
                 if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
             };
             Row(label, field, 50, TipFor(section, key));
+        }
+
+        void OptionalSizeAmount(string section, string key, string label)
+        {
+            var field = new TextBox { Name = key, Text = document.Get(section, key, "") };
+            field.TextChanged += delegate
+            {
+                string trimmed = field.Text.Trim();
+                if (trimmed.Length == 0) document.Remove(section, key);
+                else document.Set(section, key, FormatSizeToken(trimmed));
+                Changed();
+            };
+            Row(label, field, 205, TipFor(section, key));
+        }
+
+        void OptionalSizeList(string section, string key, string label)
+        {
+            string shown = string.Join(", ", document.GetSizeArray(section, key));
+            var field = new TextBox { Name = key, Text = shown };
+            field.TextChanged += delegate
+            {
+                var tokens = new List<string>();
+                foreach (string part in field.Text.Split(','))
+                {
+                    string item = part.Trim();
+                    if (item.Length == 0) continue;
+                    double number;
+                    if (double.TryParse(item, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out number))
+                        item += "%";
+                    tokens.Add(item);
+                }
+                if (tokens.Count == 0) document.RemoveArray(section, key);
+                else document.SetInlineStringArray(section, key, tokens);
+                Changed();
+            };
+            Row(label, field, 205, TipFor(section, key));
+        }
+
+        static string FormatSizeToken(string token)
+        {
+            double number;
+            if (double.TryParse(token, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out number))
+                return token;
+            return Document.Quote(token);
         }
 
         void OptionalToggle(string name, string label, bool initial, Action<bool> apply)

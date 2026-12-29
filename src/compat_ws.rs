@@ -41,9 +41,17 @@ pub enum CompatCommand {
         axis: ResizeAxis,
         delta_percent: i32,
     },
+    ResizePx {
+        axis: ResizeAxis,
+        delta_px: i32,
+    },
     ResizeStep {
         axis: ResizeAxis,
         grow: bool,
+    },
+    CycleSize {
+        axis: ResizeAxis,
+        reverse: bool,
     },
     ToggleFloating,
     ToggleFullscreen,
@@ -1432,11 +1440,42 @@ fn parse_resize_arg(axis: ResizeAxis, raw: &str) -> Option<CompatCommand> {
     match raw {
         "step" | "+step" => Some(CompatCommand::ResizeStep { axis, grow: true }),
         "-step" => Some(CompatCommand::ResizeStep { axis, grow: false }),
-        _ => parse_resize_pct(raw).map(|delta_percent| CompatCommand::Resize {
+        "next" => Some(CompatCommand::CycleSize {
             axis,
-            delta_percent,
+            reverse: false,
         }),
+        "previous" => Some(CompatCommand::CycleSize {
+            axis,
+            reverse: true,
+        }),
+        _ => {
+            if let Some(delta_px) = parse_resize_px(raw) {
+                Some(CompatCommand::ResizePx { axis, delta_px })
+            } else {
+                parse_resize_pct(raw).map(|delta_percent| CompatCommand::Resize {
+                    axis,
+                    delta_percent,
+                })
+            }
+        }
     }
+}
+
+fn parse_resize_px(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3 || !trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px") {
+        return None;
+    }
+    let num = &trimmed[..trimmed.len() - 2];
+    let digits = num
+        .strip_prefix('+')
+        .or_else(|| num.strip_prefix('-'))
+        .unwrap_or(num);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val: i32 = num.parse().ok()?;
+    (val != 0 && (-10_000..=10_000).contains(&val)).then_some(val)
 }
 
 fn parse_resize_pct(raw: &str) -> Option<i32> {
@@ -1584,5 +1623,64 @@ mod tests {
             workspaces["workspaces"]
         );
         assert_eq!(request(&mut ws, "query paused")["paused"], true);
+    }
+
+    #[test]
+    fn parse_resize_supports_step_pixels_percent_and_presets() {
+        assert_eq!(
+            parse_compat_command(&["resize", "--width", "step"]),
+            Some(CompatCommand::ResizeStep {
+                axis: ResizeAxis::Width,
+                grow: true,
+            })
+        );
+        assert_eq!(
+            parse_compat_command(&["resize", "--height", "-step"]),
+            Some(CompatCommand::ResizeStep {
+                axis: ResizeAxis::Height,
+                grow: false,
+            })
+        );
+        assert_eq!(
+            parse_compat_command(&["resize", "--width", "+100px"]),
+            Some(CompatCommand::ResizePx {
+                axis: ResizeAxis::Width,
+                delta_px: 100,
+            })
+        );
+        assert_eq!(
+            parse_compat_command(&["resize", "--height", "-80PX"]),
+            Some(CompatCommand::ResizePx {
+                axis: ResizeAxis::Height,
+                delta_px: -80,
+            })
+        );
+        assert_eq!(
+            parse_compat_command(&["resize", "--width", "next"]),
+            Some(CompatCommand::CycleSize {
+                axis: ResizeAxis::Width,
+                reverse: false,
+            })
+        );
+        assert_eq!(
+            parse_compat_command(&["resize", "--height", "previous"]),
+            Some(CompatCommand::CycleSize {
+                axis: ResizeAxis::Height,
+                reverse: true,
+            })
+        );
+        assert_eq!(
+            parse_compat_command(&["resize", "--width", "+5%"]),
+            Some(CompatCommand::Resize {
+                axis: ResizeAxis::Width,
+                delta_percent: 5,
+            })
+        );
+        for bad in ["0px", "-0px", "10.5px", "10001px", "px", "+px", "-px"] {
+            assert!(
+                parse_compat_command(&["resize", "--width", bad]).is_none(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

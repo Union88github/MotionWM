@@ -605,7 +605,7 @@ impl WorkspaceModel {
                 // to the next display. Setting 100% preserves exact single-step edge snapping.
                 let stays = !self.monitors[monitor].options.is_niri();
                 let moved = promote
-                    && if self.floating_move_step_percent >= 100 {
+                    && if self.size_config.floating_move_step.is_full_percent() {
                         self.float_to_edge(focused, direction)
                     } else {
                         self.step_float(focused, direction)
@@ -662,19 +662,20 @@ impl WorkspaceModel {
     /// Moves a floating window by one configured step toward `direction`, clamped to `usable_rect`.
     /// Returns whether the window moved.
     fn step_float(&mut self, window: WindowId, direction: Direction) -> bool {
-        let step_percent = self.floating_move_step_percent.clamp(1, 100);
+        let move_step = self.size_config.floating_move_step;
         let Some(managed) = self.windows.get_mut(&window) else {
             return false;
         };
         let WindowMode::Floating { rect, centered, .. } = &mut managed.mode else {
             return false;
         };
-        let usable = self.monitors[managed.monitor].usable_rect;
+        let mon = &self.monitors[managed.monitor];
+        let usable = mon.usable_rect;
         if usable.is_empty() {
             return false;
         }
-        let step =
-            |span: i32| ((i64::from(span) * i64::from(step_percent) + 50) / 100).max(1) as i32;
+        let dpi = mon.spec.dpi;
+        let step = |span: i32| move_step.to_px(span, dpi);
         let before = (rect.x, rect.y);
         match direction {
             Direction::Left => {

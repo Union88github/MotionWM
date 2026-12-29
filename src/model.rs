@@ -20,6 +20,7 @@ use strip::{ColumnWidth, StripOptions, View};
 pub use workspace::AutoLayout;
 use workspace::LayoutSource;
 
+use crate::config::{DEFAULT_FLOATING_RESIZE_PRESETS, DEFAULT_TILED_RESIZE_PRESETS, SizeAmount, SizeConfig};
 use crate::layout::dwindle::{
     DEFAULT_SPLIT_RATIO_BPS, DwindleTree, InsertionSide, MAX_SPLIT_RATIO_BPS, MIN_SPLIT_RATIO_BPS,
     directional_score, split_rect,
@@ -483,7 +484,7 @@ pub struct WorkspaceModel {
     /// Strips stay where they are, see [`Self::hold_views`].
     holds_views: bool,
     dragging_window: Option<WindowId>,
-    floating_move_step_percent: i32,
+    size_config: SizeConfig,
     generation: u64,
 }
 
@@ -535,7 +536,7 @@ impl WorkspaceModel {
             paused: false,
             holds_views: false,
             dragging_window: None,
-            floating_move_step_percent: DEFAULT_FLOATING_MOVE_STEP_PERCENT,
+            size_config: SizeConfig::default(),
             generation: 0,
         };
         model.settle_strips();
@@ -555,11 +556,23 @@ impl WorkspaceModel {
     }
 
     pub fn set_floating_move_step_percent(&mut self, percent: i32) {
-        self.floating_move_step_percent = percent.clamp(1, 100);
+        self.size_config.floating_move_step =
+            SizeAmount::Percent((percent.clamp(1, 100) as u16) * 100);
     }
 
     pub fn floating_move_step_percent(&self) -> i32 {
-        self.floating_move_step_percent
+        match self.size_config.floating_move_step {
+            SizeAmount::Percent(bps) => (i32::from(bps) + 50) / 100,
+            SizeAmount::Pixels(_) => DEFAULT_FLOATING_MOVE_STEP_PERCENT,
+        }
+    }
+
+    pub fn set_size_config(&mut self, size_config: SizeConfig) {
+        self.size_config = size_config;
+    }
+
+    pub fn size_config(&self) -> &SizeConfig {
+        &self.size_config
     }
 
     pub fn dragging_window(&self) -> Option<WindowId> {

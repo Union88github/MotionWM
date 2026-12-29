@@ -138,6 +138,15 @@ route_launcher_to_cursor_monitor = true
 resize_step_percent = 2
 # Percentage of the display usable area moved per keyboard step for floating windows (1..=100; 100 snaps to the edge).
 floating_move_step_percent = 5
+# Optional unified resize/move sizes accepting percentage ("5%", "33.33%", or 33) or
+# DPI-scaled logical pixels ("80px", "640px"). Unset values fall back to the fields above.
+# tiled_resize_step = "2%"        # or "40px"
+# floating_resize_step = "5%"     # or "80px" (falls back to tiled_resize_step)
+# floating_move_step = "5%"       # or "64px" (100% snaps to the display edge)
+# Optional preset lists cycled by `resize --width next|previous`, `resize --height next|previous`,
+# and Win+Alt+W / Win+Alt+Shift+W on both tiled and floating windows (1..=16 entries).
+# tiled_resize_presets = ["33%", "50%", "66%"]           # or ["600px", "960px", "1280px"]
+# floating_resize_presets = ["40%", "60%", "80%"]        # or ["640px", "960px", "1280px"]
 # Hold Left Win and drag from anywhere inside a window: the left mouse button moves it, the
 # right one resizes it.
 drag_with_win = true

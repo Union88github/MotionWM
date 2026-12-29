@@ -143,52 +143,150 @@ impl WorkspaceModel {
                 return Ok(());
             }
             Some(WindowMode::Floating { .. }) => {
-                return self.resize_floating(focused, axis, delta_percent);
+                let mon = &self.monitors[m_idx];
+                let usable_span = span_on_axis(mon.usable_rect, axis);
+                if usable_span <= 0 {
+                    return Ok(());
+                }
+                let mag =
+                    ((i64::from(usable_span) * i64::from(delta_percent.unsigned_abs()) + 50) / 100)
+                        .max(1) as i32;
+                let delta_px = if delta_percent > 0 { mag } else { -mag };
+                return self.resize_floating_px(focused, axis, delta_px);
             }
             _ => {}
         }
+        self.resize_tiled_bps(m_idx, ws_idx, focused, axis, delta_percent * 100)
+    }
 
+    /// Resizes the focused window (tiled or floating) by its configured step amount.
+    pub fn resize_step_focused(
+        &mut self,
+        axis: ResizeAxis,
+        grow: bool,
+    ) -> Result<(), ModelError> {
+        let m_idx = self.focused_monitor;
+        let ws_idx = self.monitors[m_idx].active_workspace;
+        let focused = self.monitors[m_idx].workspaces[ws_idx]
+            .focused_window
+            .ok_or(LayoutError::NoFocusedWindow)?;
+        let mon = &self.monitors[m_idx];
+        let dpi = mon.spec.dpi;
+        match self.windows.get(&focused).map(|w| w.mode) {
+            Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }) => Ok(()),
+            Some(WindowMode::Floating { .. }) => {
+                let usable_span = span_on_axis(mon.usable_rect, axis);
+                if usable_span <= 0 {
+                    return Ok(());
+                }
+                let step = self.size_config.floating_resize_step;
+                let mag = step.to_px(usable_span, dpi);
+                let delta_px = if grow { mag } else { -mag };
+                self.resize_floating_px(focused, axis, delta_px)
+            }
+            _ => {
+                let step = self.size_config.tiled_resize_step;
+                let reference_span = self.tiled_reference_span(m_idx, ws_idx, axis);
+                let mag_bps = step.to_bps(reference_span, dpi);
+                if mag_bps == 0 {
+                    return Ok(());
+                }
+                let delta_bps = if grow { mag_bps } else { -mag_bps };
+                self.resize_tiled_bps(m_idx, ws_idx, focused, axis, delta_bps)
+            }
+        }
+    }
+
+    /// Resizes the focused window (tiled or floating) by a DPI-scaled logical pixel delta.
+    pub fn resize_px_focused(
+        &mut self,
+        axis: ResizeAxis,
+        delta_px: i32,
+    ) -> Result<(), ModelError> {
+        if delta_px == 0 {
+            return Ok(());
+        }
+        let m_idx = self.focused_monitor;
+        let ws_idx = self.monitors[m_idx].active_workspace;
+        let focused = self.monitors[m_idx].workspaces[ws_idx]
+            .focused_window
+            .ok_or(LayoutError::NoFocusedWindow)?;
+        let mon = &self.monitors[m_idx];
+        let dpi = mon.spec.dpi;
+        let phys_mag = crate::layout::scale_logical_px(delta_px.unsigned_abs(), dpi).max(1);
+        let phys_delta = if delta_px > 0 { phys_mag } else { -phys_mag };
+        match self.windows.get(&focused).map(|w| w.mode) {
+            Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }) => Ok(()),
+            Some(WindowMode::Floating { .. }) => {
+                self.resize_floating_px(focused, axis, phys_delta)
+            }
+            _ => {
+                let reference_span = self.tiled_reference_span(m_idx, ws_idx, axis);
+                if reference_span <= 0 {
+                    return Ok(());
+                }
+                let mag_bps = ((i64::from(phys_mag) * 10_000 + i64::from(reference_span) / 2)
+                    / i64::from(reference_span))
+                .clamp(1, 10_000) as i32;
+                let delta_bps = if delta_px > 0 { mag_bps } else { -mag_bps };
+                self.resize_tiled_bps(m_idx, ws_idx, focused, axis, delta_bps)
+            }
+        }
+    }
+
+    /// Cycles the focused window (tiled or floating) to the next/previous size preset along `axis`.
+    pub fn cycle_size_focused(
+        &mut self,
+        axis: ResizeAxis,
+        reverse: bool,
+    ) -> Result<(), ModelError> {
+        let m_idx = self.focused_monitor;
+        let ws_idx = self.monitors[m_idx].active_workspace;
+        let focused = self.monitors[m_idx].workspaces[ws_idx]
+            .focused_window
+            .ok_or(LayoutError::NoFocusedWindow)?;
+        match self.windows.get(&focused).map(|w| w.mode) {
+            Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }) => Ok(()),
+            Some(WindowMode::Floating { .. }) => self.cycle_floating_size(focused, axis, reverse),
+            _ => self.cycle_tiled_size(m_idx, ws_idx, focused, axis, reverse),
+        }
+    }
+
+    fn tiled_reference_span(&self, m_idx: usize, ws_idx: usize, axis: ResizeAxis) -> i32 {
+        let mon = &self.monitors[m_idx];
+        let ws = &mon.workspaces[ws_idx];
+        let split = split_for_resize_axis(axis);
+        if ws.scrolls() && split == ws.axis() {
+            let (area, gap) = mon.slot_area(ws_idx);
+            let (from, to) = area.span(ws.axis());
+            (to - from + gap).max(0)
+        } else {
+            span_on_axis(mon.usable_rect, axis)
+        }
+    }
+
+    fn resize_tiled_bps(
+        &mut self,
+        m_idx: usize,
+        ws_idx: usize,
+        focused: WindowId,
+        axis: ResizeAxis,
+        delta_bps: i32,
+    ) -> Result<(), ModelError> {
+        if delta_bps == 0 {
+            return Ok(());
+        }
         let ws = &self.monitors[m_idx].workspaces[ws_idx];
         let Some(index) = ws.index_of(focused) else {
             return Ok(());
         };
-        let split = match axis {
-            ResizeAxis::Width => SplitAxis::Horizontal,
-            ResizeAxis::Height => SplitAxis::Vertical,
-        };
+        let split = split_for_resize_axis(axis);
         if ws.scrolls() && split == ws.axis() {
-            return self.resize_focused_column(focused, delta_percent);
+            return self.resize_focused_column_bps(focused, delta_bps);
         }
-        if ws.equal_tiles.len() < 2 {
+        let Some(target) = tiled_resize_target(ws, index, axis) else {
             return Ok(());
-        }
-        // Determine the affected weights before paying for the rollback snapshot.
-        enum ResizeTarget {
-            Dwindle,
-            MainRatio,
-            Weights(std::ops::Range<usize>),
-        }
-        let count = ws.equal_tiles.len();
-        let target = match ws.mode {
-            LayoutMode::Dwindle => ResizeTarget::Dwindle,
-            LayoutMode::EqualColumns | LayoutMode::Rows if split == ws.mode.axis() => {
-                ResizeTarget::Weights(0..count)
-            }
-            LayoutMode::Scrolling => ResizeTarget::Weights(ws.column_of(index)),
-            LayoutMode::Grid if axis == ResizeAxis::Width => {
-                let cols = grid_columns(count);
-                let start = index / cols * cols;
-                ResizeTarget::Weights(start..(start + cols).min(count))
-            }
-            LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Grid => return Ok(()),
-            _ if split == ws.mode.axis() => ResizeTarget::MainRatio,
-            _ => ResizeTarget::Weights(1..count),
         };
-        if let ResizeTarget::Weights(range) = &target
-            && (range.len() < 2 || !range.contains(&index))
-        {
-            return Ok(());
-        }
 
         // Snapshot weights/dwindle before applying so minimum-size refusal can roll back cleanly.
         let prev_ws = self.monitors[m_idx].workspaces[ws_idx].clone();
@@ -197,17 +295,17 @@ impl WorkspaceModel {
 
         let ws = &mut self.monitors[m_idx].workspaces[ws_idx];
         match target {
-            ResizeTarget::Dwindle => {
+            TiledResizeTarget::Dwindle => {
                 ws.dwindle.set_focus(focused)?;
-                ws.dwindle.resize(axis, delta_percent)?;
+                ws.dwindle.resize_bps(axis, delta_bps)?;
             }
-            ResizeTarget::Weights(range) => {
+            TiledResizeTarget::Weights(range) => {
                 let offset = index - range.start;
-                resize_weights(&mut ws.equal_tiles[range], offset, delta_percent);
+                resize_weights_bps(&mut ws.equal_tiles[range], offset, delta_bps);
             }
-            ResizeTarget::MainRatio => {
+            TiledResizeTarget::MainRatio => {
                 let sign = if index == 0 { 1 } else { -1 };
-                let delta = sign * i64::from(delta_percent) * 100;
+                let delta = sign * i64::from(delta_bps);
                 ws.main_ratio_bps = (i64::from(ws.main_ratio_bps) + delta).clamp(
                     i64::from(MIN_SPLIT_RATIO_BPS),
                     i64::from(MAX_SPLIT_RATIO_BPS),
@@ -215,7 +313,171 @@ impl WorkspaceModel {
             }
         }
 
-        // Enforce minimum-size constraints: roll back if any window falls below its min_size.
+        self.enforce_min_size_rollback(m_idx, ws_idx, prev_ws, &previous)
+    }
+
+    fn cycle_floating_size(
+        &mut self,
+        window: WindowId,
+        axis: ResizeAxis,
+        reverse: bool,
+    ) -> Result<(), ModelError> {
+        let Some(managed) = self.windows.get(&window) else {
+            return Ok(());
+        };
+        let monitor = managed.monitor;
+        let min_size = managed.min_size;
+        let WindowMode::Floating { rect, .. } = managed.mode else {
+            return Ok(());
+        };
+        let mon = &self.monitors[monitor];
+        let usable = mon.usable_rect;
+        if usable.is_empty() {
+            return Ok(());
+        }
+        let dpi = mon.spec.dpi;
+        let (cur, usable_span, app_min, floor) = floating_axis_metrics(rect, usable, min_size, dpi, axis);
+        let min_span = app_min.max(floor).min(usable_span).max(1);
+        let max_span = usable_span.max(1);
+        let presets = self
+            .size_config
+            .floating_resize_presets
+            .as_deref()
+            .unwrap_or(&DEFAULT_FLOATING_RESIZE_PRESETS);
+        let resolved: Vec<i32> = presets
+            .iter()
+            .map(|p| p.to_px(usable_span, dpi).clamp(min_span, max_span))
+            .collect();
+        let tolerance = (usable_span / 200).max(4);
+        let Some(target) = next_preset_value(cur, &resolved, reverse, tolerance) else {
+            return Ok(());
+        };
+        self.set_floating_span(window, axis, target, max_span)
+    }
+
+    fn cycle_tiled_size(
+        &mut self,
+        m_idx: usize,
+        ws_idx: usize,
+        focused: WindowId,
+        axis: ResizeAxis,
+        reverse: bool,
+    ) -> Result<(), ModelError> {
+        let mon = &self.monitors[m_idx];
+        let dpi = mon.spec.dpi;
+        let ws = &mon.workspaces[ws_idx];
+        let Some(index) = ws.index_of(focused) else {
+            return Ok(());
+        };
+        let split = split_for_resize_axis(axis);
+        let reference_span = self.tiled_reference_span(m_idx, ws_idx, axis);
+        let resolve_bps = |list: &[SizeAmount], min_bps: i32, max_bps: i32| -> Vec<i32> {
+            list.iter()
+                .map(|p| p.to_bps(reference_span, dpi).clamp(min_bps, max_bps))
+                .collect()
+        };
+
+        if ws.scrolls() && split == ws.axis() {
+            let presets: Vec<i32> = match self.size_config.tiled_resize_presets.as_deref() {
+                Some(list) => resolve_bps(list, 1_000, 10_000),
+                None => mon.options.widths().into_iter().map(i32::from).collect(),
+            };
+            let prev_ws = self.monitors[m_idx].workspaces[ws_idx].clone();
+            let mut previous = Vec::new();
+            self.monitors[m_idx].emit(&self.windows, m_idx, ws_idx, &mut previous);
+            let widths_u16: Vec<u16> = {
+                let mut sorted = presets;
+                sorted.sort_unstable();
+                sorted.dedup();
+                sorted.into_iter().map(|v| v as u16).collect()
+            };
+            let ws = &mut self.monitors[m_idx].workspaces[ws_idx];
+            ws.cycle_column_width(&widths_u16, reverse);
+            return self.enforce_min_size_rollback(m_idx, ws_idx, prev_ws, &previous);
+        }
+
+        let Some(target) = tiled_resize_target(ws, index, axis) else {
+            return Ok(());
+        };
+        let presets = self
+            .size_config
+            .tiled_resize_presets
+            .as_deref()
+            .unwrap_or(&DEFAULT_TILED_RESIZE_PRESETS);
+
+        let prev_ws = self.monitors[m_idx].workspaces[ws_idx].clone();
+        let mut previous = Vec::new();
+        self.monitors[m_idx].emit(&self.windows, m_idx, ws_idx, &mut previous);
+
+        let ws = &mut self.monitors[m_idx].workspaces[ws_idx];
+        match target {
+            TiledResizeTarget::Dwindle => {
+                let Some(current) = ws.dwindle.ancestor_share_bps(focused, axis) else {
+                    return Ok(());
+                };
+                let resolved = resolve_bps(
+                    presets,
+                    i32::from(MIN_SPLIT_RATIO_BPS),
+                    i32::from(MAX_SPLIT_RATIO_BPS),
+                );
+                let Some(next) = next_preset_value(i32::from(current), &resolved, reverse, 50)
+                else {
+                    return Ok(());
+                };
+                ws.dwindle.set_focus(focused)?;
+                ws.dwindle.resize_bps(axis, next - i32::from(current))?;
+            }
+            TiledResizeTarget::MainRatio => {
+                let current = if index == 0 {
+                    ws.main_ratio_bps
+                } else {
+                    10_000u16.saturating_sub(ws.main_ratio_bps)
+                };
+                let resolved = resolve_bps(
+                    presets,
+                    i32::from(MIN_SPLIT_RATIO_BPS),
+                    i32::from(MAX_SPLIT_RATIO_BPS),
+                );
+                let Some(next) = next_preset_value(i32::from(current), &resolved, reverse, 50)
+                else {
+                    return Ok(());
+                };
+                let ratio = if index == 0 { next } else { 10_000 - next };
+                ws.main_ratio_bps =
+                    ratio.clamp(i32::from(MIN_SPLIT_RATIO_BPS), i32::from(MAX_SPLIT_RATIO_BPS))
+                        as u16;
+            }
+            TiledResizeTarget::Weights(range) => {
+                let offset = index - range.start;
+                let tiles = &mut ws.equal_tiles[range];
+                let total: i64 = tiles.iter().map(|t| i64::from(t.weight)).sum();
+                if total <= 0 {
+                    return Ok(());
+                }
+                let min_weight = i64::from(MIN_TILE_WEIGHT);
+                let siblings = (tiles.len() - 1) as i64;
+                let min_bps = ((min_weight * 10_000 + total - 1) / total) as i32;
+                let max_bps = (((total - siblings * min_weight) * 10_000) / total) as i32;
+                let current = ((i64::from(tiles[offset].weight) * 10_000 + total / 2) / total)
+                    as i32;
+                let resolved = resolve_bps(presets, min_bps.min(max_bps), max_bps.max(min_bps));
+                let Some(next) = next_preset_value(current, &resolved, reverse, 50) else {
+                    return Ok(());
+                };
+                set_weight_share_bps(tiles, offset, next);
+            }
+        }
+
+        self.enforce_min_size_rollback(m_idx, ws_idx, prev_ws, &previous)
+    }
+
+    fn enforce_min_size_rollback(
+        &mut self,
+        m_idx: usize,
+        ws_idx: usize,
+        prev_ws: AuthoritativeWorkspace,
+        previous: &[TilePlacement],
+    ) -> Result<(), ModelError> {
         let mut requested = Vec::new();
         self.monitors[m_idx].emit(&self.windows, m_idx, ws_idx, &mut requested);
         let fitted = self.fitted_slots(m_idx);
@@ -248,20 +510,23 @@ impl WorkspaceModel {
         Ok(())
     }
 
-    /// Resizes a floating window around its center by `delta_percent` of the display usable span,
+    /// Resizes a floating window around its center by `delta_px` physical pixels,
     /// clamping to minimum/maximum dimensions and keeping the window inside the display work area.
-    fn resize_floating(
+    fn resize_floating_px(
         &mut self,
         window: WindowId,
         axis: ResizeAxis,
-        delta_percent: i32,
+        delta_px: i32,
     ) -> Result<(), ModelError> {
-        let Some(managed) = self.windows.get_mut(&window) else {
+        if delta_px == 0 {
+            return Ok(());
+        }
+        let Some(managed) = self.windows.get(&window) else {
             return Ok(());
         };
         let monitor = managed.monitor;
         let min_size = managed.min_size;
-        let WindowMode::Floating { rect, centered, .. } = &mut managed.mode else {
+        let WindowMode::Floating { rect, .. } = managed.mode else {
             return Ok(());
         };
         let mon = &self.monitors[monitor];
@@ -270,33 +535,38 @@ impl WorkspaceModel {
             return Ok(());
         }
         let dpi = mon.spec.dpi;
-        let (pos, cur, usable_start, usable_span, app_min, floor) = match axis {
-            ResizeAxis::Width => (
-                rect.x,
-                rect.width,
-                usable.x,
-                usable.width,
-                min_size.map_or(0, |(w, _)| w),
-                crate::layout::scale_logical_px(120, dpi).max(1),
-            ),
-            ResizeAxis::Height => (
-                rect.y,
-                rect.height,
-                usable.y,
-                usable.height,
-                min_size.map_or(0, |(_, h)| h),
-                crate::layout::scale_logical_px(80, dpi).max(1),
-            ),
-        };
+        let (cur, usable_span, app_min, floor) = floating_axis_metrics(rect, usable, min_size, dpi, axis);
         let max_span = usable_span.max(cur);
-        let mag =
-            ((i64::from(usable_span) * i64::from(delta_percent.unsigned_abs()) + 50) / 100).max(1);
-        let next = if delta_percent > 0 {
+        let next = if delta_px > 0 {
             let grow_min = app_min.min(max_span).max(1);
-            (i64::from(cur) + mag).clamp(i64::from(grow_min), i64::from(max_span)) as i32
+            (i64::from(cur) + i64::from(delta_px)).clamp(i64::from(grow_min), i64::from(max_span))
+                as i32
         } else {
             let min_span = app_min.max(floor).min(cur).max(1);
-            (i64::from(cur) - mag).clamp(i64::from(min_span), i64::from(max_span)) as i32
+            (i64::from(cur) + i64::from(delta_px)).clamp(i64::from(min_span), i64::from(max_span))
+                as i32
+        };
+        self.set_floating_span(window, axis, next, max_span)
+    }
+
+    fn set_floating_span(
+        &mut self,
+        window: WindowId,
+        axis: ResizeAxis,
+        next: i32,
+        _max_span: i32,
+    ) -> Result<(), ModelError> {
+        let Some(managed) = self.windows.get_mut(&window) else {
+            return Ok(());
+        };
+        let monitor = managed.monitor;
+        let WindowMode::Floating { rect, centered, .. } = &mut managed.mode else {
+            return Ok(());
+        };
+        let usable = self.monitors[monitor].usable_rect;
+        let (pos, cur, usable_start, usable_span) = match axis {
+            ResizeAxis::Width => (rect.x, rect.width, usable.x, usable.width),
+            ResizeAxis::Height => (rect.y, rect.height, usable.y, usable.height),
         };
         if next == cur {
             return Ok(());
@@ -320,11 +590,11 @@ impl WorkspaceModel {
         Ok(())
     }
 
-    /// Gives the focused column of a strip another width.
-    fn resize_focused_column(
+    /// Gives the focused column of a strip another width in basis points.
+    fn resize_focused_column_bps(
         &mut self,
         focused: WindowId,
-        delta_percent: i32,
+        delta_bps: i32,
     ) -> Result<(), ModelError> {
         let mon = &mut self.monitors[self.focused_monitor];
         let i = mon.active_workspace;
@@ -332,7 +602,7 @@ impl WorkspaceModel {
         let ws = &mut mon.workspaces[i];
         let (from, to) = area.span(ws.axis());
         let previous = ws.clone();
-        if ws.resize_column(&self.windows, (to - from, gap), delta_percent * 100) {
+        if ws.resize_column(&self.windows, (to - from, gap), delta_bps) {
             return Ok(());
         }
         *ws = previous;
@@ -486,7 +756,110 @@ pub(super) fn grid_columns(count: usize) -> usize {
     root + usize::from(root * root < count)
 }
 
-fn resize_weights(tiles: &mut [EqualTile], focused: usize, delta_percent: i32) {
+enum TiledResizeTarget {
+    Dwindle,
+    MainRatio,
+    Weights(std::ops::Range<usize>),
+}
+
+const fn split_for_resize_axis(axis: ResizeAxis) -> SplitAxis {
+    match axis {
+        ResizeAxis::Width => SplitAxis::Horizontal,
+        ResizeAxis::Height => SplitAxis::Vertical,
+    }
+}
+
+const fn span_on_axis(rect: Rect, axis: ResizeAxis) -> i32 {
+    match axis {
+        ResizeAxis::Width => rect.width,
+        ResizeAxis::Height => rect.height,
+    }
+}
+
+fn floating_axis_metrics(
+    rect: Rect,
+    usable: Rect,
+    min_size: Option<(i32, i32)>,
+    dpi: u32,
+    axis: ResizeAxis,
+) -> (i32, i32, i32, i32) {
+    match axis {
+        ResizeAxis::Width => (
+            rect.width,
+            usable.width,
+            min_size.map_or(0, |(w, _)| w),
+            crate::layout::scale_logical_px(120, dpi).max(1),
+        ),
+        ResizeAxis::Height => (
+            rect.height,
+            usable.height,
+            min_size.map_or(0, |(_, h)| h),
+            crate::layout::scale_logical_px(80, dpi).max(1),
+        ),
+    }
+}
+
+fn tiled_resize_target(
+    ws: &AuthoritativeWorkspace,
+    index: usize,
+    axis: ResizeAxis,
+) -> Option<TiledResizeTarget> {
+    if ws.equal_tiles.len() < 2 {
+        return None;
+    }
+    let split = split_for_resize_axis(axis);
+    let count = ws.equal_tiles.len();
+    let target = match ws.mode {
+        LayoutMode::Dwindle => TiledResizeTarget::Dwindle,
+        LayoutMode::EqualColumns | LayoutMode::Rows if split == ws.mode.axis() => {
+            TiledResizeTarget::Weights(0..count)
+        }
+        LayoutMode::Scrolling => TiledResizeTarget::Weights(ws.column_of(index)),
+        LayoutMode::Grid if axis == ResizeAxis::Width => {
+            let cols = grid_columns(count);
+            let start = index / cols * cols;
+            TiledResizeTarget::Weights(start..(start + cols).min(count))
+        }
+        LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Grid => return None,
+        _ if split == ws.mode.axis() => TiledResizeTarget::MainRatio,
+        _ => TiledResizeTarget::Weights(1..count),
+    };
+    if let TiledResizeTarget::Weights(range) = &target
+        && (range.len() < 2 || !range.contains(&index))
+    {
+        return None;
+    }
+    Some(target)
+}
+
+fn next_preset_value(current: i32, presets: &[i32], reverse: bool, tolerance: i32) -> Option<i32> {
+    if presets.is_empty() {
+        return None;
+    }
+    let mut sorted = presets.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.len() == 1 {
+        let only = sorted[0];
+        return (only.abs_diff(current) > tolerance.unsigned_abs()).then_some(only);
+    }
+    if reverse {
+        sorted
+            .iter()
+            .rev()
+            .find(|&&v| v + tolerance < current)
+            .or_else(|| sorted.last())
+            .copied()
+    } else {
+        sorted
+            .iter()
+            .find(|&&v| v > current + tolerance)
+            .or_else(|| sorted.first())
+            .copied()
+    }
+}
+
+fn resize_weights_bps(tiles: &mut [EqualTile], focused: usize, delta_bps: i32) {
     if tiles.len() < 2 {
         return;
     }
@@ -495,7 +868,32 @@ fn resize_weights(tiles: &mut [EqualTile], focused: usize, delta_percent: i32) {
     let siblings = (tiles.len() - 1) as i64;
     let current = i64::from(tiles[focused].weight);
     let desired =
-        (current + total * i64::from(delta_percent) / 100).clamp(min, total - siblings * min);
+        (current + total * i64::from(delta_bps) / 10_000).clamp(min, total - siblings * min);
+    apply_focused_weight(tiles, focused, total, current, desired, min, siblings);
+}
+
+fn set_weight_share_bps(tiles: &mut [EqualTile], focused: usize, target_bps: i32) {
+    if tiles.len() < 2 {
+        return;
+    }
+    let total: i64 = tiles.iter().map(|t| i64::from(t.weight)).sum();
+    let min = i64::from(MIN_TILE_WEIGHT);
+    let siblings = (tiles.len() - 1) as i64;
+    let current = i64::from(tiles[focused].weight);
+    let desired =
+        ((total * i64::from(target_bps) + 5_000) / 10_000).clamp(min, total - siblings * min);
+    apply_focused_weight(tiles, focused, total, current, desired, min, siblings);
+}
+
+fn apply_focused_weight(
+    tiles: &mut [EqualTile],
+    focused: usize,
+    total: i64,
+    current: i64,
+    desired: i64,
+    min: i64,
+    siblings: i64,
+) {
     tiles[focused].weight = desired as u32;
     let mut remaining = current - desired;
     let mut available = if remaining < 0 {

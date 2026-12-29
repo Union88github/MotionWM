@@ -718,6 +718,15 @@ impl AuthoritativeWorkspace {
         })
     }
 
+    pub(super) fn cycle_column_width(&mut self, widths: &[u16], reverse: bool) {
+        let change = if reverse {
+            ColumnChange::PreviousWidth
+        } else {
+            ColumnChange::NextWidth
+        };
+        self.change_column(change, widths);
+    }
+
     fn change_column(&mut self, change: ColumnChange, widths: &[u16]) {
         let Some(index) = self.focused_tile() else {
             return;
@@ -974,8 +983,47 @@ impl WorkspaceModel {
         strip.is_some_and(|ws| ws.move_on_strip(direction))
     }
 
-    /// Changes the width or the place of the focused column.
+    /// Changes the width or the place of the focused column. When cycling width, also works on
+    /// floating windows (using `floating_resize_presets`) and non-scrolling tiled windows (when
+    /// `tiled_resize_presets` is configured).
     pub fn change_column(&mut self, change: ColumnChange) {
+        if matches!(
+            change,
+            ColumnChange::NextWidth | ColumnChange::PreviousWidth
+        ) {
+            let reverse = change == ColumnChange::PreviousWidth;
+            let mon = &self.monitors[self.focused_monitor];
+            let ws_idx = mon.active_workspace;
+            let ws = &mon.workspaces[ws_idx];
+            let focused_is_floating = ws
+                .focused_window
+                .and_then(|id| self.windows.get(&id))
+                .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }));
+            if focused_is_floating
+                || (!ws.scrolls() && self.size_config.tiled_resize_presets.is_some())
+            {
+                let _ = self.cycle_size_focused(ResizeAxis::Width, reverse);
+                return;
+            }
+            if ws.scrolls()
+                && let Some(list) = self.size_config.tiled_resize_presets.as_deref()
+            {
+                let (area, gap) = mon.slot_area(ws_idx);
+                let (from, to) = area.span(ws.axis());
+                let span = (to - from + gap).max(0);
+                let dpi = mon.spec.dpi;
+                let mut widths: Vec<u16> = list
+                    .iter()
+                    .map(|p| p.to_bps(span, dpi).clamp(i32::from(NARROWEST), i32::from(WHOLE)) as u16)
+                    .collect();
+                widths.sort_unstable();
+                widths.dedup();
+                if let Some(ws) = self.focused_strip() {
+                    ws.change_column(change, &widths);
+                }
+                return;
+            }
+        }
         let widths = self.monitors[self.focused_monitor].options.widths();
         if let Some(ws) = self.focused_strip() {
             ws.change_column(change, &widths);

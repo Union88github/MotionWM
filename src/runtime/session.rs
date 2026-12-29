@@ -1126,7 +1126,11 @@ impl LiveSession {
         }
         let resizes = matches!(
             command,
-            ManagerCommand::Resize { .. } | ManagerCommand::DragEdges { .. }
+            ManagerCommand::Resize { .. }
+                | ManagerCommand::ResizeStep { .. }
+                | ManagerCommand::ResizePx { .. }
+                | ManagerCommand::CycleSize { .. }
+                | ManagerCommand::DragEdges { .. }
         );
         if resizes {
             // A key that stays down brings sizes faster than apps can paint them.

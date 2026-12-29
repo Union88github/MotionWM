@@ -662,6 +662,9 @@ pub(super) fn command_start_ns(command: ManagerCommand, loop_ns: u64, origin: In
         command,
         ManagerCommand::SwitchWorkspace { .. }
             | ManagerCommand::Resize { .. }
+            | ManagerCommand::ResizeStep { .. }
+            | ManagerCommand::ResizePx { .. }
+            | ManagerCommand::CycleSize { .. }
             | ManagerCommand::DragEdges { .. }
             | ManagerCommand::MoveDirection { .. }
             | ManagerCommand::MoveToSlot { .. }
@@ -1003,12 +1006,14 @@ impl LiveSession {
                     axis,
                     delta_percent,
                 },
+                CompatCommand::ResizePx { axis, delta_px } => {
+                    ManagerCommand::ResizePx { axis, delta_px }
+                }
                 CompatCommand::ResizeStep { axis, grow } => {
-                    let step = self.config.input.resize_step_percent;
-                    ManagerCommand::Resize {
-                        axis,
-                        delta_percent: if grow { step } else { -step },
-                    }
+                    ManagerCommand::ResizeStep { axis, grow }
+                }
+                CompatCommand::CycleSize { axis, reverse } => {
+                    ManagerCommand::CycleSize { axis, reverse }
                 }
                 CompatCommand::ToggleTilingDirection => ManagerCommand::ToggleSplitAxis,
                 CompatCommand::ToggleFloating => ManagerCommand::ToggleFloating,

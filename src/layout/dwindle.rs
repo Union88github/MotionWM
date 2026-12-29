@@ -202,6 +202,43 @@ impl DwindleNode {
         }
     }
 
+    /// Returns the focused child's proportion in basis points on its deepest ancestor split
+    /// matching `target_axis`.
+    fn ancestor_share_bps(&self, window: WindowId, target_axis: SplitAxis) -> Option<u16> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Split {
+                axis,
+                ratio_bps,
+                first,
+                second,
+            } => {
+                let in_first = first.contains(window);
+                let in_second = !in_first && second.contains(window);
+                if !in_first && !in_second {
+                    return None;
+                }
+                let deeper = if in_first {
+                    first.ancestor_share_bps(window, target_axis)
+                } else {
+                    second.ancestor_share_bps(window, target_axis)
+                };
+                if deeper.is_some() {
+                    return deeper;
+                }
+                if *axis == target_axis {
+                    Some(if in_first {
+                        *ratio_bps
+                    } else {
+                        10_000u16.saturating_sub(*ratio_bps)
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Finds the deepest ancestor split matching `target_axis` that contains `window`
     /// and adjusts its split ratio so `window`'s side grows by `delta_bps`.
     fn resize_ancestor(
@@ -507,7 +544,19 @@ impl DwindleTree {
         Ok(())
     }
 
+    pub fn ancestor_share_bps(&self, window: WindowId, axis: ResizeAxis) -> Option<u16> {
+        let target_axis = match axis {
+            ResizeAxis::Width => SplitAxis::Horizontal,
+            ResizeAxis::Height => SplitAxis::Vertical,
+        };
+        self.root.as_ref()?.ancestor_share_bps(window, target_axis)
+    }
+
     pub fn resize(&mut self, axis: ResizeAxis, delta_percent: i32) -> Result<(), LayoutError> {
+        self.resize_bps(axis, delta_percent * 100)
+    }
+
+    pub fn resize_bps(&mut self, axis: ResizeAxis, delta_bps: i32) -> Result<(), LayoutError> {
         let Some(focused) = self.focused else {
             return Err(LayoutError::NoFocusedWindow);
         };
@@ -516,7 +565,7 @@ impl DwindleTree {
             ResizeAxis::Height => SplitAxis::Vertical,
         };
         if let Some(root) = self.root.as_mut() {
-            root.resize_ancestor(focused, target_axis, delta_percent * 100);
+            root.resize_ancestor(focused, target_axis, delta_bps);
         }
         Ok(())
     }

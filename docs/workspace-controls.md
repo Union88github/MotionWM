@@ -138,8 +138,9 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | `stack --direction left`, `cycle-stack next`, `cycle-stack previous`, `unstack` | Manage a group |
 | `preselect up`, `preselect cancel` | Choose or cancel the next split |
 | `layout grid`, `layout next`, `layout previous`, `layout auto` | Select a layout or resume automatic selection |
-| `resize --width 5`, `resize --height -5`, `resize --height step` | Adjust tiled or floating window size in percentage points or by `resize_step_percent` |
-| `column --width next`, `column --width 40%`, `column --fill`, `column --center` | Change a [scrolling column](scrolling.md) |
+| `resize --width 5`, `resize --height -5`, `resize --height step`, `resize --width +100px` | Adjust tiled or floating window size in percentage points, DPI-scaled logical pixels, or by `tiled_resize_step` / `floating_resize_step` (fallback `resize_step_percent`) |
+| `resize --width next`, `resize --width previous`, `resize --height next`, `resize --height previous` | Cycle tiled or floating window size through `tiled_resize_presets` / `floating_resize_presets` |
+| `column --width next`, `column --width 40%`, `column --fill`, `column --center` | Change a [scrolling column](scrolling.md); `next`/`previous` also cycle floating widths and non-scrolling tiled presets when configured |
 | `toggle-overview` | [See all workspaces](#see-all-workspaces), or go back |
 
 Directions accept left, right, up and down. Bindings also support `toggle-floating`, `toggle-fullscreen`, `toggle-minimized`, `toggle-tiling-direction`, `close`, `wm-toggle-pause`, `wm-redraw` and `wm-reload-config`. The bar accepts `save-layout`, `load-layout`, `move-workspace --monitor 0` and `focus --window win-7`. Window IDs are session-local.
