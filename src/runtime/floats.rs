@@ -399,21 +399,21 @@ mod tests {
         let w1 = session.windows.by_hwnd[&f1].window_id;
         let w2 = session.windows.by_hwnd[&f2].window_id;
 
-        // Place first on top of second.
+        // Place first on top of second; model focus starts on second (most recently opened).
+        assert_eq!(session.controller.model().focused_window(), Some(w2));
         assert!(session.arrange_floats(Some(f1)));
         assert_eq!(pile([&tile, &first, &second]), [f1, f2, t]);
 
-        // CycleFloating switches model focus to second; arranging floats lifts second above first.
+        // CycleFloating switches deterministically w2 -> w1 -> w2; arranging lifts the focused float.
         session.execute_and_animate(
             ManagerCommand::CycleFloating { reverse: false },
             session.now(),
         );
-        if session.controller.model().focused_window() == Some(w1) {
-            session.execute_and_animate(
-                ManagerCommand::CycleFloating { reverse: false },
-                session.now(),
-            );
-        }
+        assert_eq!(session.controller.model().focused_window(), Some(w1));
+        session.execute_and_animate(
+            ManagerCommand::CycleFloating { reverse: false },
+            session.now(),
+        );
         assert_eq!(session.controller.model().focused_window(), Some(w2));
         assert!(session.arrange_floats(Some(f2)));
         assert_eq!(pile([&tile, &first, &second]), [f2, f1, t]);

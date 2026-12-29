@@ -420,10 +420,23 @@ impl WorkspaceModel {
             return None;
         }
         let focused = ws.focused_window?;
-        if !ws.is_focusable_floating(&self.windows, focused) {
+        if !ws.is_focusable_floating(&self.windows, focused)
+            || !self
+                .windows
+                .get(&focused)
+                .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }))
+        {
             return None;
         }
-        let floats = ws.focusable_floats(&self.windows);
+        let floats: Vec<WindowId> = ws
+            .focusable_floats(&self.windows)
+            .into_iter()
+            .filter(|id| {
+                self.windows
+                    .get(id)
+                    .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }))
+            })
+            .collect();
         if floats.len() < 2 {
             return None;
         }
@@ -455,6 +468,9 @@ impl WorkspaceModel {
             .filter(|&id| id != focused)
             .filter_map(|id| {
                 let rect = rect_of(id)?;
+                if !rect.overlaps(cur_rect) {
+                    return None;
+                }
                 let dx = rect.center_x_2x() - cur_cx;
                 let dy = rect.center_y_2x() - cur_cy;
                 let (primary, cross) = match direction {

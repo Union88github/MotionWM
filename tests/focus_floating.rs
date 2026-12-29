@@ -657,3 +657,41 @@ fn compat_commands_and_bindings_parse_floating_cycle() {
         InputAction::Command(ManagerCommand::CycleFloating { reverse: false })
     );
 }
+
+#[test]
+fn directional_focus_requires_actual_overlap_and_ignores_native_fullscreen_floats() {
+    use motionwm::layout::Direction;
+
+    // Vertically separated floats overlapping in X only: pressing Right must NOT pick the float below.
+    let mut m = model(STYLES[0].1);
+    float_at(&mut m, 10, Rect::new(100, 100, 300, 200));
+    float_at(&mut m, 11, Rect::new(200, 500, 300, 200));
+    focus(&mut m, 10);
+    assert_eq!(
+        focus_dir(&mut m, Direction::Right),
+        (Some(WindowId(10)), Some(WindowId(10)))
+    );
+    assert_eq!(
+        focus_dir(&mut m, Direction::Down),
+        (Some(WindowId(10)), Some(WindowId(11)))
+    );
+
+    // A native-fullscreen float must not jump to a hidden sibling float via directional focus.
+    let mut fs = model(STYLES[0].1);
+    float_at(&mut fs, 10, Rect::new(100, 100, 300, 200));
+    float_at(&mut fs, 11, Rect::new(50, 50, 250, 180));
+    focus(&mut fs, 10);
+    fs.set_native_fullscreen(WindowId(10), true).unwrap();
+    for dir in [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        assert_eq!(
+            focus_dir(&mut fs, dir),
+            (Some(WindowId(10)), Some(WindowId(10))),
+            "native fullscreen float should ignore directional focus {dir:?}"
+        );
+    }
+}
