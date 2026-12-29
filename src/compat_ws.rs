@@ -1463,7 +1463,8 @@ fn parse_resize_arg(axis: ResizeAxis, raw: &str) -> Option<CompatCommand> {
 
 fn parse_resize_px(raw: &str) -> Option<i32> {
     let trimmed = raw.trim();
-    if trimmed.len() < 3 || !trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px") {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3 || !bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"px") {
         return None;
     }
     let num = &trimmed[..trimmed.len() - 2];
@@ -1676,7 +1677,9 @@ mod tests {
                 delta_percent: 5,
             })
         );
-        for bad in ["0px", "-0px", "10.5px", "10001px", "px", "+px", "-px"] {
+        for bad in [
+            "0px", "-0px", "10.5px", "10001px", "px", "+px", "-px", "€", "1€", "3％",
+        ] {
             assert!(
                 parse_compat_command(&["resize", "--width", bad]).is_none(),
                 "expected {bad:?} to be rejected"

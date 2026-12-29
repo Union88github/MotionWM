@@ -202,6 +202,50 @@ impl DwindleNode {
         }
     }
 
+    /// Returns the pixel span (minus `inner_gap`) of the deepest ancestor split matching
+    /// `target_axis` that contains `window`.
+    fn ancestor_span(
+        &self,
+        area: Rect,
+        inner_gap: i32,
+        window: WindowId,
+        target_axis: SplitAxis,
+    ) -> Option<i32> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Split {
+                axis,
+                ratio_bps,
+                first,
+                second,
+            } => {
+                let in_first = first.contains(window);
+                let in_second = !in_first && second.contains(window);
+                if !in_first && !in_second {
+                    return None;
+                }
+                let (first_rect, second_rect) = split_rect(area, *axis, *ratio_bps, inner_gap);
+                let deeper = if in_first {
+                    first.ancestor_span(first_rect, inner_gap, window, target_axis)
+                } else {
+                    second.ancestor_span(second_rect, inner_gap, window, target_axis)
+                };
+                if deeper.is_some() {
+                    return deeper;
+                }
+                if *axis == target_axis {
+                    let span = match target_axis {
+                        SplitAxis::Horizontal => area.width,
+                        SplitAxis::Vertical => area.height,
+                    };
+                    Some((span - inner_gap).max(1))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Returns the focused child's proportion in basis points on its deepest ancestor split
     /// matching `target_axis`.
     fn ancestor_share_bps(&self, window: WindowId, target_axis: SplitAxis) -> Option<u16> {
@@ -550,6 +594,22 @@ impl DwindleTree {
             ResizeAxis::Height => SplitAxis::Vertical,
         };
         self.root.as_ref()?.ancestor_share_bps(window, target_axis)
+    }
+
+    pub fn ancestor_span(
+        &self,
+        area: Rect,
+        inner_gap: i32,
+        window: WindowId,
+        axis: ResizeAxis,
+    ) -> Option<i32> {
+        let target_axis = match axis {
+            ResizeAxis::Width => SplitAxis::Horizontal,
+            ResizeAxis::Height => SplitAxis::Vertical,
+        };
+        self.root
+            .as_ref()?
+            .ancestor_span(area, inner_gap, window, target_axis)
     }
 
     pub fn resize(&mut self, axis: ResizeAxis, delta_percent: i32) -> Result<(), LayoutError> {

@@ -999,32 +999,16 @@ impl WorkspaceModel {
                 .focused_window
                 .and_then(|id| self.windows.get(&id))
                 .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }));
-            if focused_is_floating
-                || (!ws.scrolls() && self.size_config.tiled_resize_presets.is_some())
-            {
-                let _ = self.cycle_size_focused(ResizeAxis::Width, reverse);
-                return;
-            }
-            if ws.scrolls()
-                && let Some(list) = self.size_config.tiled_resize_presets.as_deref()
-            {
-                let (area, gap) = mon.slot_area(ws_idx);
-                let (from, to) = area.span(ws.axis());
-                let span = (to - from + gap).max(0);
-                let dpi = mon.spec.dpi;
-                let mut widths: Vec<u16> = list
-                    .iter()
-                    .map(|p| {
-                        p.to_bps(span, dpi)
-                            .clamp(i32::from(NARROWEST), i32::from(WHOLE))
-                            as u16
-                    })
-                    .collect();
-                widths.sort_unstable();
-                widths.dedup();
-                if let Some(ws) = self.focused_strip() {
-                    ws.change_column(change, &widths);
-                }
+            if focused_is_floating || self.size_config.tiled_resize_presets.is_some() {
+                let axis = if !focused_is_floating && ws.scrolls() {
+                    match ws.axis() {
+                        SplitAxis::Horizontal => ResizeAxis::Width,
+                        SplitAxis::Vertical => ResizeAxis::Height,
+                    }
+                } else {
+                    ResizeAxis::Width
+                };
+                let _ = self.cycle_size_focused(axis, reverse);
                 return;
             }
         }

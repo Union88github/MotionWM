@@ -1690,3 +1690,70 @@ fn cycle_size_and_column_width_work_on_floating_and_all_tiled_layouts() {
     scrolling.change_column(ColumnChange::PreviousWidth);
     assert_eq!(tile(&scrolling, 1).width, 600);
 }
+
+#[test]
+fn close_pixel_presets_and_oversized_min_size_do_not_skip_or_shrink() {
+    // Closely-spaced pixel presets on a 4K display must step cleanly without skipping or wrapping early.
+    let uhd = MonitorSpec {
+        id: "uhd".into(),
+        monitor_rect: Rect::new(0, 0, 3840, 2160),
+        work_rect: Rect::new(0, 0, 3840, 2160),
+        dpi: 96,
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let config = MotionConfig::from_toml_str(
+        r#"
+        [input]
+        floating_resize_presets = ["640px", "650px", "660px"]
+        "#,
+    )
+    .unwrap();
+    let mut model = WorkspaceModel::new(vec![uhd], 0).unwrap();
+    model.follow_config(None, &config, false);
+    model
+        .open_window(
+            WindowId(1),
+            None,
+            Some(0),
+            Some(1),
+            Some(Rect::new(100, 100, 640, 500)),
+        )
+        .unwrap();
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 1).width, 650);
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 1).width, 660);
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 1).width, 640);
+
+    // A floating window whose app minimum exceeds the display usable span must not be shrunk below app_min.
+    let small = MonitorSpec {
+        id: "small".into(),
+        monitor_rect: Rect::new(0, 0, 1024, 728),
+        work_rect: Rect::new(0, 0, 1024, 728),
+        dpi: 96,
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let mut small_model = WorkspaceModel::new(vec![small], 0).unwrap();
+    small_model.follow_config(None, &config, false);
+    small_model
+        .open_window(
+            WindowId(1),
+            None,
+            Some(0),
+            Some(1),
+            Some(Rect::new(0, 0, 640, 900)),
+        )
+        .unwrap();
+    small_model
+        .set_min_size(WindowId(1), Some((400, 900)))
+        .unwrap();
+    small_model
+        .cycle_size_focused(ResizeAxis::Height, false)
+        .unwrap();
+    assert_eq!(tile(&small_model, 1).height, 900);
+}

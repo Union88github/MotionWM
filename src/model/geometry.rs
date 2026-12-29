@@ -182,7 +182,7 @@ impl WorkspaceModel {
             }
             _ => {
                 let step = self.size_config.tiled_resize_step;
-                let reference_span = self.tiled_reference_span(m_idx, ws_idx, axis);
+                let reference_span = self.tiled_reference_span(m_idx, ws_idx, focused, axis);
                 let mag_bps = step.to_bps(reference_span, dpi);
                 if mag_bps == 0 {
                     return Ok(());
@@ -211,7 +211,7 @@ impl WorkspaceModel {
             Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }) => Ok(()),
             Some(WindowMode::Floating { .. }) => self.resize_floating_px(focused, axis, phys_delta),
             _ => {
-                let reference_span = self.tiled_reference_span(m_idx, ws_idx, axis);
+                let reference_span = self.tiled_reference_span(m_idx, ws_idx, focused, axis);
                 if reference_span <= 0 {
                     return Ok(());
                 }
@@ -242,17 +242,27 @@ impl WorkspaceModel {
         }
     }
 
-    fn tiled_reference_span(&self, m_idx: usize, ws_idx: usize, axis: ResizeAxis) -> i32 {
+    fn tiled_reference_span(
+        &self,
+        m_idx: usize,
+        ws_idx: usize,
+        focused: WindowId,
+        axis: ResizeAxis,
+    ) -> i32 {
         let mon = &self.monitors[m_idx];
         let ws = &mon.workspaces[ws_idx];
+        let (area, gap) = mon.slot_area(ws_idx);
         let split = split_for_resize_axis(axis);
         if ws.scrolls() && split == ws.axis() {
-            let (area, gap) = mon.slot_area(ws_idx);
             let (from, to) = area.span(ws.axis());
-            (to - from + gap).max(0)
-        } else {
-            span_on_axis(mon.usable_rect, axis)
+            return (to - from + gap).max(0);
         }
+        if ws.mode == LayoutMode::Dwindle
+            && let Some(span) = ws.dwindle.ancestor_span(area, gap, focused, axis)
+        {
+            return span;
+        }
+        span_on_axis(area, axis)
     }
 
     fn resize_tiled_bps(
@@ -328,8 +338,8 @@ impl WorkspaceModel {
         let dpi = mon.spec.dpi;
         let (cur, usable_span, app_min, floor) =
             floating_axis_metrics(rect, usable, min_size, dpi, axis);
-        let min_span = app_min.max(floor).min(usable_span).max(1);
-        let max_span = usable_span.max(1);
+        let max_span = usable_span.max(cur).max(1);
+        let min_span = app_min.max(floor).min(max_span).max(1);
         let presets = self
             .size_config
             .floating_resize_presets
@@ -339,8 +349,7 @@ impl WorkspaceModel {
             .iter()
             .map(|p| p.to_px(usable_span, dpi).clamp(min_span, max_span))
             .collect();
-        let tolerance = (usable_span / 200).max(4);
-        let Some(target) = next_preset_value(cur, &resolved, reverse, tolerance) else {
+        let Some(target) = next_preset_value(cur, &resolved, reverse, 2) else {
             return Ok(());
         };
         self.set_floating_span(window, axis, target)
@@ -361,7 +370,7 @@ impl WorkspaceModel {
             return Ok(());
         };
         let split = split_for_resize_axis(axis);
-        let reference_span = self.tiled_reference_span(m_idx, ws_idx, axis);
+        let reference_span = self.tiled_reference_span(m_idx, ws_idx, focused, axis);
         let resolve_bps = |list: &[SizeAmount], min_bps: i32, max_bps: i32| -> Vec<i32> {
             list.iter()
                 .map(|p| p.to_bps(reference_span, dpi).clamp(min_bps, max_bps))
@@ -411,7 +420,7 @@ impl WorkspaceModel {
                     i32::from(MIN_SPLIT_RATIO_BPS),
                     i32::from(MAX_SPLIT_RATIO_BPS),
                 );
-                let Some(next) = next_preset_value(i32::from(current), &resolved, reverse, 50)
+                let Some(next) = next_preset_value(i32::from(current), &resolved, reverse, 2)
                 else {
                     return Ok(());
                 };
@@ -429,7 +438,7 @@ impl WorkspaceModel {
                     i32::from(MIN_SPLIT_RATIO_BPS),
                     i32::from(MAX_SPLIT_RATIO_BPS),
                 );
-                let Some(next) = next_preset_value(i32::from(current), &resolved, reverse, 50)
+                let Some(next) = next_preset_value(i32::from(current), &resolved, reverse, 2)
                 else {
                     return Ok(());
                 };
@@ -453,7 +462,7 @@ impl WorkspaceModel {
                 let current =
                     ((i64::from(tiles[offset].weight) * 10_000 + total / 2) / total) as i32;
                 let resolved = resolve_bps(presets, min_bps.min(max_bps), max_bps.max(min_bps));
-                let Some(next) = next_preset_value(current, &resolved, reverse, 50) else {
+                let Some(next) = next_preset_value(current, &resolved, reverse, 2) else {
                     return Ok(());
                 };
                 set_weight_share_bps(tiles, offset, next);
@@ -831,22 +840,27 @@ fn next_preset_value(current: i32, presets: &[i32], reverse: bool, tolerance: i3
     let mut sorted = presets.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    if sorted.len() == 1 {
-        let only = sorted[0];
-        return (only.abs_diff(current) > tolerance.unsigned_abs()).then_some(only);
+    let tol = tolerance.unsigned_abs();
+    let others: Vec<i32> = sorted
+        .iter()
+        .copied()
+        .filter(|&v| v.abs_diff(current) > tol)
+        .collect();
+    if others.is_empty() {
+        return None;
     }
     if reverse {
-        sorted
+        others
             .iter()
             .rev()
-            .find(|&&v| v + tolerance < current)
-            .or_else(|| sorted.last())
+            .find(|&&v| v < current)
+            .or_else(|| others.last())
             .copied()
     } else {
-        sorted
+        others
             .iter()
-            .find(|&&v| v > current + tolerance)
-            .or_else(|| sorted.first())
+            .find(|&&v| v > current)
+            .or_else(|| others.first())
             .copied()
     }
 }

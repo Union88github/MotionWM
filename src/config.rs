@@ -577,7 +577,8 @@ impl SizeAmount {
                 .map_err(|_| format!("invalid percentage size {raw:?}"))?;
             return Self::from_percent_f64(val);
         }
-        if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px") {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"px") {
             let num = trimmed[..trimmed.len() - 2].trim();
             if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(format!(
@@ -1681,6 +1682,9 @@ mod tests {
             r#"tiled_resize_step = "10.5px""#,
             r#"tiled_resize_step = "10001px""#,
             r#"tiled_resize_step = "abc""#,
+            r#"tiled_resize_step = "3％""#,
+            r#"tiled_resize_step = "1é""#,
+            r#"tiled_resize_step = "€""#,
             r#"floating_resize_step = "55%""#,
             r#"floating_move_step = "101%""#,
             r#"tiled_resize_presets = []"#,

@@ -93,16 +93,47 @@ namespace MotionWM.Desktop
         // A style has a table of shortcuts, [niri.bindings]. Written in another way, they stay hidden from the forms.
         static readonly Regex StyleSection = new Regex(@"^\[\s*(hyprland|niri)\s*\]");
         static readonly Regex SimpleKey = new Regex(@"^[\w-]+\s*=");
+        static int UpdateBracketDepth(string line, int depth)
+        {
+            bool inBasic = false, inLiteral = false, escape = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (inBasic)
+                {
+                    if (escape) { escape = false; continue; }
+                    if (c == '\\') escape = true;
+                    else if (c == '"') inBasic = false;
+                }
+                else if (inLiteral)
+                {
+                    if (c == '\'') inLiteral = false;
+                }
+                else if (c == '#') break;
+                else if (c == '"') inBasic = true;
+                else if (c == '\'') inLiteral = true;
+                else if (c == '[') depth++;
+                else if (c == ']' && depth > 0) depth--;
+            }
+            return depth;
+        }
+
         public bool CanEdit
         {
             get
             {
                 if (Text.Contains("'''") || Text.Contains("\"\"\"")) return false;
                 bool root = true, checkKeys = true, style = false;
+                int bracketDepth = 0;
                 foreach (string line in Text.Split('\n'))
                 {
                     string s = line.TrimStart();
                     if (s.Length == 0 || s[0] == '#') continue;
+                    if (bracketDepth > 0)
+                    {
+                        bracketDepth = UpdateBracketDepth(s, bracketDepth);
+                        continue;
+                    }
                     if (s[0] == '[')
                     {
                         root = false;
@@ -113,8 +144,9 @@ namespace MotionWM.Desktop
                     }
                     else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
                     else if (root && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|updates|bar_compat|bindings|hyprland|niri)\s*=")) return false;
+                    else bracketDepth = UpdateBracketDepth(s, 0);
                 }
-                return true;
+                return bracketDepth == 0;
             }
         }
 

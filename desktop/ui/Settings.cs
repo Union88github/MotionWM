@@ -894,9 +894,11 @@ namespace MotionWM.Desktop
             Row(label, field, 205, TipFor(section, key));
         }
 
+        static bool IsAsciiDigit(char c) { return c >= '0' && c <= '9'; }
+
         static bool IsPlainPositiveDecimal(string token)
         {
-            if (token.Length == 0 || !char.IsDigit(token[0]) || !char.IsDigit(token[token.Length - 1]))
+            if (token.Length == 0 || !IsAsciiDigit(token[0]) || !IsAsciiDigit(token[token.Length - 1]))
                 return false;
             bool dot = false;
             for (int i = 0; i < token.Length; i++)
@@ -907,7 +909,7 @@ namespace MotionWM.Desktop
                     if (dot) return false;
                     dot = true;
                 }
-                else if (!char.IsDigit(c)) return false;
+                else if (!IsAsciiDigit(c)) return false;
             }
             return true;
         }

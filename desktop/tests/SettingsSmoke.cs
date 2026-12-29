@@ -84,6 +84,11 @@ static class SettingsSmoke
             parsedBars[0] == @"D:\bar\caelestia.exe" &&
             parsedBars[1] == @"C:\Program Files\glzr.io\Zebar\zebar.exe",
             "read multiline trusted_clients array with comments");
+        var multiPresetDoc = new Document("[input]\ntiled_resize_presets = [\n  \"33%\",\n  \"50%\",\n]\n");
+        string[] parsedMultiPresets = multiPresetDoc.GetSizeArray("input", "tiled_resize_presets");
+        Check(multiPresetDoc.CanEdit && parsedMultiPresets.Length == 2 &&
+            parsedMultiPresets[0] == "33%" && parsedMultiPresets[1] == "50%",
+            "multiline preset arrays in [input] remain editable by the form");
         barDoc.SetStringArray("bar_compat", "trusted_clients", new[] { @"C:\Program Files\glzr.io\Zebar\zebar.exe" });
         string[] updatedBars = barDoc.GetStringArray("bar_compat", "trusted_clients");
         Check(updatedBars.Length == 1 && updatedBars[0] == @"C:\Program Files\glzr.io\Zebar\zebar.exe" &&

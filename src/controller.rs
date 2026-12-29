@@ -520,9 +520,23 @@ impl<B: PlatformBackend> Controller<B> {
                 self.prepare_floating_resize(command, axis)
             }
             ManagerCommand::Column(
-                crate::model::ColumnChange::NextWidth | crate::model::ColumnChange::PreviousWidth,
+                change @ (crate::model::ColumnChange::NextWidth
+                | crate::model::ColumnChange::PreviousWidth),
             ) if !self.model.is_paused() && self.model.dragging_window().is_none() => {
-                self.prepare_floating_resize(command, crate::layout::ResizeAxis::Width)
+                let focused_is_floating = self
+                    .model
+                    .focused_window()
+                    .and_then(|id| self.model.window(id))
+                    .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }));
+                let cmd = if focused_is_floating {
+                    ManagerCommand::CycleSize {
+                        axis: crate::layout::ResizeAxis::Width,
+                        reverse: change == crate::model::ColumnChange::PreviousWidth,
+                    }
+                } else {
+                    command
+                };
+                self.prepare_floating_resize(cmd, crate::layout::ResizeAxis::Width)
             }
             ManagerCommand::ResizePx { axis, delta_px }
                 if delta_px != 0
