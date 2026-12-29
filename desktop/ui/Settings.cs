@@ -1015,16 +1015,16 @@ namespace MotionWM.Desktop
             field.Name = key;
             field.Height = Px(32);
             field.Padding = new Padding(Px(23), 0, 0, 0);
+            Color pickerStart;
+            try { pickerStart = ColorTranslator.FromHtml(fallback); }
+            catch (Exception) { pickerStart = Color.FromArgb(206, 184, 248); }
             Color selected;
             if (disabled) selected = Color.Transparent;
             else
             {
                 try { selected = ColorTranslator.FromHtml(raw); }
-                catch (Exception)
-                {
-                    try { selected = ColorTranslator.FromHtml(fallback); }
-                    catch (Exception) { selected = Color.Transparent; }
-                }
+                catch (Exception) { selected = pickerStart; }
+                pickerStart = selected;
             }
             field.Paint += delegate(object sender, PaintEventArgs e)
             {
@@ -1033,10 +1033,13 @@ namespace MotionWM.Desktop
             };
             field.Click += delegate
             {
-                using (var dialog = new ColorDialog { Color = selected, FullOpen = true })
+                using (var dialog = new ColorDialog { Color = disabled ? pickerStart : selected, FullOpen = true })
                 {
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    if (disabled && (dialog.Color.ToArgb() & 0xffffff) == (pickerStart.ToArgb() & 0xffffff)) return;
+                    disabled = false;
                     selected = dialog.Color;
+                    pickerStart = selected;
                     field.Text = "#" + (selected.ToArgb() & 0xffffff).ToString("X6");
                     Set(section, key, Document.Quote(field.Text));
                     if (section == "appearance" && key.EndsWith("_border_hex") && IsHandleCreated)

@@ -730,6 +730,22 @@ impl View {
             && self.panes.iter().zip(wanted).all(is_same)
     }
 
+    fn ring_matches(&self, config: &HybridCompositorConfig, known: &EdgeFills) -> bool {
+        let focused = self
+            .panes
+            .iter()
+            .find(|s| s.has_focus && Win32Backend::root_owner(s.pane.hwnd) == s.pane.hwnd);
+        let expected = focused.and_then(|s| {
+            let bgra = if known.is_stacked(s.pane.window) {
+                config.stacked_focused_border_bgra
+            } else {
+                config.focused_border_bgra
+            };
+            (bgra[3] > 0).then_some((s.pane.hwnd, bgra))
+        });
+        self.ring.as_ref().map(|r| (r.around, r.bgra)) == expected
+    }
+
     fn ways(&mut self) -> impl Iterator<Item = &mut Way> {
         let panes = self.panes.iter_mut().map(|shown| &mut shown.way);
         panes.chain([&mut self.camera])
@@ -1179,7 +1195,7 @@ impl HybridCompositor {
             let tiles: Vec<_> = board.workspaces.iter().flatten().map(|p| p.hwnd).collect();
             order.put_above(&tiles, view.window.raw_handle(), view.place);
             let wanted = view.wanted(board, &order, &own, scale.dpi_x);
-            if view.is_right(board, &wanted) {
+            if view.is_right(board, &wanted) && view.ring_matches(&self.config, &self.edge_fills) {
                 continue;
             }
             motion = motion.or_else(|| self.overview_motion(duration_ns));
