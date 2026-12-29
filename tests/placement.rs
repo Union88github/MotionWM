@@ -21,6 +21,7 @@ struct MockWindow {
     hidden: bool,
     minimized: bool,
     maximized: bool,
+    fullscreen: bool,
     set_bounds_calls: usize,
     set_float_bounds_calls: usize,
     refuse_resize_override: Option<Rect>,
@@ -65,6 +66,7 @@ impl MockBackend {
                 hidden: false,
                 minimized: false,
                 maximized: false,
+                fullscreen: false,
                 set_bounds_calls: 0,
                 set_float_bounds_calls: 0,
                 refuse_resize_override: None,
@@ -105,6 +107,10 @@ impl PlatformBackend for MockBackend {
 
     fn is_window_maximized(&self, hwnd: isize) -> bool {
         self.windows.get(&hwnd).is_some_and(|w| w.maximized)
+    }
+
+    fn is_window_fullscreen(&self, hwnd: isize, _monitor_rect: Rect, _work_rect: Rect) -> bool {
+        self.windows.get(&hwnd).is_some_and(|w| w.fullscreen)
     }
 
     fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect> {
@@ -5452,4 +5458,70 @@ fn floating_resize_refreshes_minimum_after_mixed_dpi_transfer() {
         Some((600, 400))
     );
     assert_eq!(resized.after[0].rect.width, 600);
+}
+
+#[test]
+fn settle_skips_correction_when_app_enters_native_fullscreen_after_exit_clears() {
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(
+            vec![MonitorSpec {
+                id: "m0".into(),
+                monitor_rect: Rect::new(0, 0, 1000, 800),
+                work_rect: Rect::new(0, 0, 1000, 760),
+                dpi: 96,
+                inner_gap_logical_px: 0,
+                outer_gap_logical_px: 0,
+                initial_workspace: 1,
+            }],
+            0,
+        )
+        .unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    let fp = HandleFingerprint { hwnd: 406, pid: 40 };
+    let initial = Rect::new(150, 100, 600, 400);
+    ctrl.backend_mut().register(fp, initial);
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(initial),
+        },
+        0,
+    )
+    .unwrap();
+    ctrl.poll_settle_checks(500);
+
+    // Enter then exit manager fullscreen: settle marks `exiting_fullscreen = true`.
+    ctrl.execute_command(ManagerCommand::ToggleFullscreen, 1_000_000_000)
+        .unwrap();
+    ctrl.execute_command(ManagerCommand::ToggleFullscreen, 2_000_000_000)
+        .unwrap();
+    assert!(ctrl.is_exiting_fullscreen(WindowId(1)));
+
+    // Once the native frame shrinks out of fullscreen, LocationChanged clears the flag;
+    // if the app then enters genuine F11 native fullscreen before the settle check fires,
+    // poll_settle_checks must skip rather than shrinking the app back.
+    ctrl.clear_exiting_fullscreen(WindowId(1));
+    assert!(!ctrl.is_exiting_fullscreen(WindowId(1)));
+    let calls_before = ctrl.backend().windows[&fp.hwnd].set_bounds_calls;
+    {
+        let win = ctrl.backend_mut().windows.get_mut(&fp.hwnd).unwrap();
+        win.bounds = Rect::new(0, 0, 1000, 800);
+        win.fullscreen = true;
+    }
+    let actions = ctrl.poll_settle_checks(2_000 + NORMAL_SETTLE_DELAY_MS);
+    assert!(matches!(
+        actions.as_slice(),
+        [SettleAction::SkippedMode {
+            window: WindowId(1)
+        }]
+    ));
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].set_bounds_calls,
+        calls_before
+    );
 }

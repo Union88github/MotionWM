@@ -1815,6 +1815,13 @@ impl<B: PlatformBackend> Controller<B> {
             .is_some_and(|s| s.exiting_fullscreen)
     }
 
+    /// Clears the transient fullscreen-exit flag once the native frame has shrunk.
+    pub fn clear_exiting_fullscreen(&mut self, window: WindowId) {
+        if let Some(entry) = self.settle_queue.get_mut(&window) {
+            entry.exiting_fullscreen = false;
+        }
+    }
+
     /// Runs bounded settle verification after placement/transfer settles.
     /// Allows at most ONE correction per unchanged target (never causes a redraw loop).
     pub fn poll_settle_checks(&mut self, now_ms: u64) -> Vec<SettleAction> {
@@ -1901,6 +1908,7 @@ impl<B: PlatformBackend> Controller<B> {
             if target == observed || (settled && Self::bounds_match(target, observed)) {
                 if entry.transferred && !entry.corrected_once && !entry.rechecked_transfer {
                     entry.rechecked_transfer = true;
+                    entry.exiting_fullscreen = false;
                     entry.due_ms = now_ms.saturating_add(TRANSFER_RECHECK_DELAY_MS);
                     self.settle_queue.insert(id, entry);
                 }
@@ -1931,6 +1939,21 @@ impl<B: PlatformBackend> Controller<B> {
                     continue;
                 }
                 actions.push(SettleAction::SkippedAlreadyCorrected { window: id });
+                continue;
+            }
+
+            // Do not overwrite an app that entered native fullscreen while a non-exit settle
+            // check was pending.
+            if !entry.exiting_fullscreen
+                && let Some(spec) = self
+                    .model
+                    .window(id)
+                    .and_then(|w| self.model.monitor_spec(w.monitor))
+                && self
+                    .backend
+                    .is_window_fullscreen(fp.hwnd, spec.monitor_rect, spec.work_rect)
+            {
+                actions.push(SettleAction::SkippedMode { window: id });
                 continue;
             }
 
