@@ -718,13 +718,29 @@ impl AuthoritativeWorkspace {
         })
     }
 
-    pub(super) fn cycle_column_width(&mut self, widths: &[u16], reverse: bool) {
-        let change = if reverse {
-            ColumnChange::PreviousWidth
-        } else {
-            ColumnChange::NextWidth
+    pub(super) fn cycle_column_width(&mut self, widths: &[u16], reverse: bool, tolerance: u16) {
+        let Some(index) = self.focused_tile() else {
+            return;
         };
-        self.change_column(change, widths);
+        let head = self.column_of(index).start;
+        let now = self.equal_tiles[head].width.share_or(self.strip.share);
+        let others: Vec<u16> = widths
+            .iter()
+            .copied()
+            .filter(|&w| w.abs_diff(now) > tolerance)
+            .collect();
+        let next = if reverse {
+            others
+                .iter()
+                .rev()
+                .find(|&&w| w < now)
+                .or_else(|| others.last())
+        } else {
+            others.iter().find(|&&w| w > now).or_else(|| others.first())
+        };
+        if let Some(&share) = next {
+            self.set_share(head, i32::from(share));
+        }
     }
 
     fn change_column(&mut self, change: ColumnChange, widths: &[u16]) {
@@ -767,7 +783,7 @@ impl AuthoritativeWorkspace {
 
 /// The part of the display that a column of this length takes. Rounded up, so it gets the same
 /// length again.
-fn share_of(length: i32, space: i32, gap: i32) -> i32 {
+pub(super) fn share_of(length: i32, space: i32, gap: i32) -> i32 {
     let whole = i64::from((space + gap).max(1));
     let share = i64::from(length + gap) * i64::from(WHOLE);
     ((share + whole - 1) / whole) as i32

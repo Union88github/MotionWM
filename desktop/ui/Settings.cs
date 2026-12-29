@@ -884,7 +884,8 @@ namespace MotionWM.Desktop
                 {
                     string item = part.Trim();
                     if (item.Length == 0) continue;
-                    if (IsPlainPositiveDecimal(item)) item += "%";
+                    string normalized;
+                    if (TryNormalizeTomlNumberToPercent(item, out normalized)) item = normalized;
                     tokens.Add(item);
                 }
                 if (tokens.Count == 0) document.RemoveArray(section, key);
@@ -911,6 +912,51 @@ namespace MotionWM.Desktop
                 }
                 else if (!IsAsciiDigit(c)) return false;
             }
+            return true;
+        }
+
+        // Recognizes positive ASCII TOML numeric literals (including leading +, _ separators,
+        // and scientific notation like 3.3e1) and normalizes them to decimal percentage strings.
+        static bool TryNormalizeTomlNumberToPercent(string token, out string normalized)
+        {
+            normalized = null;
+            if (token.Length == 0) return false;
+            string s = token[0] == '+' ? token.Substring(1) : token;
+            if (s.Length == 0 || !IsAsciiDigit(s[0])) return false;
+            var clean = new System.Text.StringBuilder(s.Length);
+            bool prevDigit = false, prevUnderscore = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (IsAsciiDigit(c))
+                {
+                    clean.Append(c);
+                    prevDigit = true;
+                    prevUnderscore = false;
+                }
+                else if (c == '_')
+                {
+                    if (!prevDigit) return false;
+                    prevDigit = false;
+                    prevUnderscore = true;
+                }
+                else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-')
+                {
+                    if (prevUnderscore) return false;
+                    clean.Append(c);
+                    prevDigit = false;
+                    prevUnderscore = false;
+                }
+                else return false;
+            }
+            if (prevUnderscore) return false;
+            double value;
+            if (!double.TryParse(clean.ToString(),
+                System.Globalization.NumberStyles.AllowDecimalPoint | System.Globalization.NumberStyles.AllowExponent,
+                System.Globalization.CultureInfo.InvariantCulture, out value))
+                return false;
+            if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0) return false;
+            normalized = value.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture) + "%";
             return true;
         }
 

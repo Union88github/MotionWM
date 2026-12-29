@@ -262,7 +262,27 @@ impl WorkspaceModel {
         {
             return span;
         }
-        span_on_axis(area, axis)
+        let span = span_on_axis(area, axis);
+        let Some(index) = ws.index_of(focused) else {
+            return span;
+        };
+        match tiled_resize_target(ws, index, axis) {
+            Some(TiledResizeTarget::MainRatio) => {
+                let effective_gap = if gap > 0 && span > gap + 2 { gap } else { 0 };
+                (span - effective_gap).max(1)
+            }
+            Some(TiledResizeTarget::Weights(range)) => {
+                let n = range.len();
+                let gap_count = (n.saturating_sub(1)) as i32;
+                let effective_gap = if gap > 0 && span > gap_count.saturating_mul(gap) + n as i32 {
+                    gap
+                } else {
+                    0
+                };
+                (span - gap_count.saturating_mul(effective_gap)).max(1)
+            }
+            _ => span,
+        }
     }
 
     fn resize_tiled_bps(
@@ -349,7 +369,7 @@ impl WorkspaceModel {
             .iter()
             .map(|p| p.to_px(usable_span, dpi).clamp(min_span, max_span))
             .collect();
-        let Some(target) = next_preset_value(cur, &resolved, reverse, 2) else {
+        let Some(target) = next_preset_value(cur, &resolved, reverse, 0) else {
             return Ok(());
         };
         self.set_floating_span(window, axis, target)
@@ -378,10 +398,28 @@ impl WorkspaceModel {
         };
 
         if ws.scrolls() && split == ws.axis() {
-            let presets: Vec<i32> = match self.size_config.tiled_resize_presets.as_deref() {
-                Some(list) => resolve_bps(list, 1_000, 10_000),
-                None => mon.options.widths().into_iter().map(i32::from).collect(),
-            };
+            let (area, gap) = mon.slot_area(ws_idx);
+            let (from, to) = area.span(ws.axis());
+            let space = (to - from).max(1);
+            let (presets, tolerance): (Vec<i32>, u16) =
+                match self.size_config.tiled_resize_presets.as_deref() {
+                    Some(list) => (
+                        list.iter()
+                            .map(|p| match *p {
+                                SizeAmount::Percent(bps) => i32::from(bps).clamp(1_000, 10_000),
+                                SizeAmount::Pixels(px) => {
+                                    let phys = crate::layout::scale_logical_px(px, dpi).max(1);
+                                    strip::share_of(phys, space, gap).clamp(1_000, 10_000)
+                                }
+                            })
+                            .collect(),
+                        2,
+                    ),
+                    None => (
+                        mon.options.widths().into_iter().map(i32::from).collect(),
+                        50,
+                    ),
+                };
             let prev_ws = self.monitors[m_idx].workspaces[ws_idx].clone();
             let mut previous = Vec::new();
             self.monitors[m_idx].emit(&self.windows, m_idx, ws_idx, &mut previous);
@@ -392,7 +430,7 @@ impl WorkspaceModel {
                 sorted.into_iter().map(|v| v as u16).collect()
             };
             let ws = &mut self.monitors[m_idx].workspaces[ws_idx];
-            ws.cycle_column_width(&widths_u16, reverse);
+            ws.cycle_column_width(&widths_u16, reverse, tolerance);
             return self.enforce_min_size_rollback(m_idx, ws_idx, prev_ws, &previous);
         }
 

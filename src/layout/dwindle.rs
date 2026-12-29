@@ -238,7 +238,12 @@ impl DwindleNode {
                         SplitAxis::Horizontal => area.width,
                         SplitAxis::Vertical => area.height,
                     };
-                    Some((span - inner_gap).max(1))
+                    let effective_gap = if inner_gap > 0 && span > inner_gap + 2 {
+                        inner_gap
+                    } else {
+                        0
+                    };
+                    Some((span - effective_gap).max(1))
                 } else {
                     None
                 }

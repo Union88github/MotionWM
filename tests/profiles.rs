@@ -1710,7 +1710,7 @@ fn close_pixel_presets_and_oversized_min_size_do_not_skip_or_shrink() {
         "#,
     )
     .unwrap();
-    let mut model = WorkspaceModel::new(vec![uhd], 0).unwrap();
+    let mut model = WorkspaceModel::new(vec![uhd.clone()], 0).unwrap();
     model.follow_config(None, &config, false);
     model
         .open_window(
@@ -1756,4 +1756,114 @@ fn close_pixel_presets_and_oversized_min_size_do_not_skip_or_shrink() {
         .cycle_size_focused(ResizeAxis::Height, false)
         .unwrap();
     assert_eq!(tile(&small_model, 1).height, 900);
+
+    // Distinct floating presets 1px apart must cycle without being dropped by tolerance.
+    let adjacent_cfg = MotionConfig::from_toml_str(
+        r#"
+        [input]
+        floating_resize_presets = ["640px", "641px", "642px"]
+        "#,
+    )
+    .unwrap();
+    let mut adj = WorkspaceModel::new(vec![uhd.clone()], 0).unwrap();
+    adj.follow_config(None, &adjacent_cfg, false);
+    adj.open_window(
+        WindowId(1),
+        None,
+        Some(0),
+        Some(1),
+        Some(Rect::new(100, 100, 640, 500)),
+    )
+    .unwrap();
+    adj.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&adj, 1).width, 641);
+    adj.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&adj, 1).width, 642);
+    adj.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&adj, 1).width, 640);
+
+    // Scrolling strip pixel presets include the physical strip gap and don't skip close 4K presets.
+    let gapped = MonitorSpec {
+        id: "gapped".into(),
+        monitor_rect: Rect::new(0, 0, 1200, 800),
+        work_rect: Rect::new(0, 0, 1200, 800),
+        dpi: 96,
+        inner_gap_logical_px: 100,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let strip_cfg = MotionConfig::from_toml_str(
+        r#"
+        [gaps]
+        inner_logical_px = 100
+        outer_logical_px = 0
+        [input]
+        tiled_resize_presets = ["600px", "800px"]
+        "#,
+    )
+    .unwrap();
+    let mut strip = WorkspaceModel::new(vec![gapped.clone()], 0).unwrap();
+    strip.follow_config(None, &strip_cfg, false);
+    strip
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+    strip
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    strip
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    strip.focus_window(WindowId(1)).unwrap();
+    strip.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&strip, 1).width, 600);
+
+    // EqualColumns pixel resize uses distributable span (subtracting inter-window gap).
+    let mut eq = WorkspaceModel::new(vec![gapped], 0).unwrap();
+    eq.follow_config(None, &strip_cfg, false);
+    eq.set_workspace_layout_mode(0, 1, LayoutMode::EqualColumns)
+        .unwrap();
+    eq.open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    eq.open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    eq.focus_window(WindowId(1)).unwrap();
+    let before_w = tile(&eq, 1).width;
+    eq.resize_px_focused(ResizeAxis::Width, 100).unwrap();
+    assert_eq!(tile(&eq, 1).width, before_w + 100);
+
+    // 4K scrolling strip close pixel presets don't skip 650px under legacy 50bps tolerance.
+    let strip_4k_cfg = MotionConfig::from_toml_str(
+        r#"
+        [gaps]
+        inner_logical_px = 0
+        outer_logical_px = 0
+        [input]
+        tiled_resize_presets = ["640px", "650px", "660px"]
+        "#,
+    )
+    .unwrap();
+    let mut strip_4k = WorkspaceModel::new(vec![uhd], 0).unwrap();
+    strip_4k.follow_config(None, &strip_4k_cfg, false);
+    strip_4k
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+    strip_4k
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    strip_4k
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    strip_4k.focus_window(WindowId(1)).unwrap();
+    strip_4k
+        .cycle_size_focused(ResizeAxis::Width, false)
+        .unwrap();
+    assert_eq!(tile(&strip_4k, 1).width, 640);
+    strip_4k
+        .cycle_size_focused(ResizeAxis::Width, false)
+        .unwrap();
+    assert_eq!(tile(&strip_4k, 1).width, 650);
+    strip_4k
+        .cycle_size_focused(ResizeAxis::Width, false)
+        .unwrap();
+    assert_eq!(tile(&strip_4k, 1).width, 660);
 }
