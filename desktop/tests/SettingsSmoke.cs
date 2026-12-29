@@ -84,6 +84,11 @@ static class SettingsSmoke
             parsedBars[0] == @"D:\bar\caelestia.exe" &&
             parsedBars[1] == @"C:\Program Files\glzr.io\Zebar\zebar.exe",
             "read multiline trusted_clients array with comments");
+        var multiPresetDoc = new Document("[input]\ntiled_resize_presets = [\n  \"33%\",\n  \"50%\",\n]\n");
+        string[] parsedMultiPresets = multiPresetDoc.GetSizeArray("input", "tiled_resize_presets");
+        Check(multiPresetDoc.CanEdit && parsedMultiPresets.Length == 2 &&
+            parsedMultiPresets[0] == "33%" && parsedMultiPresets[1] == "50%",
+            "multiline preset arrays in [input] remain editable by the form");
         barDoc.SetStringArray("bar_compat", "trusted_clients", new[] { @"C:\Program Files\glzr.io\Zebar\zebar.exe" });
         string[] updatedBars = barDoc.GetStringArray("bar_compat", "trusted_clients");
         Check(updatedBars.Length == 1 && updatedBars[0] == @"C:\Program Files\glzr.io\Zebar\zebar.exe" &&
@@ -222,6 +227,8 @@ static class SettingsSmoke
             f.Navigate(3);
             checkTips(new[] { "focus_follows_cursor", "mouse_follows_focus", "drag_with_win",
                 "resize_step_percent", "floating_move_step_percent",
+                "tiled_resize_step", "floating_resize_step", "floating_move_step",
+                "tiled_resize_presets", "floating_resize_presets",
                 "route_launcher_to_cursor_monitor", "bare_win_message",
                 "check_on_startup" });
             f.Navigate(4);
@@ -394,6 +401,11 @@ static class SettingsSmoke
             Find<CheckBox>(f, "drag_with_win").Checked = false;
             Find<NumericUpDown>(f, "resize_step_percent").Value = 4;
             Find<NumericUpDown>(f, "floating_move_step_percent").Value = 8;
+            Find<TextBox>(f, "tiled_resize_step").Text = "3%";
+            Find<TextBox>(f, "floating_resize_step").Text = "80px";
+            Find<TextBox>(f, "floating_move_step").Text = "64px";
+            Find<TextBox>(f, "tiled_resize_presets").Text = "33%, 50%, 66%";
+            Find<TextBox>(f, "floating_resize_presets").Text = "640px, 960px, 1280px";
             Find<CheckBox>(f, "check_on_startup").Checked = false;
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("appearance","border_radius","") == "10" &&
@@ -406,7 +418,12 @@ static class SettingsSmoke
                 doc.Get("layout","mouse_follows_focus","") == "true" &&
                 doc.Get("input","drag_with_win","") == "false" &&
                 doc.Get("input","resize_step_percent","") == "4" &&
-                doc.Get("input","floating_move_step_percent","") == "8", "appearance, motion and input controls edit the expected fields");
+                doc.Get("input","floating_move_step_percent","") == "8" &&
+                doc.Get("input","tiled_resize_step","") == "3%" &&
+                doc.Get("input","floating_resize_step","") == "80px" &&
+                doc.Get("input","floating_move_step","") == "64px" &&
+                string.Join(",", doc.GetStringArray("input","tiled_resize_presets")) == "33%,50%,66%" &&
+                string.Join(",", doc.GetStringArray("input","floating_resize_presets")) == "640px,960px,1280px", "appearance, motion and input controls edit the expected fields");
             int updates = doc.Text.IndexOf("[updates]");
             int toggled = updates < 0 ? -1 : doc.Text.IndexOf("check_on_startup = false", updates);
             int next = updates < 0 ? -1 : doc.Text.IndexOf("\n[", updates + 1);
@@ -503,6 +520,20 @@ static class SettingsSmoke
                     "unfocused_border_hex = \"none\" and explicit \"\" light override keep switches enabled and render without crashing");
             }
             File.Delete(noneHexPath);
+
+            string precisionPath = Path.Combine(Path.GetDirectoryName(path), "preset-precision.toml");
+            File.WriteAllText(precisionPath, "[input]\nfloating_resize_presets = [33.3349999, 50]\n");
+            using (var prec = new Settings(precisionPath))
+            {
+                prec.Navigate(3);
+                var box = Find<TextBox>(prec, "floating_resize_presets");
+                box.Text = "33.3349999, 60";
+                var precDoc = (Document)field.GetValue(prec);
+                var saved = precDoc.GetSizeArray("input", "floating_resize_presets");
+                Check(saved.Length == 2 && saved[0] == "33.3349999%" && saved[1] == "60%",
+                    "preset list normalization preserves round-trip precision");
+            }
+            File.Delete(precisionPath);
         }
     }
 }

@@ -104,6 +104,11 @@ namespace MotionWM.Desktop
             { "input.drag_with_win", "Hold Left Win and drag anywhere inside a window: left mouse button moves it, right button resizes it." },
             { "input.resize_step_percent", "Percentage of the display added or removed on each keyboard resize step (1\u201325%)." },
             { "input.floating_move_step_percent", "Percentage of the display moved on each keyboard move step for floating windows (1\u2013100%; 100 snaps to the edge)." },
+            { "input.tiled_resize_step", "Optional resize step for tiled windows, e.g. \"3%\", 2.5, or \"40px\". Leave blank to use Keyboard resize step (%)." },
+            { "input.floating_resize_step", "Optional resize step for floating windows, e.g. \"5%\" or \"80px\". Leave blank to fall back to tiled resize step." },
+            { "input.floating_move_step", "Optional keyboard move step for floating windows, e.g. \"5%\" or \"64px\". Leave blank to use Floating window move step (%)." },
+            { "input.tiled_resize_presets", "Optional comma-separated preset list for tiled windows, e.g. 33%, 50%, 66% or 600px, 960px, 1280px." },
+            { "input.floating_resize_presets", "Optional comma-separated preset list for floating windows, e.g. 40%, 60%, 80% or 640px, 960px, 1280px." },
             { "input.route_launcher_to_cursor_monitor", "Open your launcher on the display where the mouse pointer currently sits." },
             { "input.bare_win_message", "Registered Windows message sent on a bare Left Win tap when a compatible launcher (such as Wincast) is running." },
             { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." }
@@ -631,6 +636,11 @@ namespace MotionWM.Desktop
                     Toggle("input", "drag_with_win", "Hold Win and drag to move or resize windows", true);
                     Number("input", "resize_step_percent", "Keyboard resize step (%)", 1, 25, 2);
                     Number("input", "floating_move_step_percent", "Floating window move step (%)", 1, 100, 5);
+                    OptionalSizeAmount("input", "tiled_resize_step", "Tiled resize step (% or px)");
+                    OptionalSizeAmount("input", "floating_resize_step", "Floating resize step (% or px)");
+                    OptionalSizeAmount("input", "floating_move_step", "Floating move step (% or px)");
+                    OptionalSizeList("input", "tiled_resize_presets", "Tiled resize presets");
+                    OptionalSizeList("input", "floating_resize_presets", "Floating resize presets");
                     Toggle("input", "route_launcher_to_cursor_monitor", "Open launcher on pointer display", true);
                     var launcher = new TextBox { Name = "bare_win_message", Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
@@ -863,6 +873,111 @@ namespace MotionWM.Desktop
                 if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
             };
             Row(label, field, 50, TipFor(section, key));
+        }
+
+        void OptionalSizeAmount(string section, string key, string label)
+        {
+            var field = new TextBox { Name = key, Text = document.Get(section, key, "") };
+            field.TextChanged += delegate
+            {
+                string trimmed = field.Text.Trim();
+                if (trimmed.Length == 0) document.Remove(section, key);
+                else document.Set(section, key, FormatSizeToken(trimmed));
+                Changed();
+            };
+            Row(label, field, 205, TipFor(section, key));
+        }
+
+        void OptionalSizeList(string section, string key, string label)
+        {
+            string shown = string.Join(", ", document.GetSizeArray(section, key));
+            var field = new TextBox { Name = key, Text = shown };
+            field.TextChanged += delegate
+            {
+                var tokens = new List<string>();
+                foreach (string part in field.Text.Split(','))
+                {
+                    string item = part.Trim();
+                    if (item.Length == 0) continue;
+                    string normalized;
+                    if (TryNormalizeTomlNumberToPercent(item, out normalized)) item = normalized;
+                    tokens.Add(item);
+                }
+                if (tokens.Count == 0) document.RemoveArray(section, key);
+                else document.SetInlineStringArray(section, key, tokens);
+                Changed();
+            };
+            Row(label, field, 205, TipFor(section, key));
+        }
+
+        static bool IsAsciiDigit(char c) { return c >= '0' && c <= '9'; }
+
+        static bool IsPlainPositiveDecimal(string token)
+        {
+            if (token.Length == 0 || !IsAsciiDigit(token[0]) || !IsAsciiDigit(token[token.Length - 1]))
+                return false;
+            bool dot = false;
+            for (int i = 0; i < token.Length; i++)
+            {
+                char c = token[i];
+                if (c == '.')
+                {
+                    if (dot) return false;
+                    dot = true;
+                }
+                else if (!IsAsciiDigit(c)) return false;
+            }
+            return true;
+        }
+
+        // Recognizes positive ASCII TOML numeric literals (including leading +, _ separators,
+        // and scientific notation like 3.3e1) and normalizes them to decimal percentage strings.
+        static bool TryNormalizeTomlNumberToPercent(string token, out string normalized)
+        {
+            normalized = null;
+            if (token.Length == 0) return false;
+            string s = token[0] == '+' ? token.Substring(1) : token;
+            if (s.Length == 0 || !IsAsciiDigit(s[0])) return false;
+            var clean = new System.Text.StringBuilder(s.Length);
+            bool prevDigit = false, prevUnderscore = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (IsAsciiDigit(c))
+                {
+                    clean.Append(c);
+                    prevDigit = true;
+                    prevUnderscore = false;
+                }
+                else if (c == '_')
+                {
+                    if (!prevDigit) return false;
+                    prevDigit = false;
+                    prevUnderscore = true;
+                }
+                else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-')
+                {
+                    if (prevUnderscore) return false;
+                    clean.Append(c);
+                    prevDigit = false;
+                    prevUnderscore = false;
+                }
+                else return false;
+            }
+            if (prevUnderscore) return false;
+            double value;
+            if (!double.TryParse(clean.ToString(),
+                System.Globalization.NumberStyles.AllowDecimalPoint | System.Globalization.NumberStyles.AllowExponent,
+                System.Globalization.CultureInfo.InvariantCulture, out value))
+                return false;
+            if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0) return false;
+            normalized = value.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "%";
+            return true;
+        }
+
+        static string FormatSizeToken(string token)
+        {
+            return IsPlainPositiveDecimal(token) ? token : Document.Quote(token);
         }
 
         void OptionalToggle(string name, string label, bool initial, Action<bool> apply)

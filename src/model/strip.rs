@@ -718,6 +718,31 @@ impl AuthoritativeWorkspace {
         })
     }
 
+    pub(super) fn cycle_column_width(&mut self, widths: &[u16], reverse: bool, tolerance: u16) {
+        let Some(index) = self.focused_tile() else {
+            return;
+        };
+        let head = self.column_of(index).start;
+        let now = self.equal_tiles[head].width.share_or(self.strip.share);
+        let others: Vec<u16> = widths
+            .iter()
+            .copied()
+            .filter(|&w| w.abs_diff(now) > tolerance)
+            .collect();
+        let next = if reverse {
+            others
+                .iter()
+                .rev()
+                .find(|&&w| w < now)
+                .or_else(|| others.last())
+        } else {
+            others.iter().find(|&&w| w > now).or_else(|| others.first())
+        };
+        if let Some(&share) = next {
+            self.set_share(head, i32::from(share));
+        }
+    }
+
     fn change_column(&mut self, change: ColumnChange, widths: &[u16]) {
         let Some(index) = self.focused_tile() else {
             return;
@@ -758,7 +783,7 @@ impl AuthoritativeWorkspace {
 
 /// The part of the display that a column of this length takes. Rounded up, so it gets the same
 /// length again.
-fn share_of(length: i32, space: i32, gap: i32) -> i32 {
+pub(super) fn share_of(length: i32, space: i32, gap: i32) -> i32 {
     let whole = i64::from((space + gap).max(1));
     let share = i64::from(length + gap) * i64::from(WHOLE);
     ((share + whole - 1) / whole) as i32
@@ -974,8 +999,35 @@ impl WorkspaceModel {
         strip.is_some_and(|ws| ws.move_on_strip(direction))
     }
 
-    /// Changes the width or the place of the focused column.
+    /// Changes the width or the place of the focused column. When cycling width, also works on
+    /// floating windows (using `floating_resize_presets`) and non-scrolling tiled windows (when
+    /// `tiled_resize_presets` is configured).
     pub fn change_column(&mut self, change: ColumnChange) {
+        if matches!(
+            change,
+            ColumnChange::NextWidth | ColumnChange::PreviousWidth
+        ) {
+            let reverse = change == ColumnChange::PreviousWidth;
+            let mon = &self.monitors[self.focused_monitor];
+            let ws_idx = mon.active_workspace;
+            let ws = &mon.workspaces[ws_idx];
+            let focused_is_floating = ws
+                .focused_window
+                .and_then(|id| self.windows.get(&id))
+                .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }));
+            if focused_is_floating || self.size_config.tiled_resize_presets.is_some() {
+                let axis = if !focused_is_floating && ws.scrolls() {
+                    match ws.axis() {
+                        SplitAxis::Horizontal => ResizeAxis::Width,
+                        SplitAxis::Vertical => ResizeAxis::Height,
+                    }
+                } else {
+                    ResizeAxis::Width
+                };
+                let _ = self.cycle_size_focused(axis, reverse);
+                return;
+            }
+        }
         let widths = self.monitors[self.focused_monitor].options.widths();
         if let Some(ws) = self.focused_strip() {
             ws.change_column(change, &widths);

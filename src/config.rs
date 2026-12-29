@@ -525,6 +525,202 @@ impl Default for MotionSection {
     }
 }
 
+/// A configurable resize or move size expressed as either a percentage of the usable display
+/// span (in basis points, `1..=10_000` for `0.01%..=100%`) or logical pixels scaled by monitor DPI.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum SizeAmount {
+    /// Percentage of the display usable span in basis points (`1..=10_000` for `0.01%..=100%`).
+    Percent(u16),
+    /// Logical pixels, scaled at runtime via `scale_logical_px`.
+    Pixels(u32),
+}
+
+pub const DEFAULT_TILED_RESIZE_PRESETS: [SizeAmount; 3] = [
+    SizeAmount::Percent(3_333),
+    SizeAmount::Percent(5_000),
+    SizeAmount::Percent(6_667),
+];
+
+pub const DEFAULT_FLOATING_RESIZE_PRESETS: [SizeAmount; 4] = [
+    SizeAmount::Percent(3_333),
+    SizeAmount::Percent(5_000),
+    SizeAmount::Percent(6_667),
+    SizeAmount::Percent(8_333),
+];
+
+impl SizeAmount {
+    pub const fn is_full_percent(self) -> bool {
+        matches!(self, Self::Percent(10_000))
+    }
+
+    /// Converts this size amount to physical pixels against `usable_span` at `dpi`.
+    pub fn to_px(self, usable_span: i32, dpi: u32) -> i32 {
+        match self {
+            Self::Percent(bps) => {
+                if usable_span <= 0 {
+                    0
+                } else {
+                    ((i64::from(usable_span) * i64::from(bps) + 5_000) / 10_000).max(1) as i32
+                }
+            }
+            Self::Pixels(px) => scale_logical_px(px, dpi).max(1),
+        }
+    }
+
+    /// Converts this size amount to basis points (`1..=10_000`) of `usable_span` at `dpi`.
+    pub fn to_bps(self, usable_span: i32, dpi: u32) -> i32 {
+        match self {
+            Self::Percent(bps) => i32::from(bps),
+            Self::Pixels(px) => {
+                if usable_span <= 0 {
+                    0
+                } else {
+                    let phys = scale_logical_px(px, dpi);
+                    ((i64::from(phys) * 10_000 + i64::from(usable_span) / 2)
+                        / i64::from(usable_span))
+                    .clamp(1, 10_000) as i32
+                }
+            }
+        }
+    }
+
+    fn from_percent_f64(percent: f64) -> Result<Self, String> {
+        if !percent.is_finite() || percent <= 0.0 || percent > 100.0 {
+            return Err(format!("percentage must be > 0 and <= 100 (got {percent})"));
+        }
+        let bps = (percent * 100.0).round() as u32;
+        if !(1..=10_000).contains(&bps) {
+            return Err(format!(
+                "percentage must be between 0.01% and 100% (got {percent})"
+            ));
+        }
+        Ok(Self::Percent(bps as u16))
+    }
+
+    /// Parses strings like `"33%"`, `"33.33%"`, or `"400px"` (case-insensitive).
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if let Some(num) = trimmed.strip_suffix('%') {
+            let val: f64 = num
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid percentage size {raw:?}"))?;
+            return Self::from_percent_f64(val);
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"px") {
+            let num = trimmed[..trimmed.len() - 2].trim();
+            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "pixel size must be a positive integer like \"400px\" (got {raw:?})"
+                ));
+            }
+            let px: u32 = num
+                .parse()
+                .map_err(|_| format!("invalid pixel size {raw:?}"))?;
+            if !(1..=10_000).contains(&px) {
+                return Err(format!("pixel size must be in 1..=10000 px (got {px}px)"));
+            }
+            return Ok(Self::Pixels(px));
+        }
+        Err(format!(
+            "expected a percentage (33, 33.33, \"33%\") or pixel size (\"400px\"), got {raw:?}"
+        ))
+    }
+
+    fn validate_step(self, label: &str, max_bps: u16) -> Result<(), ConfigError> {
+        match self {
+            Self::Percent(bps) if (1..=max_bps).contains(&bps) => Ok(()),
+            Self::Percent(bps) => Err(ConfigError::Validation(format!(
+                "{label} percentage must be > 0% and <= {}% (got {}%)",
+                f64::from(max_bps) / 100.0,
+                f64::from(bps) / 100.0
+            ))),
+            Self::Pixels(px) if (1..=10_000).contains(&px) => Ok(()),
+            Self::Pixels(px) => Err(ConfigError::Validation(format!(
+                "{label} pixels must be in 1..=10000 (got {px})"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for SizeAmount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Percent(bps) => {
+                if bps % 100 == 0 {
+                    write!(f, "{}%", bps / 100)
+                } else {
+                    let s = format!("{:.2}", f64::from(bps) / 100.0);
+                    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+                    write!(f, "{trimmed}%")
+                }
+            }
+            Self::Pixels(px) => write!(f, "{px}px"),
+        }
+    }
+}
+
+impl Serialize for SizeAmount {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for SizeAmount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SizeAmountVisitor;
+
+        impl serde::de::Visitor<'_> for SizeAmountVisitor {
+            type Value = SizeAmount;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a percentage number (33, 33.33) or string (\"33%\", \"400px\")")
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                SizeAmount::from_percent_f64(value as f64).map_err(E::custom)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                SizeAmount::from_percent_f64(value as f64).map_err(E::custom)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                SizeAmount::from_percent_f64(value).map_err(E::custom)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                SizeAmount::parse_str(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(SizeAmountVisitor)
+    }
+}
+
+/// Resolved resize and move step/preset configuration used by `WorkspaceModel`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct SizeConfig {
+    pub tiled_resize_step: SizeAmount,
+    pub floating_resize_step: SizeAmount,
+    pub floating_move_step: SizeAmount,
+    pub tiled_resize_presets: Option<Vec<SizeAmount>>,
+    pub floating_resize_presets: Option<Vec<SizeAmount>>,
+}
+
+impl Default for SizeConfig {
+    fn default() -> Self {
+        Self {
+            tiled_resize_step: SizeAmount::Percent((default_resize_step() as u16) * 100),
+            floating_resize_step: SizeAmount::Percent((default_resize_step() as u16) * 100),
+            floating_move_step: SizeAmount::Percent((default_floating_move_step() as u16) * 100),
+            tiled_resize_presets: None,
+            floating_resize_presets: None,
+        }
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct InputSection {
     #[serde(default = "default_wincast_msg")]
@@ -536,9 +732,53 @@ pub struct InputSection {
     /// Percentage of the display usable area moved per keyboard step for floating windows (1..=100).
     #[serde(default = "default_floating_move_step")]
     pub floating_move_step_percent: i32,
+    /// Optional resize step for tiled windows (`%` or `px`). Falls back to `resize_step_percent`.
+    #[serde(default)]
+    pub tiled_resize_step: Option<SizeAmount>,
+    /// Optional resize step for floating windows (`%` or `px`). Falls back to `tiled_resize_step`, then `resize_step_percent`.
+    #[serde(default)]
+    pub floating_resize_step: Option<SizeAmount>,
+    /// Optional keyboard move step for floating windows (`%` or `px`). Falls back to `floating_move_step_percent`.
+    #[serde(default)]
+    pub floating_move_step: Option<SizeAmount>,
+    /// Optional ordered preset list for cycling tiled window sizes (`%` or `px`).
+    #[serde(default)]
+    pub tiled_resize_presets: Option<Vec<SizeAmount>>,
+    /// Optional ordered preset list for cycling floating window sizes (`%` or `px`).
+    #[serde(default)]
+    pub floating_resize_presets: Option<Vec<SizeAmount>>,
     /// Win and a mouse button move and resize windows from anywhere inside them.
     #[serde(default = "default_true")]
     pub drag_with_win: bool,
+}
+
+impl InputSection {
+    pub fn effective_tiled_resize_step(&self) -> SizeAmount {
+        self.tiled_resize_step.unwrap_or_else(|| {
+            SizeAmount::Percent((self.resize_step_percent.clamp(1, 25) as u16) * 100)
+        })
+    }
+
+    pub fn effective_floating_resize_step(&self) -> SizeAmount {
+        self.floating_resize_step
+            .unwrap_or_else(|| self.effective_tiled_resize_step())
+    }
+
+    pub fn effective_floating_move_step(&self) -> SizeAmount {
+        self.floating_move_step.unwrap_or_else(|| {
+            SizeAmount::Percent((self.floating_move_step_percent.clamp(1, 100) as u16) * 100)
+        })
+    }
+
+    pub fn size_config(&self) -> SizeConfig {
+        SizeConfig {
+            tiled_resize_step: self.effective_tiled_resize_step(),
+            floating_resize_step: self.effective_floating_resize_step(),
+            floating_move_step: self.effective_floating_move_step(),
+            tiled_resize_presets: self.tiled_resize_presets.clone(),
+            floating_resize_presets: self.floating_resize_presets.clone(),
+        }
+    }
 }
 
 fn default_wincast_msg() -> String {
@@ -560,6 +800,11 @@ impl Default for InputSection {
             route_launcher_to_cursor_monitor: true,
             resize_step_percent: default_resize_step(),
             floating_move_step_percent: default_floating_move_step(),
+            tiled_resize_step: None,
+            floating_resize_step: None,
+            floating_move_step: None,
+            tiled_resize_presets: None,
+            floating_resize_presets: None,
             drag_with_win: true,
         }
     }
@@ -1002,6 +1247,37 @@ impl MotionConfig {
             return Err(ConfigError::Validation(
                 "input.floating_move_step_percent must be in 1..=100".to_owned(),
             ));
+        }
+        if let Some(step) = self.input.tiled_resize_step {
+            step.validate_step("input.tiled_resize_step", 5_000)?;
+        }
+        if let Some(step) = self.input.floating_resize_step {
+            step.validate_step("input.floating_resize_step", 5_000)?;
+        }
+        if let Some(step) = self.input.floating_move_step {
+            step.validate_step("input.floating_move_step", 10_000)?;
+        }
+        for (label, list) in [
+            (
+                "input.tiled_resize_presets",
+                &self.input.tiled_resize_presets,
+            ),
+            (
+                "input.floating_resize_presets",
+                &self.input.floating_resize_presets,
+            ),
+        ] {
+            if let Some(presets) = list {
+                if !(1..=16).contains(&presets.len()) {
+                    return Err(ConfigError::Validation(format!(
+                        "{label} must have 1..=16 entries (got {})",
+                        presets.len()
+                    )));
+                }
+                for item in presets {
+                    item.validate_step(label, 10_000)?;
+                }
+            }
         }
         let bindings = Bindings::compile(self).map_err(ConfigError::Validation)?;
         let mut seen = std::collections::HashSet::new();
@@ -1481,6 +1757,113 @@ mod tests {
                     "[input]\nfloating_move_step_percent = {invalid}"
                 ))
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn size_amount_parses_serializes_and_validates_all_formats() {
+        let cfg = MotionConfig::from_toml_str(
+            r#"
+            [input]
+            resize_step_percent = 3
+            floating_move_step_percent = 7
+            tiled_resize_step = 2.5
+            floating_resize_step = "80px"
+            floating_move_step = "64PX"
+            tiled_resize_presets = [33, "50%", "66.67%", "800px"]
+            floating_resize_presets = ["40%", 60, "960px"]
+            "#,
+        )
+        .expect("valid size amounts parse");
+
+        assert_eq!(cfg.input.tiled_resize_step, Some(SizeAmount::Percent(250)));
+        assert_eq!(cfg.input.floating_resize_step, Some(SizeAmount::Pixels(80)));
+        assert_eq!(cfg.input.floating_move_step, Some(SizeAmount::Pixels(64)));
+        assert_eq!(
+            cfg.input.tiled_resize_presets.as_deref(),
+            Some(
+                [
+                    SizeAmount::Percent(3_300),
+                    SizeAmount::Percent(5_000),
+                    SizeAmount::Percent(6_667),
+                    SizeAmount::Pixels(800),
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            cfg.input.floating_resize_presets.as_deref(),
+            Some(
+                [
+                    SizeAmount::Percent(4_000),
+                    SizeAmount::Percent(6_000),
+                    SizeAmount::Pixels(960),
+                ]
+                .as_slice()
+            )
+        );
+
+        // Display / JSON round-trip preserves unit and precision.
+        assert_eq!(SizeAmount::Percent(3_300).to_string(), "33%");
+        assert_eq!(SizeAmount::Percent(3_350).to_string(), "33.5%");
+        assert_eq!(SizeAmount::Percent(3_333).to_string(), "33.33%");
+        assert_eq!(SizeAmount::Pixels(400).to_string(), "400px");
+        let serialized = toml::to_string(&cfg.input).expect("input serializes");
+        let reparsed: InputSection = toml::from_str(&serialized).expect("input round-trips");
+        assert_eq!(reparsed, cfg.input);
+
+        // Backward-compatible fallbacks.
+        let legacy = MotionConfig::from_toml_str(
+            "[input]\nresize_step_percent = 4\nfloating_move_step_percent = 9",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.input.effective_tiled_resize_step(),
+            SizeAmount::Percent(400)
+        );
+        assert_eq!(
+            legacy.input.effective_floating_resize_step(),
+            SizeAmount::Percent(400)
+        );
+        assert_eq!(
+            legacy.input.effective_floating_move_step(),
+            SizeAmount::Percent(900)
+        );
+
+        let tiled_only =
+            MotionConfig::from_toml_str("[input]\ntiled_resize_step = \"5%\"").unwrap();
+        assert_eq!(
+            tiled_only.input.effective_floating_resize_step(),
+            SizeAmount::Percent(500)
+        );
+
+        // Invalid values and bounds are rejected.
+        for bad in [
+            r#"tiled_resize_step = 0"#,
+            r#"tiled_resize_step = -2"#,
+            r#"tiled_resize_step = 51"#,
+            r#"tiled_resize_step = "0%""#,
+            r#"tiled_resize_step = "51%""#,
+            r#"tiled_resize_step = "0px""#,
+            r#"tiled_resize_step = "-10px""#,
+            r#"tiled_resize_step = "10.5px""#,
+            r#"tiled_resize_step = "10001px""#,
+            r#"tiled_resize_step = "abc""#,
+            r#"tiled_resize_step = "3％""#,
+            r#"tiled_resize_step = "1é""#,
+            r#"tiled_resize_step = "€""#,
+            r#"floating_resize_step = "55%""#,
+            r#"floating_move_step = "101%""#,
+            r#"tiled_resize_presets = []"#,
+            r#"floating_resize_presets = []"#,
+            r#"tiled_resize_presets = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]"#,
+            r#"floating_resize_presets = ["101%"]"#,
+            r#"floating_resize_presets = ["0px"]"#,
+        ] {
+            assert!(
+                MotionConfig::from_toml_str(&format!("[input]\n{bad}")).is_err(),
+                "expected error for {bad}"
             );
         }
     }

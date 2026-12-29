@@ -71,6 +71,21 @@ pub enum ManagerCommand {
         axis: ResizeAxis,
         delta_percent: i32,
     },
+    /// Resize the focused window (tiled or floating) by its configured step amount.
+    ResizeStep {
+        axis: ResizeAxis,
+        grow: bool,
+    },
+    /// Resize the focused window (tiled or floating) by a DPI-scaled logical pixel delta.
+    ResizePx {
+        axis: ResizeAxis,
+        delta_px: i32,
+    },
+    /// Cycle the focused window (tiled or floating) through its configured size presets.
+    CycleSize {
+        axis: ResizeAxis,
+        reverse: bool,
+    },
     /// Another width or place for the focused column of a strip.
     Column(ColumnChange),
     /// The user turns the wheel over a strip.
@@ -392,6 +407,27 @@ impl CommandDispatcher {
                     reflow_suppressed_by_drag = true;
                 } else {
                     model.resize_focused(axis, delta_percent)?;
+                }
+            }
+            ManagerCommand::ResizeStep { axis, grow } => {
+                if model.dragging_window().is_some() {
+                    reflow_suppressed_by_drag = true;
+                } else {
+                    model.resize_step_focused(axis, grow)?;
+                }
+            }
+            ManagerCommand::ResizePx { axis, delta_px } => {
+                if model.dragging_window().is_some() {
+                    reflow_suppressed_by_drag = true;
+                } else {
+                    model.resize_px_focused(axis, delta_px)?;
+                }
+            }
+            ManagerCommand::CycleSize { axis, reverse } => {
+                if model.dragging_window().is_some() {
+                    reflow_suppressed_by_drag = true;
+                } else {
+                    model.cycle_size_focused(axis, reverse)?;
                 }
             }
             ManagerCommand::SwitchWorkspace { monitor, workspace } => {

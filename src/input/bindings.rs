@@ -233,13 +233,9 @@ impl Bindings {
                     axis,
                     delta_percent,
                 },
-                C::ResizeStep { axis, grow } => {
-                    let step = cfg.input.resize_step_percent.clamp(1, 25);
-                    M::Resize {
-                        axis,
-                        delta_percent: if grow { step } else { -step },
-                    }
-                }
+                C::ResizePx { axis, delta_px } => M::ResizePx { axis, delta_px },
+                C::ResizeStep { axis, grow } => M::ResizeStep { axis, grow },
+                C::CycleSize { axis, reverse } => M::CycleSize { axis, reverse },
                 C::ToggleFloating => M::ToggleFloating,
                 C::ToggleFullscreen => M::ToggleFullscreen,
                 C::ToggleMinimized => M::ToggleMinimized,
@@ -468,31 +464,29 @@ mod tests {
 
     #[test]
     fn the_resize_chords_work_in_both_styles_and_niri_has_its_own_height_keys() {
-        let step = |axis, delta_percent| {
-            (
-                InputAction::Command(M::Resize {
-                    axis,
-                    delta_percent,
-                }),
-                false,
-            )
-        };
+        let step = |axis, grow| (InputAction::Command(M::ResizeStep { axis, grow }), false);
         for style in ["niri", "hyprland"] {
             let config = format!("[layout]\nstyle = \"{style}\"");
-            assert_eq!(press(&config, "Alt+Plus"), step(ResizeAxis::Width, 2));
-            assert_eq!(press(&config, "Alt+Minus"), step(ResizeAxis::Width, -2));
+            assert_eq!(press(&config, "Alt+Plus"), step(ResizeAxis::Width, true));
+            assert_eq!(press(&config, "Alt+Minus"), step(ResizeAxis::Width, false));
             assert_eq!(
                 press(&config, "Alt+Shift+Plus"),
-                step(ResizeAxis::Height, 2)
+                step(ResizeAxis::Height, true)
             );
             assert_eq!(
                 press(&config, "Alt+Shift+Minus"),
-                step(ResizeAxis::Height, -2)
+                step(ResizeAxis::Height, false)
             );
         }
         let niri = "[layout]\nstyle = \"niri\"";
-        assert_eq!(press(niri, "Win+Shift+Plus"), step(ResizeAxis::Height, 2));
-        assert_eq!(press(niri, "Win+Shift+Minus"), step(ResizeAxis::Height, -2));
+        assert_eq!(
+            press(niri, "Win+Shift+Plus"),
+            step(ResizeAxis::Height, true)
+        );
+        assert_eq!(
+            press(niri, "Win+Shift+Minus"),
+            step(ResizeAxis::Height, false)
+        );
         // Win + Alt + Up and Down still group vertically in the style of Niri.
         for (keys, direction) in [
             ("Win+Alt+Up", Direction::Up),
@@ -526,16 +520,25 @@ mod tests {
         );
         assert_eq!(
             press(&config, "Win+Shift+Plus"),
-            step(ResizeAxis::Height, 5)
+            step(ResizeAxis::Height, true)
         );
         assert_eq!(
             press(&config, "Alt+Shift+Minus"),
-            step(ResizeAxis::Height, -5)
+            step(ResizeAxis::Height, false)
         );
-        assert_eq!(press(&config, "Ctrl+Alt+F11"), step(ResizeAxis::Height, 5));
-        assert_eq!(press(&config, "Ctrl+Alt+F12"), step(ResizeAxis::Height, -5));
-        assert_eq!(press(&config, "Ctrl+Alt+F9"), step(ResizeAxis::Width, 5));
-        assert_eq!(press(&config, "Ctrl+Alt+F10"), step(ResizeAxis::Width, -5));
+        assert_eq!(
+            press(&config, "Ctrl+Alt+F11"),
+            step(ResizeAxis::Height, true)
+        );
+        assert_eq!(
+            press(&config, "Ctrl+Alt+F12"),
+            step(ResizeAxis::Height, false)
+        );
+        assert_eq!(press(&config, "Ctrl+Alt+F9"), step(ResizeAxis::Width, true));
+        assert_eq!(
+            press(&config, "Ctrl+Alt+F10"),
+            step(ResizeAxis::Width, false)
+        );
         // An out-of-range resize_step_percent is rejected cleanly without overflow on -step.
         let overflow = "[input]\nresize_step_percent = -2147483648\n[bindings]\n\"Alt+Minus\" = \"resize --width -step\"\n";
         assert!(MotionConfig::from_toml_str(overflow).is_err());
@@ -679,5 +682,78 @@ mod tests {
         ] {
             assert!(MotionConfig::from_toml_str(&format!("[bindings]\n{text}")).is_err());
         }
+    }
+
+    #[test]
+    fn unified_resize_bindings_emit_step_px_and_cycle_commands() {
+        let cfg = r#"
+            [bindings]
+            "Win+Alt+Plus" = "resize --width step"
+            "Win+Alt+Minus" = "resize --width -step"
+            "Win+Alt+L" = "resize --width +120px"
+            "Win+Alt+H" = "resize --width -120px"
+            "Win+Alt+P" = "resize --width next"
+            "Win+Alt+O" = "resize --height previous"
+        "#;
+        assert_eq!(
+            press(cfg, "Win+Alt+Plus"),
+            (
+                InputAction::Command(M::ResizeStep {
+                    axis: ResizeAxis::Width,
+                    grow: true,
+                }),
+                false
+            )
+        );
+        assert_eq!(
+            press(cfg, "Win+Alt+Minus"),
+            (
+                InputAction::Command(M::ResizeStep {
+                    axis: ResizeAxis::Width,
+                    grow: false,
+                }),
+                false
+            )
+        );
+        assert_eq!(
+            press(cfg, "Win+Alt+L"),
+            (
+                InputAction::Command(M::ResizePx {
+                    axis: ResizeAxis::Width,
+                    delta_px: 120,
+                }),
+                false
+            )
+        );
+        assert_eq!(
+            press(cfg, "Win+Alt+H"),
+            (
+                InputAction::Command(M::ResizePx {
+                    axis: ResizeAxis::Width,
+                    delta_px: -120,
+                }),
+                false
+            )
+        );
+        assert_eq!(
+            press(cfg, "Win+Alt+P"),
+            (
+                InputAction::Command(M::CycleSize {
+                    axis: ResizeAxis::Width,
+                    reverse: false,
+                }),
+                false
+            )
+        );
+        assert_eq!(
+            press(cfg, "Win+Alt+O"),
+            (
+                InputAction::Command(M::CycleSize {
+                    axis: ResizeAxis::Height,
+                    reverse: true,
+                }),
+                false
+            )
+        );
     }
 }

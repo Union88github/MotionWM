@@ -429,6 +429,31 @@ impl<B: PlatformBackend> Controller<B> {
         self.execute_with_intent(intent, now_ns, prepare)
     }
 
+    fn prepare_floating_resize(
+        &mut self,
+        command: ManagerCommand,
+        axis: crate::layout::ResizeAxis,
+    ) -> ManagerCommand {
+        if let Some(focused) = self.model.focused_window()
+            && let Some(managed) = self.model.window(focused).copied()
+            && matches!(managed.mode, WindowMode::Floating { .. })
+            && let Some(fp) = managed.handle
+        {
+            if self.backend.fixed_size(fp.hwnd) {
+                return ManagerCommand::Resize {
+                    axis,
+                    delta_percent: 0,
+                };
+            }
+            if managed.min_size.is_none()
+                && let Some(min) = self.backend.minimum_size(fp)
+            {
+                let _ = self.model.set_min_size(focused, Some(min));
+            }
+        }
+        command
+    }
+
     pub(crate) fn execute_with_intent(
         &mut self,
         intent: MotionIntent,
@@ -440,7 +465,11 @@ impl<B: PlatformBackend> Controller<B> {
         let held = self.pace.take_held();
         let resizes = matches!(
             command,
-            ManagerCommand::Resize { .. } | ManagerCommand::DragEdges { .. }
+            ManagerCommand::Resize { .. }
+                | ManagerCommand::ResizeStep { .. }
+                | ManagerCommand::ResizePx { .. }
+                | ManagerCommand::CycleSize { .. }
+                | ManagerCommand::DragEdges { .. }
         );
         if !resizes {
             // This one starts from places that all windows have.
@@ -483,27 +512,38 @@ impl<B: PlatformBackend> Controller<B> {
                 && !self.model.is_paused()
                 && self.model.dragging_window().is_none() =>
             {
-                if let Some(focused) = self.model.focused_window()
-                    && let Some(managed) = self.model.window(focused).copied()
-                    && matches!(managed.mode, WindowMode::Floating { .. })
-                    && let Some(fp) = managed.handle
-                {
-                    if self.backend.fixed_size(fp.hwnd) {
-                        ManagerCommand::Resize {
-                            axis,
-                            delta_percent: 0,
-                        }
-                    } else {
-                        if managed.min_size.is_none()
-                            && let Some(min) = self.backend.minimum_size(fp)
-                        {
-                            let _ = self.model.set_min_size(focused, Some(min));
-                        }
-                        command
+                self.prepare_floating_resize(command, axis)
+            }
+            ManagerCommand::ResizeStep { axis, .. } | ManagerCommand::CycleSize { axis, .. }
+                if !self.model.is_paused() && self.model.dragging_window().is_none() =>
+            {
+                self.prepare_floating_resize(command, axis)
+            }
+            ManagerCommand::Column(
+                change @ (crate::model::ColumnChange::NextWidth
+                | crate::model::ColumnChange::PreviousWidth),
+            ) if !self.model.is_paused() && self.model.dragging_window().is_none() => {
+                let focused_is_floating = self
+                    .model
+                    .focused_window()
+                    .and_then(|id| self.model.window(id))
+                    .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }));
+                let cmd = if focused_is_floating {
+                    ManagerCommand::CycleSize {
+                        axis: crate::layout::ResizeAxis::Width,
+                        reverse: change == crate::model::ColumnChange::PreviousWidth,
                     }
                 } else {
                     command
-                }
+                };
+                self.prepare_floating_resize(cmd, crate::layout::ResizeAxis::Width)
+            }
+            ManagerCommand::ResizePx { axis, delta_px }
+                if delta_px != 0
+                    && !self.model.is_paused()
+                    && self.model.dragging_window().is_none() =>
+            {
+                self.prepare_floating_resize(command, axis)
             }
             _ => command,
         };
@@ -2261,6 +2301,9 @@ fn classify_transition(
             TransitionKind::SmallAdjustment
         }
         ManagerCommand::Resize { .. }
+        | ManagerCommand::ResizeStep { .. }
+        | ManagerCommand::ResizePx { .. }
+        | ManagerCommand::CycleSize { .. }
         | ManagerCommand::DragEdges { .. }
         | ManagerCommand::EndUserDrag => TransitionKind::SmallAdjustment,
         _ => TransitionKind::ReflowOrSwap,

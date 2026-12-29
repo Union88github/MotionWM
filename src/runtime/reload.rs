@@ -738,7 +738,7 @@ impl LiveSession {
         if ipc_outcome.reloaded {
             self.controller
                 .model_mut()
-                .set_floating_move_step_percent(self.config.input.floating_move_step_percent);
+                .set_size_config(self.config.input.size_config());
             self.end_overview();
             self.end_drags(now_ns);
             self.desktop.supersede_reload();

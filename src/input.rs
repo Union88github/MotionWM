@@ -508,9 +508,11 @@ impl HotkeyRouter {
             }
             KeyState::Resize => {
                 return KeyDecision::plain(match self.binding(ev.vk) {
-                    InputAction::Command(command @ ManagerCommand::Resize { .. }) => {
-                        InputAction::Repeat(command)
-                    }
+                    InputAction::Command(
+                        command @ (ManagerCommand::Resize { .. }
+                        | ManagerCommand::ResizeStep { .. }
+                        | ManagerCommand::ResizePx { .. }),
+                    ) => InputAction::Repeat(command),
                     _ => InputAction::Consume,
                 });
             }
@@ -536,7 +538,11 @@ impl HotkeyRouter {
         };
         self.keys[index] = match action {
             InputAction::PassThrough => KeyState::Passed,
-            InputAction::Command(ManagerCommand::Resize { .. }) => KeyState::Resize,
+            InputAction::Command(
+                ManagerCommand::Resize { .. }
+                | ManagerCommand::ResizeStep { .. }
+                | ManagerCommand::ResizePx { .. },
+            ) => KeyState::Resize,
             InputAction::Grab(_) => KeyState::Grab,
             InputAction::Command(ManagerCommand::SwitchWorkspace { .. })
                 if self.win_down() && self.is_workspace_digit(ev.vk) =>
@@ -715,18 +721,17 @@ impl HotkeyRouter {
                 }
             }
             if shift && self.niri_style {
-                let step = self.resize_step_percent;
                 match key {
                     vk::OEM_PLUS => {
-                        return InputAction::Command(ManagerCommand::Resize {
+                        return InputAction::Command(ManagerCommand::ResizeStep {
                             axis: ResizeAxis::Height,
-                            delta_percent: step,
+                            grow: true,
                         });
                     }
                     vk::OEM_MINUS => {
-                        return InputAction::Command(ManagerCommand::Resize {
+                        return InputAction::Command(ManagerCommand::ResizeStep {
                             axis: ResizeAxis::Height,
-                            delta_percent: -step,
+                            grow: false,
                         });
                     }
                     _ => {}
@@ -737,27 +742,26 @@ impl HotkeyRouter {
 
         // Resize mode (Alt + Shift + E): H/J/K/L or arrows resize; Esc/Enter exits.
         if self.resize_mode && !shift && !alt {
-            let step = self.resize_step_percent;
             return match key {
                 vk::ESCAPE | vk::RETURN => {
                     self.change_mode(bindings::Mode::Custom(None));
                     InputAction::Consume
                 }
-                vk::KEY_H | vk::LEFT => InputAction::Command(ManagerCommand::Resize {
+                vk::KEY_H | vk::LEFT => InputAction::Command(ManagerCommand::ResizeStep {
                     axis: ResizeAxis::Width,
-                    delta_percent: -step,
+                    grow: false,
                 }),
-                vk::KEY_L | vk::RIGHT => InputAction::Command(ManagerCommand::Resize {
+                vk::KEY_L | vk::RIGHT => InputAction::Command(ManagerCommand::ResizeStep {
                     axis: ResizeAxis::Width,
-                    delta_percent: step,
+                    grow: true,
                 }),
-                vk::KEY_K | vk::UP => InputAction::Command(ManagerCommand::Resize {
+                vk::KEY_K | vk::UP => InputAction::Command(ManagerCommand::ResizeStep {
                     axis: ResizeAxis::Height,
-                    delta_percent: step,
+                    grow: true,
                 }),
-                vk::KEY_J | vk::DOWN => InputAction::Command(ManagerCommand::Resize {
+                vk::KEY_J | vk::DOWN => InputAction::Command(ManagerCommand::ResizeStep {
                     axis: ResizeAxis::Height,
-                    delta_percent: -step,
+                    grow: false,
                 }),
                 _ => InputAction::Consume,
             };
@@ -765,18 +769,17 @@ impl HotkeyRouter {
 
         // Alt / Alt+Shift chords.
         if alt {
-            let step = self.resize_step_percent;
             if shift {
                 return match key {
                     vk::KEY_F => InputAction::Command(ManagerCommand::ToggleFullscreen),
                     vk::KEY_T => InputAction::Command(ManagerCommand::ToggleFocusFloating),
-                    vk::OEM_PLUS => InputAction::Command(ManagerCommand::Resize {
+                    vk::OEM_PLUS => InputAction::Command(ManagerCommand::ResizeStep {
                         axis: ResizeAxis::Height,
-                        delta_percent: step,
+                        grow: true,
                     }),
-                    vk::OEM_MINUS => InputAction::Command(ManagerCommand::Resize {
+                    vk::OEM_MINUS => InputAction::Command(ManagerCommand::ResizeStep {
                         axis: ResizeAxis::Height,
-                        delta_percent: -step,
+                        grow: false,
                     }),
                     vk::KEY_E => {
                         self.change_mode(bindings::Mode::Resize);
@@ -793,13 +796,13 @@ impl HotkeyRouter {
                 vk::KEY_T => InputAction::Command(ManagerCommand::ToggleFloating),
                 vk::KEY_X => InputAction::Command(ManagerCommand::ToggleSplitAxis),
                 vk::KEY_P => InputAction::Command(ManagerCommand::TogglePause),
-                vk::OEM_PLUS => InputAction::Command(ManagerCommand::Resize {
+                vk::OEM_PLUS => InputAction::Command(ManagerCommand::ResizeStep {
                     axis: ResizeAxis::Width,
-                    delta_percent: step,
+                    grow: true,
                 }),
-                vk::OEM_MINUS => InputAction::Command(ManagerCommand::Resize {
+                vk::OEM_MINUS => InputAction::Command(ManagerCommand::ResizeStep {
                     axis: ResizeAxis::Width,
-                    delta_percent: -step,
+                    grow: false,
                 }),
                 _ => InputAction::PassThrough,
             };
@@ -1096,9 +1099,9 @@ mod tests {
     fn a_resize_key_that_stays_down_repeats_and_a_second_tap_does_not() {
         let mut router = HotkeyRouter::default();
         let mut key = |vk, is_key_down| router.on_key(KeyEvent { vk, is_key_down });
-        let wider = ManagerCommand::Resize {
+        let wider = ManagerCommand::ResizeStep {
             axis: ResizeAxis::Width,
-            delta_percent: 2,
+            grow: true,
         };
         key(vk::LALT, true);
         for _ in 0..2 {

@@ -308,9 +308,9 @@ fn hotkey_router_preserves_bare_win_wincast_all_chords_and_resize_mode() {
             vk: vk::KEY_L,
             is_key_down: true
         }),
-        InputAction::Command(ManagerCommand::Resize {
+        InputAction::Command(ManagerCommand::ResizeStep {
             axis: ResizeAxis::Width,
-            delta_percent: 2
+            grow: true,
         })
     );
     assert_eq!(

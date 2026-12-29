@@ -1,4 +1,5 @@
 use motionwm::commands::{CommandDispatcher, ManagerCommand};
+use motionwm::config::MotionConfig;
 use motionwm::layout::{
     Direction, MonitorSpec, Rect, ResizeAxis, SplitAxis, TilePlacement, WindowId,
 };
@@ -1468,4 +1469,442 @@ mod dragged_edges {
             WindowMode::Floating { rect, .. } if rect == custom
         ));
     }
+}
+
+#[test]
+fn unified_resize_step_and_px_use_tiled_vs_floating_config_and_dpi() {
+    let config = MotionConfig::from_toml_str(
+        r#"
+        [gaps]
+        inner_logical_px = 0
+        outer_logical_px = 0
+
+        [input]
+        tiled_resize_step = "10%"
+        floating_resize_step = "80px"
+        floating_move_step = "60px"
+        "#,
+    )
+    .unwrap();
+    let specs = vec![MonitorSpec {
+        id: "hidpi".into(),
+        monitor_rect: Rect::new(0, 0, 1800, 1200),
+        work_rect: Rect::new(0, 0, 1800, 1200),
+        dpi: 144, // 1.5x scaling
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    }];
+    let mut model = WorkspaceModel::new(specs, 0).unwrap();
+    model.follow_config(None, &config, false);
+
+    // Two tiled windows: EqualColumns starts at 900px each; +10% tiled_resize_step => +180px.
+    model
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    model
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    model.focus_window(WindowId(1)).unwrap();
+    assert_eq!(tile(&model, 1).width, 900);
+    model.resize_step_focused(ResizeAxis::Width, true).unwrap();
+    assert_eq!(tile(&model, 1).width, 1080);
+
+    // Explicit logical pixel delta on tiled window: 60 logical px * 1.5 = 90 physical px.
+    model.resize_px_focused(ResizeAxis::Width, 60).unwrap();
+    assert_eq!(tile(&model, 1).width, 1170);
+
+    // Floating window: uses floating_resize_step (80 logical px * 1.5 = 120 physical px).
+    model
+        .open_window(
+            WindowId(3),
+            None,
+            Some(0),
+            Some(1),
+            Some(Rect::new(600, 400, 500, 400)),
+        )
+        .unwrap();
+    model.resize_step_focused(ResizeAxis::Width, true).unwrap();
+    assert_eq!(tile(&model, 3), Rect::new(540, 400, 620, 400));
+
+    // Floating move step in logical px: 60 * 1.5 = 90 physical px.
+    model.move_direction(Direction::Right).unwrap();
+    assert_eq!(tile(&model, 3).x, 630);
+    model.move_direction(Direction::Down).unwrap();
+    assert_eq!(tile(&model, 3).y, 490);
+
+    // Hot-reload via follow_config immediately updates step config and 100% edge-snap.
+    let updated = MotionConfig::from_toml_str(
+        r#"
+        [gaps]
+        inner_logical_px = 0
+        outer_logical_px = 0
+
+        [input]
+        floating_resize_step = "10%"
+        floating_move_step = "100%"
+        "#,
+    )
+    .unwrap();
+    model.follow_config(Some(&config.layout), &updated, false);
+    model.resize_step_focused(ResizeAxis::Width, true).unwrap();
+    assert_eq!(tile(&model, 3).width, 620 + 180);
+    model.move_direction(Direction::Right).unwrap();
+    assert_eq!(tile(&model, 3).x, 1800 - 800);
+}
+
+#[test]
+fn cycle_size_and_column_width_work_on_floating_and_all_tiled_layouts() {
+    use motionwm::model::ColumnChange;
+
+    let config = MotionConfig::from_toml_str(
+        r#"
+        [gaps]
+        inner_logical_px = 0
+        outer_logical_px = 0
+
+        [input]
+        tiled_resize_presets = ["30%", "50%", "70%"]
+        floating_resize_presets = ["400px", "600px", "800px"]
+        "#,
+    )
+    .unwrap();
+    let spec = MonitorSpec {
+        id: "primary".into(),
+        monitor_rect: Rect::new(0, 0, 1200, 800),
+        work_rect: Rect::new(0, 0, 1200, 800),
+        dpi: 96,
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+
+    // EqualColumns + Floating
+    let mut model = WorkspaceModel::new(vec![spec.clone()], 0).unwrap();
+    model.follow_config(None, &config, false);
+    model
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    model
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    model.focus_window(WindowId(1)).unwrap();
+    assert_eq!(tile(&model, 1).width, 600); // 50%
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 1).width, 840); // 70%
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 1).width, 360); // wraps to 30%
+    model.change_column(ColumnChange::NextWidth);
+    assert_eq!(tile(&model, 1).width, 600); // Win+Alt+W works on EqualColumns too
+
+    // Min-size rollback on tiled preset cycle.
+    model.set_min_size(WindowId(1), Some((500, 100))).unwrap();
+    assert!(model.cycle_size_focused(ResizeAxis::Width, true).is_err());
+    assert_eq!(tile(&model, 1).width, 600);
+
+    // Floating presets cycle around center, wrap, and respect min_size & clamping.
+    model
+        .open_window(
+            WindowId(3),
+            None,
+            Some(0),
+            Some(1),
+            Some(Rect::new(400, 200, 400, 300)),
+        )
+        .unwrap();
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 3).width, 600);
+    assert_eq!(tile(&model, 3).x, 300); // centered around x=600
+    model.change_column(ColumnChange::NextWidth); // Win+Alt+W works on floating windows
+    assert_eq!(tile(&model, 3).width, 800);
+    assert_eq!(tile(&model, 3).x, 200);
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 3).width, 400); // wraps to 400px
+    model.set_min_size(WindowId(3), Some((550, 100))).unwrap();
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 3).width, 550); // clamped 400px preset -> 550
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 3).width, 600);
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 3).width, 800);
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 3).width, 550); // wraps to clamped minimum
+
+    // VerticalStack
+    let mut stack = WorkspaceModel::new(vec![spec.clone()], 0).unwrap();
+    stack.follow_config(None, &config, false);
+    stack
+        .set_workspace_layout_mode(0, 1, LayoutMode::VerticalStack)
+        .unwrap();
+    stack
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    stack
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    stack.focus_window(WindowId(1)).unwrap();
+    let initial_w = tile(&stack, 1).width;
+    stack.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&stack, 1).width, 840); // 70%
+    assert_ne!(tile(&stack, 1).width, initial_w);
+    stack.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&stack, 1).width, 360); // 30%
+
+    // Dwindle
+    let mut dwindle = WorkspaceModel::new(vec![spec.clone()], 0).unwrap();
+    dwindle.follow_config(None, &config, false);
+    dwindle
+        .set_workspace_layout_mode(0, 1, LayoutMode::Dwindle)
+        .unwrap();
+    dwindle
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    dwindle
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    dwindle.focus_window(WindowId(1)).unwrap();
+    dwindle
+        .cycle_size_focused(ResizeAxis::Width, false)
+        .unwrap();
+    assert_eq!(tile(&dwindle, 1).width, 840);
+    dwindle.cycle_size_focused(ResizeAxis::Width, true).unwrap();
+    assert_eq!(tile(&dwindle, 1).width, 600);
+
+    // Scrolling (uses tiled_resize_presets when set)
+    let mut scrolling = WorkspaceModel::new(vec![spec], 0).unwrap();
+    scrolling.follow_config(None, &config, false);
+    scrolling
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+    scrolling
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    scrolling
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    scrolling.focus_window(WindowId(1)).unwrap();
+    scrolling
+        .cycle_size_focused(ResizeAxis::Width, false)
+        .unwrap();
+    assert_eq!(tile(&scrolling, 1).width, 840);
+    scrolling.change_column(ColumnChange::PreviousWidth);
+    assert_eq!(tile(&scrolling, 1).width, 600);
+}
+
+#[test]
+fn close_pixel_presets_and_oversized_min_size_do_not_skip_or_shrink() {
+    // Closely-spaced pixel presets on a 4K display must step cleanly without skipping or wrapping early.
+    let uhd = MonitorSpec {
+        id: "uhd".into(),
+        monitor_rect: Rect::new(0, 0, 3840, 2160),
+        work_rect: Rect::new(0, 0, 3840, 2160),
+        dpi: 96,
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let config = MotionConfig::from_toml_str(
+        r#"
+        [input]
+        floating_resize_presets = ["640px", "650px", "660px"]
+        "#,
+    )
+    .unwrap();
+    let mut model = WorkspaceModel::new(vec![uhd.clone()], 0).unwrap();
+    model.follow_config(None, &config, false);
+    model
+        .open_window(
+            WindowId(1),
+            None,
+            Some(0),
+            Some(1),
+            Some(Rect::new(100, 100, 640, 500)),
+        )
+        .unwrap();
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 1).width, 650);
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 1).width, 660);
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&model, 1).width, 640);
+
+    // A floating window whose app minimum exceeds the display usable span must not be shrunk below app_min.
+    let small = MonitorSpec {
+        id: "small".into(),
+        monitor_rect: Rect::new(0, 0, 1024, 728),
+        work_rect: Rect::new(0, 0, 1024, 728),
+        dpi: 96,
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let mut small_model = WorkspaceModel::new(vec![small], 0).unwrap();
+    small_model.follow_config(None, &config, false);
+    small_model
+        .open_window(
+            WindowId(1),
+            None,
+            Some(0),
+            Some(1),
+            Some(Rect::new(0, 0, 640, 900)),
+        )
+        .unwrap();
+    small_model
+        .set_min_size(WindowId(1), Some((400, 900)))
+        .unwrap();
+    small_model
+        .cycle_size_focused(ResizeAxis::Height, false)
+        .unwrap();
+    assert_eq!(tile(&small_model, 1).height, 900);
+
+    // Distinct floating presets 1px apart must cycle without being dropped by tolerance.
+    let adjacent_cfg = MotionConfig::from_toml_str(
+        r#"
+        [input]
+        floating_resize_presets = ["640px", "641px", "642px"]
+        "#,
+    )
+    .unwrap();
+    let mut adj = WorkspaceModel::new(vec![uhd.clone()], 0).unwrap();
+    adj.follow_config(None, &adjacent_cfg, false);
+    adj.open_window(
+        WindowId(1),
+        None,
+        Some(0),
+        Some(1),
+        Some(Rect::new(100, 100, 640, 500)),
+    )
+    .unwrap();
+    adj.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&adj, 1).width, 641);
+    adj.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&adj, 1).width, 642);
+    adj.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&adj, 1).width, 640);
+
+    // Scrolling strip pixel presets include the physical strip gap and don't skip close 4K presets.
+    let gapped = MonitorSpec {
+        id: "gapped".into(),
+        monitor_rect: Rect::new(0, 0, 1200, 800),
+        work_rect: Rect::new(0, 0, 1200, 800),
+        dpi: 96,
+        inner_gap_logical_px: 100,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let strip_cfg = MotionConfig::from_toml_str(
+        r#"
+        [gaps]
+        inner_logical_px = 100
+        outer_logical_px = 0
+        [input]
+        tiled_resize_presets = ["600px", "800px"]
+        "#,
+    )
+    .unwrap();
+    let mut strip = WorkspaceModel::new(vec![gapped.clone()], 0).unwrap();
+    strip.follow_config(None, &strip_cfg, false);
+    strip
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+    strip
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    strip
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    strip.focus_window(WindowId(1)).unwrap();
+    strip.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    assert_eq!(tile(&strip, 1).width, 600);
+
+    // EqualColumns pixel resize uses distributable span (subtracting inter-window gap).
+    let mut eq = WorkspaceModel::new(vec![gapped], 0).unwrap();
+    eq.follow_config(None, &strip_cfg, false);
+    eq.set_workspace_layout_mode(0, 1, LayoutMode::EqualColumns)
+        .unwrap();
+    eq.open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    eq.open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    eq.focus_window(WindowId(1)).unwrap();
+    let before_w = tile(&eq, 1).width;
+    eq.resize_px_focused(ResizeAxis::Width, 100).unwrap();
+    assert_eq!(tile(&eq, 1).width, before_w + 100);
+
+    // 4K scrolling strip close pixel presets don't skip 650px under legacy 50bps tolerance.
+    let strip_4k_cfg = MotionConfig::from_toml_str(
+        r#"
+        [gaps]
+        inner_logical_px = 0
+        outer_logical_px = 0
+        [input]
+        tiled_resize_presets = ["640px", "650px", "660px"]
+        "#,
+    )
+    .unwrap();
+    let mut strip_4k = WorkspaceModel::new(vec![uhd], 0).unwrap();
+    strip_4k.follow_config(None, &strip_4k_cfg, false);
+    strip_4k
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+    strip_4k
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    strip_4k
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    strip_4k.focus_window(WindowId(1)).unwrap();
+    strip_4k
+        .cycle_size_focused(ResizeAxis::Width, false)
+        .unwrap();
+    assert_eq!(tile(&strip_4k, 1).width, 640);
+    strip_4k
+        .cycle_size_focused(ResizeAxis::Width, false)
+        .unwrap();
+    assert_eq!(tile(&strip_4k, 1).width, 650);
+    strip_4k
+        .cycle_size_focused(ResizeAxis::Width, false)
+        .unwrap();
+    assert_eq!(tile(&strip_4k, 1).width, 660);
+
+    // Small total tile weights after closing a grown neighbor must not stall backward preset cycling.
+    let small_weight_spec = MonitorSpec {
+        id: "wide".into(),
+        monitor_rect: Rect::new(0, 0, 3000, 1000),
+        work_rect: Rect::new(0, 0, 3000, 1000),
+        dpi: 96,
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let small_weight_cfg = MotionConfig::from_toml_str(
+        r#"
+        [gaps]
+        inner_logical_px = 0
+        outer_logical_px = 0
+        [input]
+        tiled_resize_presets = ["30%", "50%", "70%"]
+        "#,
+    )
+    .unwrap();
+    let mut sw = WorkspaceModel::new(vec![small_weight_spec], 0).unwrap();
+    sw.follow_config(None, &small_weight_cfg, false);
+    sw.set_workspace_layout_mode(0, 1, LayoutMode::EqualColumns)
+        .unwrap();
+    for id in 1..=3 {
+        sw.open_window(WindowId(id), None, Some(0), Some(1), None)
+            .unwrap();
+    }
+    sw.focus_window(WindowId(1)).unwrap();
+    sw.resize_focused(ResizeAxis::Width, 50).unwrap();
+    sw.resize_px_focused(ResizeAxis::Width, 350).unwrap();
+    sw.close_window(Some(WindowId(1))).unwrap();
+    sw.focus_window(WindowId(2)).unwrap();
+    let before = tile(&sw, 2).width;
+    sw.cycle_size_focused(ResizeAxis::Width, true).unwrap();
+    assert!(
+        tile(&sw, 2).width < before,
+        "backward preset cycle must shrink from {before}, got {}",
+        tile(&sw, 2).width
+    );
 }

@@ -93,16 +93,47 @@ namespace MotionWM.Desktop
         // A style has a table of shortcuts, [niri.bindings]. Written in another way, they stay hidden from the forms.
         static readonly Regex StyleSection = new Regex(@"^\[\s*(hyprland|niri)\s*\]");
         static readonly Regex SimpleKey = new Regex(@"^[\w-]+\s*=");
+        static int UpdateBracketDepth(string line, int depth)
+        {
+            bool inBasic = false, inLiteral = false, escape = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (inBasic)
+                {
+                    if (escape) { escape = false; continue; }
+                    if (c == '\\') escape = true;
+                    else if (c == '"') inBasic = false;
+                }
+                else if (inLiteral)
+                {
+                    if (c == '\'') inLiteral = false;
+                }
+                else if (c == '#') break;
+                else if (c == '"') inBasic = true;
+                else if (c == '\'') inLiteral = true;
+                else if (c == '[') depth++;
+                else if (c == ']' && depth > 0) depth--;
+            }
+            return depth;
+        }
+
         public bool CanEdit
         {
             get
             {
                 if (Text.Contains("'''") || Text.Contains("\"\"\"")) return false;
                 bool root = true, checkKeys = true, style = false;
+                int bracketDepth = 0;
                 foreach (string line in Text.Split('\n'))
                 {
                     string s = line.TrimStart();
                     if (s.Length == 0 || s[0] == '#') continue;
+                    if (bracketDepth > 0)
+                    {
+                        bracketDepth = UpdateBracketDepth(s, bracketDepth);
+                        continue;
+                    }
                     if (s[0] == '[')
                     {
                         root = false;
@@ -113,8 +144,9 @@ namespace MotionWM.Desktop
                     }
                     else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
                     else if (root && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|updates|bar_compat|bindings|hyprland|niri)\s*=")) return false;
+                    else bracketDepth = UpdateBracketDepth(s, 0);
                 }
-                return true;
+                return bracketDepth == 0;
             }
         }
 
@@ -286,6 +318,76 @@ namespace MotionWM.Desktop
                 pos++;
             }
             return list.ToArray();
+        }
+
+        public string[] GetSizeArray(string section, string key)
+        {
+            int start, end;
+            if (!FindArraySpan(section, key, out start, out end)) return new string[0];
+            string inner = Text.Substring(start + 1, end - start - 2);
+            var list = new List<string>();
+            int pos = 0;
+            while (pos < inner.Length)
+            {
+                char c = inner[pos];
+                if (c == '#')
+                {
+                    int nl = inner.IndexOf('\n', pos);
+                    if (nl < 0) break;
+                    pos = nl + 1;
+                    continue;
+                }
+                if (c == '\'' || c == '"')
+                {
+                    Match item = ArrayItem.Match(inner, pos);
+                    if (!item.Success || item.Index != pos) break;
+                    list.Add(Plain(item.Value));
+                    pos = item.Index + item.Length;
+                    continue;
+                }
+                if (c == ',' || char.IsWhiteSpace(c)) { pos++; continue; }
+                int next = pos;
+                while (next < inner.Length && inner[next] != ',' && inner[next] != '#' && !char.IsWhiteSpace(inner[next])) next++;
+                list.Add(inner.Substring(pos, next - pos));
+                pos = next;
+            }
+            return list.ToArray();
+        }
+
+        public void RemoveArray(string section, string key)
+        {
+            int start, end;
+            if (!FindArraySpan(section, key, out start, out end)) return;
+            int lineStart = Text.LastIndexOf('\n', start);
+            lineStart = lineStart < 0 ? 0 : lineStart + 1;
+            int lineEnd = end;
+            while (lineEnd < Text.Length && (Text[lineEnd] == ' ' || Text[lineEnd] == '\t' || Text[lineEnd] == '\r')) lineEnd++;
+            if (lineEnd < Text.Length && Text[lineEnd] == '#')
+            {
+                int nl = Text.IndexOf('\n', lineEnd);
+                lineEnd = nl < 0 ? Text.Length : nl;
+            }
+            if (lineEnd < Text.Length && Text[lineEnd] == '\n') lineEnd++;
+            Text = Text.Remove(lineStart, lineEnd - lineStart);
+        }
+
+        public void SetInlineStringArray(string section, string key, IList<string> values)
+        {
+            if (!CanEdit) throw new InvalidOperationException("Use the TOML editor for this configuration.");
+            var parts = new List<string>();
+            if (values != null)
+            {
+                for (int i = 0; i < values.Count; i++)
+                    parts.Add(QuoteLiteralOrBasic(values[i]));
+            }
+            string raw = "[" + string.Join(", ", parts.ToArray()) + "]";
+            int start, end;
+            if (FindArraySpan(section, key, out start, out end))
+            {
+                Text = Text.Remove(start, end - start).Insert(start, raw);
+                return;
+            }
+            Set(section, key, raw);
         }
 
         public void SetStringArray(string section, string key, IList<string> values)
