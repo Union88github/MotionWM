@@ -148,9 +148,9 @@ impl WorkspaceModel {
                 if usable_span <= 0 {
                     return Ok(());
                 }
-                let mag =
-                    ((i64::from(usable_span) * i64::from(delta_percent.unsigned_abs()) + 50) / 100)
-                        .max(1) as i32;
+                let mag = ((i64::from(usable_span) * i64::from(delta_percent.unsigned_abs()) + 50)
+                    / 100)
+                    .max(1) as i32;
                 let delta_px = if delta_percent > 0 { mag } else { -mag };
                 return self.resize_floating_px(focused, axis, delta_px);
             }
@@ -160,11 +160,7 @@ impl WorkspaceModel {
     }
 
     /// Resizes the focused window (tiled or floating) by its configured step amount.
-    pub fn resize_step_focused(
-        &mut self,
-        axis: ResizeAxis,
-        grow: bool,
-    ) -> Result<(), ModelError> {
+    pub fn resize_step_focused(&mut self, axis: ResizeAxis, grow: bool) -> Result<(), ModelError> {
         let m_idx = self.focused_monitor;
         let ws_idx = self.monitors[m_idx].active_workspace;
         let focused = self.monitors[m_idx].workspaces[ws_idx]
@@ -198,11 +194,7 @@ impl WorkspaceModel {
     }
 
     /// Resizes the focused window (tiled or floating) by a DPI-scaled logical pixel delta.
-    pub fn resize_px_focused(
-        &mut self,
-        axis: ResizeAxis,
-        delta_px: i32,
-    ) -> Result<(), ModelError> {
+    pub fn resize_px_focused(&mut self, axis: ResizeAxis, delta_px: i32) -> Result<(), ModelError> {
         if delta_px == 0 {
             return Ok(());
         }
@@ -217,9 +209,7 @@ impl WorkspaceModel {
         let phys_delta = if delta_px > 0 { phys_mag } else { -phys_mag };
         match self.windows.get(&focused).map(|w| w.mode) {
             Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }) => Ok(()),
-            Some(WindowMode::Floating { .. }) => {
-                self.resize_floating_px(focused, axis, phys_delta)
-            }
+            Some(WindowMode::Floating { .. }) => self.resize_floating_px(focused, axis, phys_delta),
             _ => {
                 let reference_span = self.tiled_reference_span(m_idx, ws_idx, axis);
                 if reference_span <= 0 {
@@ -336,7 +326,8 @@ impl WorkspaceModel {
             return Ok(());
         }
         let dpi = mon.spec.dpi;
-        let (cur, usable_span, app_min, floor) = floating_axis_metrics(rect, usable, min_size, dpi, axis);
+        let (cur, usable_span, app_min, floor) =
+            floating_axis_metrics(rect, usable, min_size, dpi, axis);
         let min_span = app_min.max(floor).min(usable_span).max(1);
         let max_span = usable_span.max(1);
         let presets = self
@@ -352,7 +343,7 @@ impl WorkspaceModel {
         let Some(target) = next_preset_value(cur, &resolved, reverse, tolerance) else {
             return Ok(());
         };
-        self.set_floating_span(window, axis, target, max_span)
+        self.set_floating_span(window, axis, target)
     }
 
     fn cycle_tiled_size(
@@ -443,9 +434,10 @@ impl WorkspaceModel {
                     return Ok(());
                 };
                 let ratio = if index == 0 { next } else { 10_000 - next };
-                ws.main_ratio_bps =
-                    ratio.clamp(i32::from(MIN_SPLIT_RATIO_BPS), i32::from(MAX_SPLIT_RATIO_BPS))
-                        as u16;
+                ws.main_ratio_bps = ratio.clamp(
+                    i32::from(MIN_SPLIT_RATIO_BPS),
+                    i32::from(MAX_SPLIT_RATIO_BPS),
+                ) as u16;
             }
             TiledResizeTarget::Weights(range) => {
                 let offset = index - range.start;
@@ -458,8 +450,8 @@ impl WorkspaceModel {
                 let siblings = (tiles.len() - 1) as i64;
                 let min_bps = ((min_weight * 10_000 + total - 1) / total) as i32;
                 let max_bps = (((total - siblings * min_weight) * 10_000) / total) as i32;
-                let current = ((i64::from(tiles[offset].weight) * 10_000 + total / 2) / total)
-                    as i32;
+                let current =
+                    ((i64::from(tiles[offset].weight) * 10_000 + total / 2) / total) as i32;
                 let resolved = resolve_bps(presets, min_bps.min(max_bps), max_bps.max(min_bps));
                 let Some(next) = next_preset_value(current, &resolved, reverse, 50) else {
                     return Ok(());
@@ -535,7 +527,8 @@ impl WorkspaceModel {
             return Ok(());
         }
         let dpi = mon.spec.dpi;
-        let (cur, usable_span, app_min, floor) = floating_axis_metrics(rect, usable, min_size, dpi, axis);
+        let (cur, usable_span, app_min, floor) =
+            floating_axis_metrics(rect, usable, min_size, dpi, axis);
         let max_span = usable_span.max(cur);
         let next = if delta_px > 0 {
             let grow_min = app_min.min(max_span).max(1);
@@ -546,7 +539,7 @@ impl WorkspaceModel {
             (i64::from(cur) + i64::from(delta_px)).clamp(i64::from(min_span), i64::from(max_span))
                 as i32
         };
-        self.set_floating_span(window, axis, next, max_span)
+        self.set_floating_span(window, axis, next)
     }
 
     fn set_floating_span(
@@ -554,7 +547,6 @@ impl WorkspaceModel {
         window: WindowId,
         axis: ResizeAxis,
         next: i32,
-        _max_span: i32,
     ) -> Result<(), ModelError> {
         let Some(managed) = self.windows.get_mut(&window) else {
             return Ok(());

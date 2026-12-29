@@ -514,11 +514,15 @@ impl<B: PlatformBackend> Controller<B> {
             {
                 self.prepare_floating_resize(command, axis)
             }
-            ManagerCommand::ResizeStep { axis, .. }
-            | ManagerCommand::CycleSize { axis, .. }
+            ManagerCommand::ResizeStep { axis, .. } | ManagerCommand::CycleSize { axis, .. }
                 if !self.model.is_paused() && self.model.dragging_window().is_none() =>
             {
                 self.prepare_floating_resize(command, axis)
+            }
+            ManagerCommand::Column(
+                crate::model::ColumnChange::NextWidth | crate::model::ColumnChange::PreviousWidth,
+            ) if !self.model.is_paused() && self.model.dragging_window().is_none() => {
+                self.prepare_floating_resize(command, crate::layout::ResizeAxis::Width)
             }
             ManagerCommand::ResizePx { axis, delta_px }
                 if delta_px != 0

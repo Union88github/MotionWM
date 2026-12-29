@@ -1663,7 +1663,9 @@ fn cycle_size_and_column_width_work_on_floating_and_all_tiled_layouts() {
         .open_window(WindowId(2), None, Some(0), Some(1), None)
         .unwrap();
     dwindle.focus_window(WindowId(1)).unwrap();
-    dwindle.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+    dwindle
+        .cycle_size_focused(ResizeAxis::Width, false)
+        .unwrap();
     assert_eq!(tile(&dwindle, 1).width, 840);
     dwindle.cycle_size_focused(ResizeAxis::Width, true).unwrap();
     assert_eq!(tile(&dwindle, 1).width, 600);

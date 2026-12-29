@@ -20,7 +20,9 @@ use strip::{ColumnWidth, StripOptions, View};
 pub use workspace::AutoLayout;
 use workspace::LayoutSource;
 
-use crate::config::{DEFAULT_FLOATING_RESIZE_PRESETS, DEFAULT_TILED_RESIZE_PRESETS, SizeAmount, SizeConfig};
+use crate::config::{
+    DEFAULT_FLOATING_RESIZE_PRESETS, DEFAULT_TILED_RESIZE_PRESETS, SizeAmount, SizeConfig,
+};
 use crate::layout::dwindle::{
     DEFAULT_SPLIT_RATIO_BPS, DwindleTree, InsertionSide, MAX_SPLIT_RATIO_BPS, MIN_SPLIT_RATIO_BPS,
     directional_score, split_rect,

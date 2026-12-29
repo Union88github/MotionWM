@@ -534,10 +534,7 @@ mod tests {
             press(&config, "Ctrl+Alt+F12"),
             step(ResizeAxis::Height, false)
         );
-        assert_eq!(
-            press(&config, "Ctrl+Alt+F9"),
-            step(ResizeAxis::Width, true)
-        );
+        assert_eq!(press(&config, "Ctrl+Alt+F9"), step(ResizeAxis::Width, true));
         assert_eq!(
             press(&config, "Ctrl+Alt+F10"),
             step(ResizeAxis::Width, false)

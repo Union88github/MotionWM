@@ -1014,7 +1014,11 @@ impl WorkspaceModel {
                 let dpi = mon.spec.dpi;
                 let mut widths: Vec<u16> = list
                     .iter()
-                    .map(|p| p.to_bps(span, dpi).clamp(i32::from(NARROWEST), i32::from(WHOLE)) as u16)
+                    .map(|p| {
+                        p.to_bps(span, dpi)
+                            .clamp(i32::from(NARROWEST), i32::from(WHOLE))
+                            as u16
+                    })
                     .collect();
                 widths.sort_unstable();
                 widths.dedup();

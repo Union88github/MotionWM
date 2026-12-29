@@ -556,9 +556,7 @@ impl SizeAmount {
 
     fn from_percent_f64(percent: f64) -> Result<Self, String> {
         if !percent.is_finite() || percent <= 0.0 || percent > 100.0 {
-            return Err(format!(
-                "percentage must be > 0 and <= 100 (got {percent})"
-            ));
+            return Err(format!("percentage must be > 0 and <= 100 (got {percent})"));
         }
         let bps = (percent * 100.0).round() as u32;
         if !(1..=10_000).contains(&bps) {
@@ -590,9 +588,7 @@ impl SizeAmount {
                 .parse()
                 .map_err(|_| format!("invalid pixel size {raw:?}"))?;
             if !(1..=10_000).contains(&px) {
-                return Err(format!(
-                    "pixel size must be in 1..=10000 px (got {px}px)"
-                ));
+                return Err(format!("pixel size must be in 1..=10000 px (got {px}px)"));
             }
             return Ok(Self::Pixels(px));
         }
@@ -727,8 +723,9 @@ pub struct InputSection {
 
 impl InputSection {
     pub fn effective_tiled_resize_step(&self) -> SizeAmount {
-        self.tiled_resize_step
-            .unwrap_or_else(|| SizeAmount::Percent((self.resize_step_percent.clamp(1, 25) as u16) * 100))
+        self.tiled_resize_step.unwrap_or_else(|| {
+            SizeAmount::Percent((self.resize_step_percent.clamp(1, 25) as u16) * 100)
+        })
     }
 
     pub fn effective_floating_resize_step(&self) -> SizeAmount {
@@ -1230,7 +1227,10 @@ impl MotionConfig {
             step.validate_step("input.floating_move_step", 10_000)?;
         }
         for (label, list) in [
-            ("input.tiled_resize_presets", &self.input.tiled_resize_presets),
+            (
+                "input.tiled_resize_presets",
+                &self.input.tiled_resize_presets,
+            ),
             (
                 "input.floating_resize_presets",
                 &self.input.floating_resize_presets,

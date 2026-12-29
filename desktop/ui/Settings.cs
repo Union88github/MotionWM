@@ -884,10 +884,7 @@ namespace MotionWM.Desktop
                 {
                     string item = part.Trim();
                     if (item.Length == 0) continue;
-                    double number;
-                    if (double.TryParse(item, System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture, out number))
-                        item += "%";
+                    if (IsPlainPositiveDecimal(item)) item += "%";
                     tokens.Add(item);
                 }
                 if (tokens.Count == 0) document.RemoveArray(section, key);
@@ -897,13 +894,27 @@ namespace MotionWM.Desktop
             Row(label, field, 205, TipFor(section, key));
         }
 
+        static bool IsPlainPositiveDecimal(string token)
+        {
+            if (token.Length == 0 || !char.IsDigit(token[0]) || !char.IsDigit(token[token.Length - 1]))
+                return false;
+            bool dot = false;
+            for (int i = 0; i < token.Length; i++)
+            {
+                char c = token[i];
+                if (c == '.')
+                {
+                    if (dot) return false;
+                    dot = true;
+                }
+                else if (!char.IsDigit(c)) return false;
+            }
+            return true;
+        }
+
         static string FormatSizeToken(string token)
         {
-            double number;
-            if (double.TryParse(token, System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out number))
-                return token;
-            return Document.Quote(token);
+            return IsPlainPositiveDecimal(token) ? token : Document.Quote(token);
         }
 
         void OptionalToggle(string name, string label, bool initial, Action<bool> apply)
