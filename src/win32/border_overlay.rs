@@ -437,6 +437,23 @@ impl BorderOverlays {
         self.own_hwnds.contains(&hwnd)
     }
 
+    #[cfg(test)]
+    pub(crate) fn contains(&self, fp: HandleFingerprint) -> bool {
+        self.surfaces.contains_key(&fp)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_dummy_for_test(&mut self, fp: HandleFingerprint) {
+        self.surfaces.insert(
+            fp,
+            BorderSurface {
+                hwnd: HWND(null_mut()),
+                visible: true,
+                painted: None,
+            },
+        );
+    }
+
     pub(crate) fn clear(&mut self) {
         self.surfaces.clear();
         self.own_hwnds.clear();

@@ -814,7 +814,10 @@ pub mod live {
 
         pub(super) fn sync_border_overlays(&mut self) {
             let appearance = &self.config.appearance;
-            if !appearance.borders_enabled || appearance.border_width == 0 {
+            if !appearance.borders_enabled
+                || (!appearance.focused_border_enabled && !appearance.unfocused_border_enabled)
+                || appearance.border_width == 0
+            {
                 self.controller.backend_mut().clear_border_overlays();
                 return;
             }
@@ -868,11 +871,10 @@ pub mod live {
                     .unwrap_or(p.rect);
                 let stacked = model.stack_members(p.window).is_some_and(|s| s.len() > 1);
                 let is_highlighted = highlighted == Some(p.window);
-                let rgb = self.controller.backend().border_rgb(fp).or_else(|| {
-                    appearance
-                        .active_border_hex(is_highlighted, stacked)
-                        .and_then(crate::config::parse_hex_rgb)
-                });
+                let rgb = appearance
+                    .active_border_hex(is_highlighted, stacked)
+                    .and_then(crate::config::parse_hex_rgb)
+                    .map(|fallback| self.controller.backend().border_rgb(fp).unwrap_or(fallback));
                 if let Some(rgb) = rgb {
                     targets.push(crate::win32::border_overlay::BorderOverlayTarget {
                         fp,

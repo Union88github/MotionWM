@@ -130,6 +130,7 @@ impl Win32Backend {
     ) {
         let Some(to) = hex.and_then(parse_hex_rgb) else {
             self.borders.forget(fp);
+            self.border_overlays.remove(fp);
             return paint(fp.hwnd, DWMWA_COLOR_NONE);
         };
         let color = self.borders.turn(fp, to, Instant::now(), lasts, paint_dwm);
@@ -221,5 +222,25 @@ mod tests {
             true,
         );
         assert!(!borders.0.contains_key(&fp));
+    }
+
+    #[test]
+    fn set_border_none_clears_shown_rgb_and_removes_overlay() {
+        let mut backend = Win32Backend::default();
+        let fp = HandleFingerprint { hwnd: -2, pid: 1 };
+        backend.set_border(fp, Some("#ceb8f8"), Duration::ZERO, false);
+        backend.border_overlays.insert_dummy_for_test(fp);
+        assert_eq!(backend.border_rgb(fp), Some([0xce, 0xb8, 0xf8]));
+        assert!(backend.border_overlays.contains(fp));
+
+        backend.set_border(fp, None, Duration::ZERO, false);
+        assert_eq!(backend.border_rgb(fp), None);
+        assert!(!backend.border_overlays.contains(fp));
+
+        backend.set_border(fp, Some("#ceb8f8"), Duration::ZERO, false);
+        backend.border_overlays.insert_dummy_for_test(fp);
+        backend.set_border(fp, Some("none"), Duration::ZERO, false);
+        assert_eq!(backend.border_rgb(fp), None);
+        assert!(!backend.border_overlays.contains(fp));
     }
 }

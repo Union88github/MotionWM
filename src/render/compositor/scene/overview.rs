@@ -938,6 +938,9 @@ impl View {
         } else {
             tools.config.focused_border_bgra
         };
+        if ring_bgra[3] == 0 {
+            return Ok(());
+        }
         let color = colored(dev, ring_bgra, whole)?;
         let clip = round_clip(dev, whole, &Glide::rest(corner))?;
         unsafe {

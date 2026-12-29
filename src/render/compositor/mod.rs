@@ -1062,6 +1062,37 @@ mod active {
         }
 
         #[test]
+        fn hybrid_compositor_config_zeroes_disabled_border_states() {
+            let mut config = MotionConfig::default();
+            config.appearance.focused_border_hex = "#112233".into();
+            config.appearance.unfocused_border_hex = "#445566".into();
+            config.appearance.stacked_focused_border_hex = Some("#778899".into());
+            config.appearance.stacked_unfocused_border_hex = Some("#aabbcc".into());
+            config.appearance.unfocused_border_enabled = false;
+
+            let hc = hybrid_compositor_config(&config);
+            assert_eq!(hc.focused_border_bgra, [0x33, 0x22, 0x11, 0xFF]);
+            assert_eq!(hc.stacked_focused_border_bgra, [0x99, 0x88, 0x77, 0xFF]);
+            assert_eq!(hc.unfocused_border_bgra, [0, 0, 0, 0]);
+            assert_eq!(hc.stacked_unfocused_border_bgra, [0, 0, 0, 0]);
+
+            config.appearance.unfocused_border_enabled = true;
+            config.appearance.focused_border_enabled = false;
+            let hc = hybrid_compositor_config(&config);
+            assert_eq!(hc.focused_border_bgra, [0, 0, 0, 0]);
+            assert_eq!(hc.stacked_focused_border_bgra, [0, 0, 0, 0]);
+            assert_eq!(hc.unfocused_border_bgra, [0x66, 0x55, 0x44, 0xFF]);
+            assert_eq!(hc.stacked_unfocused_border_bgra, [0xCC, 0xBB, 0xAA, 0xFF]);
+
+            config.appearance.focused_border_enabled = true;
+            config.appearance.unfocused_border_hex = "none".into();
+            config.appearance.stacked_unfocused_border_hex = None;
+            let hc = hybrid_compositor_config(&config);
+            assert_eq!(hc.unfocused_border_bgra, [0, 0, 0, 0]);
+            assert_eq!(hc.stacked_unfocused_border_bgra, [0, 0, 0, 0]);
+        }
+
+        #[test]
         fn a_renderer_that_ends_leaves_no_device_behind() {
             let displays = crate::displays::inspect_displays(Default::default())
                 .unwrap()

@@ -106,6 +106,8 @@ impl LiveSession {
         }
         if sync_borders
             && self.config.appearance.borders_enabled
+            && (self.config.appearance.focused_border_enabled
+                || self.config.appearance.unfocused_border_enabled)
             && self.config.appearance.border_width > 0
             && !self.controller.model().is_paused()
             && !self.renderer.is_actively_visible()

@@ -801,7 +801,7 @@ mod visuals {
             let bordered = framed && self.look.is_some_and(|look| look.border_bgra[3] > 0);
             self.shadow.place(device, size, size, None, framed)?;
             self.border.place(device, size, size, None, bordered)?;
-            let shares = framed && self.shares.get();
+            let shares = bordered && self.shares.get();
             self.shared.place(device, size, size, None, shares)
         }
 
@@ -845,7 +845,7 @@ mod visuals {
             let bordered = framed && self.look.is_some_and(|look| look.border_bgra[3] > 0);
             self.shadow.place(device, from, to, curve, framed)?;
             self.border.place(device, from, to, curve, bordered)?;
-            let shares = framed && self.shares.get();
+            let shares = bordered && self.shares.get();
             self.shared.place(device, from, to, curve, shares)
         }
     }
