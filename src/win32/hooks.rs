@@ -1992,4 +1992,33 @@ mod tests {
             InputAction::Command(ManagerCommand::ToggleFloating)
         );
     }
+
+    #[test]
+    fn reconcile_uipi_preserves_swallowed_consumed_key_when_snapshot_reports_up() {
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [bindings]
+            "Ctrl+X" = "launch notepad.exe"
+            "#,
+        )
+        .expect("custom launch binding");
+        let mut state = hook();
+        state.router.configure(&cfg).unwrap();
+
+        state.route_physical(down(vk::LCTRL), 100, |k| k == vk::LCTRL);
+        let (first, first_input) = state.route_physical(down(vk::KEY_X), 110, |k| k == vk::LCTRL);
+        assert_eq!(first.action, InputAction::Consume);
+        assert!(first_input.is_some());
+
+        // Swallowed X reports up in GetAsyncKeyState while Ctrl stays physically down.
+        state.reconcile_uipi_at(150, |k| k == vk::LCTRL);
+        let (repeat, repeat_input) = state.route_physical(down(vk::KEY_X), 160, |k| k == vk::LCTRL);
+        assert_eq!(repeat.action, InputAction::Consume);
+        assert!(repeat_input.is_none());
+
+        // Once Ctrl is also up on a UIPI transition, stale X is cleared so plain X passes through.
+        state.reconcile_uipi_at(400, |_| false);
+        let (plain_x, _) = state.route_physical(down(vk::KEY_X), 410, |_| false);
+        assert_eq!(plain_x.action, InputAction::PassThrough);
+    }
 }

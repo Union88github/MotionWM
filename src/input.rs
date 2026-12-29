@@ -464,10 +464,11 @@ impl HotkeyRouter {
             self.win = WinGesture::Up;
             self.held_direction = None;
         }
+        // First reconcile Win and non-consumed keys so modifiers reflect physical state.
         for (vk_idx, state) in self.keys.iter_mut().enumerate() {
             let key = vk_idx as u16;
             match *state {
-                KeyState::Up => {}
+                KeyState::Up | KeyState::Consumed => {}
                 KeyState::Grab => {
                     if !is_physically_down(key) {
                         *state = KeyState::Up;
@@ -478,13 +479,19 @@ impl HotkeyRouter {
                         *state = KeyState::Up;
                     }
                 }
-                KeyState::Consumed => {
-                    if !is_physically_down(key) {
-                        *state = KeyState::Up;
-                    }
-                }
                 KeyState::Resize | KeyState::WorkspaceDigit | KeyState::PreviousGesture => {
                     *state = KeyState::Up;
+                }
+            }
+        }
+        // Windows does not update GetAsyncKeyState for keys swallowed by WH_KEYBOARD_LL.
+        // Preserve Consumed while the key is physically down OR its current chord would
+        // still consume/re-trigger on OS repeat; clear it once the chord's modifiers are up.
+        for vk_idx in 0..self.keys.len() {
+            if self.keys[vk_idx] == KeyState::Consumed {
+                let key = vk_idx as u16;
+                if !is_physically_down(key) && !self.would_consume(key) {
+                    self.keys[vk_idx] = KeyState::Up;
                 }
             }
         }
@@ -494,6 +501,62 @@ impl HotkeyRouter {
         {
             self.held_direction = None;
         }
+    }
+
+    /// Pure read-only check of whether pressing `key` with the current modifiers/mode
+    /// would match a consuming binding rather than passing through to applications.
+    fn would_consume(&self, key: u16) -> bool {
+        let held = self.modifiers();
+        let Modifiers { shift, alt, ctrl } = held;
+        if (alt && key == vk::TAB)
+            || self.is_held(vk::RWIN)
+            || vk::is_modifier(key)
+            || vk::is_button(key)
+            || vk::is_wheel(key)
+        {
+            return false;
+        }
+        if let Some(bound) = self.is_bound(key, held) {
+            return bound;
+        }
+        let no_mods = !self.win_down() && !shift && !alt && !ctrl;
+        if self.custom_mode.is_some() && no_mods {
+            return true;
+        }
+        if ctrl {
+            return false;
+        }
+        if self.win_down() {
+            return self.default_win_binding(key, held) != InputAction::PassThrough;
+        }
+        if self.resize_mode && !shift && !alt {
+            return true;
+        }
+        if alt {
+            return if shift {
+                matches!(
+                    key,
+                    vk::KEY_F
+                        | vk::KEY_T
+                        | vk::OEM_PLUS
+                        | vk::OEM_MINUS
+                        | vk::KEY_E
+                        | vk::KEY_B
+                        | vk::KEY_R
+                        | vk::KEY_O
+                        | vk::KEY_Q
+                )
+            } else {
+                matches!(
+                    key,
+                    vk::KEY_T | vk::KEY_X | vk::KEY_P | vk::OEM_PLUS | vk::OEM_MINUS
+                )
+            };
+        }
+        if self.in_overview {
+            return overview_key(key, shift) != InputAction::PassThrough;
+        }
+        false
     }
 
     pub fn on_key(&mut self, ev: KeyEvent) -> InputAction {
@@ -1434,19 +1497,27 @@ mod tests {
         assert!(first_input.is_some());
 
         // Focus crosses an elevated window while Ctrl+X remain physically held.
-        router.reconcile_after_uipi(|k| matches!(k, vk::LCTRL | vk::KEY_X));
+        // Because WH_KEYBOARD_LL swallowed X, GetAsyncKeyState(X) reports false!
+        router.reconcile_after_uipi(|k| k == vk::LCTRL);
 
-        // OS key repeat must stay suppressed until X is physically released.
+        // OS key repeat must stay suppressed until X is released.
         let (repeat, repeat_input) = router.route_input(down(vk::KEY_X));
         assert_eq!(repeat.action, InputAction::Consume);
         assert!(repeat_input.is_none());
 
-        // Reconciling after physical release clears X so a fresh press launches again.
-        router.reconcile_after_uipi(|k| k == vk::LCTRL);
+        // Releasing X clears Consumed so a fresh Ctrl+X press launches again.
+        assert_eq!(router.route(up(vk::KEY_X)).action, InputAction::Consume);
         let (again, again_input) = router.route_input(down(vk::KEY_X));
         assert_eq!(again.action, InputAction::Consume);
         assert!(again_input.is_some());
+
+        // If Ctrl and X were both released while elevated, reconciliation clears X
+        // so plain typing passes through without swallowing the first letter.
+        router.reconcile_after_uipi(|_| false);
+        assert_eq!(
+            router.route(down(vk::KEY_X)).action,
+            InputAction::PassThrough
+        );
         router.route(up(vk::KEY_X));
-        router.route(up(vk::LCTRL));
     }
 }
