@@ -4921,6 +4921,90 @@ mod strips {
         assert!(ids(&resized).contains(&3), "{resized:?}");
         assert!(!ids(&resized).contains(&1), "{resized:?}");
         assert!(!ids(&resized).contains(&11), "{resized:?}");
+        rest(&mut ctrl, 230_000);
+
+        // Unminimizing the float must also keep visible strip tiles in tracks even though
+        // the restored float receives stationary opaque start/end poses.
+        ctrl.execute_command(
+            ManagerCommand::MinimizeWindow {
+                window: WindowId(20),
+            },
+            240_000_000_000,
+        )
+        .unwrap();
+        rest(&mut ctrl, 250_000);
+        let restored = motion_of(
+            &mut ctrl,
+            ManagerCommand::FocusWindow {
+                window: WindowId(20),
+            },
+            260_000,
+        );
+        assert!(ids(&restored).contains(&20), "{restored:?}");
+        assert!(ids(&restored).contains(&2), "{restored:?}");
+        assert!(ids(&restored).contains(&3), "{restored:?}");
+        assert!(!ids(&restored).contains(&1), "{restored:?}");
+        assert!(!ids(&restored).contains(&11), "{restored:?}");
+    }
+
+    #[test]
+    fn cross_monitor_float_transfer_keeps_source_and_intermediate_strip_tiles() {
+        let mut config = MotionConfig::default();
+        config.layout.style = motionwm::config::LayoutStyle::Niri;
+        let monitor = |id: &str, x: i32| MonitorSpec {
+            id: id.into(),
+            monitor_rect: Rect::new(x, 0, 1000, 800),
+            work_rect: Rect::new(x, 0, 1000, 800),
+            dpi: 96,
+            inner_gap_logical_px: 0,
+            outer_gap_logical_px: 0,
+            initial_workspace: 1,
+        };
+        let mut model = WorkspaceModel::new(
+            vec![
+                monitor("left", 0),
+                monitor("mid", 1000),
+                monitor("right", 2000),
+            ],
+            0,
+        )
+        .unwrap();
+        model.configure_profiles(&config, true);
+        let mut ctrl = Controller::new(model, MockBackend::default(), RecoveryJournal::in_memory());
+        for (id, mon) in [(1, 0), (2, 1), (3, 2)] {
+            open(&mut ctrl, id, mon, u64::from(id) * 1_000_000_000);
+        }
+        let float_fp = HandleFingerprint { hwnd: 20, pid: 20 };
+        let float_rect = Rect::new(150, 150, 500, 400);
+        ctrl.backend_mut().register(float_fp, float_rect);
+        ctrl.execute_command(
+            ManagerCommand::OpenWindow {
+                window: WindowId(20),
+                handle: Some(float_fp),
+                monitor: Some(0),
+                workspace: Some(1),
+                floating: Some(float_rect),
+            },
+            10_000_000_000,
+        )
+        .unwrap();
+        rest(&mut ctrl, 20_000);
+
+        let tracks = motion_of(
+            &mut ctrl,
+            ManagerCommand::MoveAndFollow {
+                window: Some(WindowId(20)),
+                monitor: Some(2),
+                workspace: 1,
+            },
+            30_000,
+        );
+        for expected in [1, 2, 3, 20] {
+            assert!(
+                ids(&tracks).contains(&expected),
+                "missing window {expected} from {tracks:?}"
+            );
+        }
     }
 }
 

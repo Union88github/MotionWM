@@ -233,21 +233,7 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             if managed.monitor != dst_mon {
                 entry.mode.relocate_float(src_usable, dst_usable);
-                if matches!(
-                    entry.mode,
-                    WindowMode::Floating { .. }
-                        | WindowMode::Fullscreen {
-                            previous_was_floating: true,
-                            ..
-                        }
-                        | WindowMode::Minimized {
-                            previous_was_floating: true,
-                            ..
-                        }
-                        | WindowMode::NativeFullscreen {
-                            previous: NativeFullscreenPrevious::Floating { .. }
-                        }
-                ) {
+                if entry.mode.has_float() {
                     entry.min_size = None;
                 }
             }
@@ -766,13 +752,7 @@ impl WorkspaceModel {
                 if matches!(win.mode, WindowMode::Minimized { .. }) {
                     win.mode
                         .relocate_float(removed.usable_rect, fallback_usable);
-                    if matches!(
-                        win.mode,
-                        WindowMode::Minimized {
-                            previous_was_floating: true,
-                            ..
-                        }
-                    ) {
+                    if win.mode.has_float() {
                         win.min_size = None;
                     }
                     win.monitor = fallback_idx;
@@ -829,9 +809,25 @@ impl WorkspaceModel {
             if let Some(fs_id) = ws.fullscreen {
                 let tiled = dst_ws.owns_slot(fs_id);
                 let fills = dst_ws.fullscreen.is_none();
+                let demoted_float = if !fills {
+                    self.windows.get_mut(&fs_id).and_then(|w| {
+                        w.mode.relocate_float(removed.usable_rect, fallback_usable);
+                        match w.mode {
+                            WindowMode::Fullscreen {
+                                previous_was_floating: true,
+                                floating,
+                            } => Some(WindowMode::restore_float(floating, fallback_usable)),
+                            _ => None,
+                        }
+                    })
+                } else {
+                    None
+                };
                 if fills {
                     dst_ws.fullscreen = Some(fs_id);
                     dst_ws.above_fullscreen = ws.above_fullscreen;
+                } else if demoted_float.is_some() {
+                    dst_ws.floating.push(fs_id);
                 } else if !tiled {
                     let _ = dst_ws.insert_tiled(fs_id, fallback_usable, fallback_gap);
                 }
@@ -839,17 +835,12 @@ impl WorkspaceModel {
                     w.monitor = fallback_idx;
                     if fills {
                         w.mode.relocate_float(removed.usable_rect, fallback_usable);
-                        if matches!(
-                            w.mode,
-                            WindowMode::Fullscreen {
-                                previous_was_floating: true,
-                                ..
-                            }
-                        ) {
-                            w.min_size = None;
-                        }
-                    } else {
-                        w.mode = WindowMode::Tiling;
+                    }
+                    if w.mode.has_float() {
+                        w.min_size = None;
+                    }
+                    if !fills {
+                        w.mode = demoted_float.unwrap_or(WindowMode::Tiling);
                     }
                 }
                 migrated += usize::from(!tiled);

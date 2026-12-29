@@ -1406,4 +1406,66 @@ mod dragged_edges {
             WindowMode::Floating { .. }
         ));
     }
+
+    #[test]
+    fn fullscreen_float_collision_and_dpi_swap_preserve_float_and_clear_minimum() {
+        use motionwm::model::WindowMode;
+
+        let mut model = WorkspaceModel::new(
+            vec![
+                MonitorSpec {
+                    id: "low".into(),
+                    monitor_rect: Rect::new(0, 0, 1000, 800),
+                    work_rect: Rect::new(0, 0, 1000, 800),
+                    dpi: 96,
+                    inner_gap_logical_px: 0,
+                    outer_gap_logical_px: 0,
+                    initial_workspace: 1,
+                },
+                MonitorSpec {
+                    id: "high".into(),
+                    monitor_rect: Rect::new(1000, 0, 1000, 800),
+                    work_rect: Rect::new(1000, 0, 1000, 800),
+                    dpi: 192,
+                    inner_gap_logical_px: 0,
+                    outer_gap_logical_px: 0,
+                    initial_workspace: 1,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+
+        let custom = Rect::new(150, 120, 500, 360);
+        model
+            .open_window(WindowId(1), None, Some(0), Some(1), Some(custom))
+            .unwrap();
+        model.set_min_size(WindowId(1), Some((400, 300))).unwrap();
+        model.toggle_fullscreen().unwrap();
+
+        // Swapping workspaces across DPI must invalidate the stale physical minimum on the
+        // saved fullscreen float.
+        model.move_workspace(1).unwrap();
+        assert_eq!(model.window(WindowId(1)).unwrap().monitor, 1);
+        assert_eq!(model.window(WindowId(1)).unwrap().min_size, None);
+
+        // Put another fullscreen window on monitor 0, then remove monitor 1: the colliding
+        // previously-floating fullscreen window must demote back to Floating with its relocated
+        // saved size rather than converting to Tiling.
+        model
+            .open_window(WindowId(2), None, Some(0), Some(1), None)
+            .unwrap();
+        model.focus_window(WindowId(2)).unwrap();
+        model.toggle_fullscreen().unwrap();
+        model.set_min_size(WindowId(1), Some((800, 600))).unwrap();
+
+        model.remove_monitor(1).unwrap();
+        let migrated = model.window(WindowId(1)).unwrap();
+        assert_eq!(migrated.monitor, 0);
+        assert_eq!(migrated.min_size, None);
+        assert!(matches!(
+            migrated.mode,
+            WindowMode::Floating { rect, .. } if rect == custom
+        ));
+    }
 }

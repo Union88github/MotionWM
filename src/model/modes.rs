@@ -1,6 +1,24 @@
 use super::*;
 
 impl WindowMode {
+    pub(super) fn has_float(&self) -> bool {
+        matches!(
+            self,
+            Self::Floating { .. }
+                | Self::Fullscreen {
+                    previous_was_floating: true,
+                    ..
+                }
+                | Self::Minimized {
+                    previous_was_floating: true,
+                    ..
+                }
+                | Self::NativeFullscreen {
+                    previous: NativeFullscreenPrevious::Floating { .. }
+                }
+        )
+    }
+
     pub(super) fn relocate_float(&mut self, from: Rect, to: Rect) {
         let rect = match self {
             Self::Floating { rect, .. }
