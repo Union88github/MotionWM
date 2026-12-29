@@ -463,6 +463,20 @@ static class SettingsSmoke
                     "light_stacked_* alone enables grouped and light switches");
             }
             File.Delete(lightOnlyPath);
+
+            string precisionPath = Path.Combine(Path.GetDirectoryName(path), "preset-precision.toml");
+            File.WriteAllText(precisionPath, "[input]\nfloating_resize_presets = [33.3349999, 50]\n");
+            using (var prec = new Settings(precisionPath))
+            {
+                prec.Navigate(3);
+                var box = Find<TextBox>(prec, "floating_resize_presets");
+                box.Text = "33.3349999, 60";
+                var precDoc = (Document)field.GetValue(prec);
+                var saved = precDoc.GetSizeArray("input", "floating_resize_presets");
+                Check(saved.Length == 2 && saved[0] == "33.3349999%" && saved[1] == "60%",
+                    "preset list normalization preserves round-trip precision");
+            }
+            File.Delete(precisionPath);
         }
     }
 }

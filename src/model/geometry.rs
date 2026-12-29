@@ -495,15 +495,30 @@ impl WorkspaceModel {
                 }
                 let min_weight = i64::from(MIN_TILE_WEIGHT);
                 let siblings = (tiles.len() - 1) as i64;
-                let min_bps = ((min_weight * 10_000 + total - 1) / total) as i32;
-                let max_bps = (((total - siblings * min_weight) * 10_000) / total) as i32;
-                let current =
-                    ((i64::from(tiles[offset].weight) * 10_000 + total / 2) / total) as i32;
-                let resolved = resolve_bps(presets, min_bps.min(max_bps), max_bps.max(min_bps));
-                let Some(next) = next_preset_value(current, &resolved, reverse, 2) else {
+                let max_weight = (total - siblings * min_weight).max(min_weight);
+                let current_weight = i64::from(tiles[offset].weight);
+                let resolved_weights: Vec<i32> = presets
+                    .iter()
+                    .map(|p| {
+                        let bps = p.to_bps(reference_span, dpi).clamp(1, 10_000);
+                        ((total * i64::from(bps) + 5_000) / 10_000).clamp(min_weight, max_weight)
+                            as i32
+                    })
+                    .collect();
+                let Some(next_weight) =
+                    next_preset_value(current_weight as i32, &resolved_weights, reverse, 0)
+                else {
                     return Ok(());
                 };
-                set_weight_share_bps(tiles, offset, next);
+                apply_focused_weight(
+                    tiles,
+                    offset,
+                    total,
+                    current_weight,
+                    i64::from(next_weight),
+                    min_weight,
+                    siblings,
+                );
             }
         }
 
@@ -913,19 +928,6 @@ fn resize_weights_bps(tiles: &mut [EqualTile], focused: usize, delta_bps: i32) {
     let current = i64::from(tiles[focused].weight);
     let desired =
         (current + total * i64::from(delta_bps) / 10_000).clamp(min, total - siblings * min);
-    apply_focused_weight(tiles, focused, total, current, desired, min, siblings);
-}
-
-fn set_weight_share_bps(tiles: &mut [EqualTile], focused: usize, target_bps: i32) {
-    if tiles.len() < 2 {
-        return;
-    }
-    let total: i64 = tiles.iter().map(|t| i64::from(t.weight)).sum();
-    let min = i64::from(MIN_TILE_WEIGHT);
-    let siblings = (tiles.len() - 1) as i64;
-    let current = i64::from(tiles[focused].weight);
-    let desired =
-        ((total * i64::from(target_bps) + 5_000) / 10_000).clamp(min, total - siblings * min);
     apply_focused_weight(tiles, focused, total, current, desired, min, siblings);
 }
 

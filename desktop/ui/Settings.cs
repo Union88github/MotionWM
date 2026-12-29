@@ -956,7 +956,7 @@ namespace MotionWM.Desktop
                 System.Globalization.CultureInfo.InvariantCulture, out value))
                 return false;
             if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0) return false;
-            normalized = value.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture) + "%";
+            normalized = value.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "%";
             return true;
         }
 

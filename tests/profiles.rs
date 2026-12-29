@@ -1866,4 +1866,45 @@ fn close_pixel_presets_and_oversized_min_size_do_not_skip_or_shrink() {
         .cycle_size_focused(ResizeAxis::Width, false)
         .unwrap();
     assert_eq!(tile(&strip_4k, 1).width, 660);
+
+    // Small total tile weights after closing a grown neighbor must not stall backward preset cycling.
+    let small_weight_spec = MonitorSpec {
+        id: "wide".into(),
+        monitor_rect: Rect::new(0, 0, 3000, 1000),
+        work_rect: Rect::new(0, 0, 3000, 1000),
+        dpi: 96,
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let small_weight_cfg = MotionConfig::from_toml_str(
+        r#"
+        [gaps]
+        inner_logical_px = 0
+        outer_logical_px = 0
+        [input]
+        tiled_resize_presets = ["30%", "50%", "70%"]
+        "#,
+    )
+    .unwrap();
+    let mut sw = WorkspaceModel::new(vec![small_weight_spec], 0).unwrap();
+    sw.follow_config(None, &small_weight_cfg, false);
+    sw.set_workspace_layout_mode(0, 1, LayoutMode::EqualColumns)
+        .unwrap();
+    for id in 1..=3 {
+        sw.open_window(WindowId(id), None, Some(0), Some(1), None)
+            .unwrap();
+    }
+    sw.focus_window(WindowId(1)).unwrap();
+    sw.resize_focused(ResizeAxis::Width, 50).unwrap();
+    sw.resize_px_focused(ResizeAxis::Width, 350).unwrap();
+    sw.close_window(Some(WindowId(1))).unwrap();
+    sw.focus_window(WindowId(2)).unwrap();
+    let before = tile(&sw, 2).width;
+    sw.cycle_size_focused(ResizeAxis::Width, true).unwrap();
+    assert!(
+        tile(&sw, 2).width < before,
+        "backward preset cycle must shrink from {before}, got {}",
+        tile(&sw, 2).width
+    );
 }
