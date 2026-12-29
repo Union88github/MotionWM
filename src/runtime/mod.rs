@@ -628,6 +628,7 @@ pub mod live {
                         if let Some(id) = pf.expected_window {
                             if self.controller.model().focused_window() == Some(id) {
                                 let _ = self.controller.request_focus(id, now_ms);
+                                self.check_floats(now_ms);
                                 let highlighted = self.focus.hover.highlighted(
                                     self.controller.model().focused_window(),
                                     self.config.appearance.hover_highlight,
