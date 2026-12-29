@@ -114,10 +114,11 @@ namespace MotionWM.Desktop
             { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." }
         };
 
-        const int WM_SETREDRAW = 0x000B;
+        const int WM_SETREDRAW = 0x000B, EM_SETCUEBANNER = 0x1501;
         const uint RDW_INVALIDATE = 0x0001, RDW_ERASE = 0x0004, RDW_ALLCHILDREN = 0x0080,
             RDW_UPDATENOW = 0x0100, RDW_FRAME = 0x0400;
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, string lParam);
         [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
 
         readonly string path;
@@ -634,13 +635,27 @@ namespace MotionWM.Desktop
                     Toggle("layout", "focus_follows_cursor", "Focus follows the pointer", false);
                     Toggle("layout", "mouse_follows_focus", "Move pointer to focused window", false);
                     Toggle("input", "drag_with_win", "Hold Win and drag to move or resize windows", true);
-                    Number("input", "resize_step_percent", "Keyboard resize step (%)", 1, 25, 2);
-                    Number("input", "floating_move_step_percent", "Floating window move step (%)", 1, 100, 5);
-                    OptionalSizeAmount("input", "tiled_resize_step", "Tiled resize step (% or px)");
-                    OptionalSizeAmount("input", "floating_resize_step", "Floating resize step (% or px)");
-                    OptionalSizeAmount("input", "floating_move_step", "Floating move step (% or px)");
-                    OptionalSizeList("input", "tiled_resize_presets", "Tiled resize presets");
-                    OptionalSizeList("input", "floating_resize_presets", "Floating resize presets");
+                    Action refreshSizeCues = null;
+                    Number("input", "resize_step_percent", "Keyboard resize step (%)", 1, 25, 2,
+                        delegate { if (refreshSizeCues != null) refreshSizeCues(); });
+                    Number("input", "floating_move_step_percent", "Floating window move step (%)", 1, 100, 5,
+                        delegate { if (refreshSizeCues != null) refreshSizeCues(); });
+                    var tiledStep = OptionalSizeAmount("input", "tiled_resize_step", "Tiled resize step (% or px)",
+                        EffectiveTiledResizeStepCue, delegate { if (refreshSizeCues != null) refreshSizeCues(); });
+                    var floatingStep = OptionalSizeAmount("input", "floating_resize_step", "Floating resize step (% or px)",
+                        EffectiveFloatingResizeStepCue);
+                    var floatingMove = OptionalSizeAmount("input", "floating_move_step", "Floating move step (% or px)",
+                        EffectiveFloatingMoveStepCue);
+                    refreshSizeCues = delegate
+                    {
+                        SetCue(tiledStep, EffectiveTiledResizeStepCue());
+                        SetCue(floatingStep, EffectiveFloatingResizeStepCue());
+                        SetCue(floatingMove, EffectiveFloatingMoveStepCue());
+                    };
+                    OptionalSizeList("input", "tiled_resize_presets", "Tiled resize presets",
+                        EffectiveTiledPresetsCue());
+                    OptionalSizeList("input", "floating_resize_presets", "Floating resize presets",
+                        "33.33%, 50%, 66.67%, 83.33%");
                     Toggle("input", "route_launcher_to_cursor_monitor", "Open launcher on pointer display", true);
                     var launcher = new TextBox { Name = "bare_win_message", Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
@@ -719,7 +734,7 @@ namespace MotionWM.Desktop
             Changed();
         }
 
-        void Number(string section, string key, string label, int low, int high, int fallback)
+        void Number(string section, string key, string label, int low, int high, int fallback, Action onChange = null)
         {
             int number;
             if (!Int32.TryParse(document.Get(section, key, ""), out number)) number = fallback;
@@ -731,6 +746,7 @@ namespace MotionWM.Desktop
                 if (next == current) return;
                 current = next;
                 Set(section, key, current.ToString());
+                if (onChange != null) onChange();
             };
             field.ValueChanged += delegate { commit((int)field.Value); };
             field.TextChanged += delegate
@@ -875,23 +891,106 @@ namespace MotionWM.Desktop
             Row(label, field, 50, TipFor(section, key));
         }
 
-        void OptionalSizeAmount(string section, string key, string label)
+        static void SetCue(TextBox field, string cue)
+        {
+            if (field == null || !field.IsHandleCreated) return;
+            SendMessage(field.Handle, EM_SETCUEBANNER, new IntPtr(1), cue ?? "");
+        }
+
+        static string FormatEffectiveSizeCue(string raw)
+        {
+            if (raw == null) return null;
+            string trimmed = raw.Trim();
+            if (trimmed.Length == 0) return null;
+            if (trimmed.Length >= 2 &&
+                trimmed.EndsWith("px", StringComparison.OrdinalIgnoreCase))
+            {
+                string num = trimmed.Substring(0, trimmed.Length - 2).Trim();
+                int px;
+                if (num.Length > 0 && IsAllAsciiDigits(num) &&
+                    Int32.TryParse(num, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out px) &&
+                    px >= 1 && px <= 10000)
+                    return px.ToString(System.Globalization.CultureInfo.InvariantCulture) + "px";
+                return null;
+            }
+            string numPart = trimmed.EndsWith("%", StringComparison.Ordinal)
+                ? trimmed.Substring(0, trimmed.Length - 1).Trim()
+                : trimmed;
+            double value;
+            if (!TryParseTomlPositiveDouble(numPart, out value) || value > 100.0)
+                return null;
+            int bps = (int)Math.Round(value * 100.0, MidpointRounding.AwayFromZero);
+            if (bps < 1) bps = 1;
+            if (bps > 10000) bps = 10000;
+            if (bps % 100 == 0)
+                return (bps / 100).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%";
+            return (bps / 100.0).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "%";
+        }
+
+        static bool IsAllAsciiDigits(string s)
+        {
+            for (int i = 0; i < s.Length; i++)
+                if (!IsAsciiDigit(s[i])) return false;
+            return s.Length > 0;
+        }
+
+        string EffectiveTiledResizeStepCue()
+        {
+            int n;
+            if (!Int32.TryParse(document.Get("input", "resize_step_percent", ""), out n)) n = 2;
+            return Math.Min(25, Math.Max(1, n)) + "%";
+        }
+
+        string EffectiveFloatingResizeStepCue()
+        {
+            string tiled = FormatEffectiveSizeCue(document.Get("input", "tiled_resize_step", ""));
+            return tiled ?? EffectiveTiledResizeStepCue();
+        }
+
+        string EffectiveFloatingMoveStepCue()
+        {
+            int n;
+            if (!Int32.TryParse(document.Get("input", "floating_move_step_percent", ""), out n)) n = 5;
+            return Math.Min(100, Math.Max(1, n)) + "%";
+        }
+
+        string EffectiveTiledPresetsCue()
+        {
+            bool scrolling = Scrolls || document.Get("layout", "default_mode", "equal_columns") == "scrolling";
+            if (!scrolling) return "33.33%, 50%, 66.67%";
+            string[] widths = document.GetSizeArray("layout", "column_widths");
+            if (widths.Length == 0) return "33.33%, 50%, 66.67%, 83.33%, 100%";
+            var formatted = new List<string>(widths.Length);
+            foreach (string w in widths)
+            {
+                string cue = FormatEffectiveSizeCue(w);
+                formatted.Add(cue ?? w);
+            }
+            return string.Join(", ", formatted);
+        }
+
+        TextBox OptionalSizeAmount(string section, string key, string label, Func<string> cue, Action onChange = null)
         {
             var field = new TextBox { Name = key, Text = document.Get(section, key, "") };
+            field.HandleCreated += delegate { SetCue(field, cue()); };
             field.TextChanged += delegate
             {
                 string trimmed = field.Text.Trim();
                 if (trimmed.Length == 0) document.Remove(section, key);
                 else document.Set(section, key, FormatSizeToken(trimmed));
                 Changed();
+                if (onChange != null) onChange();
             };
             Row(label, field, 205, TipFor(section, key));
+            return field;
         }
 
-        void OptionalSizeList(string section, string key, string label)
+        void OptionalSizeList(string section, string key, string label, string cue)
         {
             string shown = string.Join(", ", document.GetSizeArray(section, key));
             var field = new TextBox { Name = key, Text = shown };
+            field.HandleCreated += delegate { SetCue(field, cue); };
             field.TextChanged += delegate
             {
                 var tokens = new List<string>();
@@ -930,11 +1029,9 @@ namespace MotionWM.Desktop
             return true;
         }
 
-        // Recognizes positive ASCII TOML numeric literals (including leading +, _ separators,
-        // and scientific notation like 3.3e1) and normalizes them to decimal percentage strings.
-        static bool TryNormalizeTomlNumberToPercent(string token, out string normalized)
+        static bool TryParseTomlPositiveDouble(string token, out double value)
         {
-            normalized = null;
+            value = 0.0;
             if (token.Length == 0) return false;
             string s = token[0] == '+' ? token.Substring(1) : token;
             if (s.Length == 0 || !IsAsciiDigit(s[0])) return false;
@@ -965,12 +1062,20 @@ namespace MotionWM.Desktop
                 else return false;
             }
             if (prevUnderscore) return false;
-            double value;
             if (!double.TryParse(clean.ToString(),
                 System.Globalization.NumberStyles.AllowDecimalPoint | System.Globalization.NumberStyles.AllowExponent,
                 System.Globalization.CultureInfo.InvariantCulture, out value))
                 return false;
-            if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0) return false;
+            return !double.IsNaN(value) && !double.IsInfinity(value) && value > 0.0;
+        }
+
+        // Recognizes positive ASCII TOML numeric literals (including leading +, _ separators,
+        // and scientific notation like 3.3e1) and normalizes them to decimal percentage strings.
+        static bool TryNormalizeTomlNumberToPercent(string token, out string normalized)
+        {
+            normalized = null;
+            double value;
+            if (!TryParseTomlPositiveDouble(token, out value)) return false;
             normalized = value.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "%";
             return true;
         }

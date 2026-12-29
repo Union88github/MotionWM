@@ -65,11 +65,19 @@ pub mod vk {
     pub const OEM_6: u16 = 0xDD; // ]
     pub const OEM_PLUS: u16 = 0xBB;
     pub const OEM_MINUS: u16 = 0xBD;
+    pub const PACKET: u16 = 0xE7;
     // No keyboard has these. They stand for one step of the wheel of the mouse.
     pub const WHEEL_UP: u16 = 0x97;
     pub const WHEEL_DOWN: u16 = 0x98;
     pub const WHEEL_LEFT: u16 = 0x99;
     pub const WHEEL_RIGHT: u16 = 0x9A;
+
+    /// Virtual keys that can safely be tracked in hook/router state.
+    /// Excludes `0` (`GetAsyncKeyState(0)` permanently reports down on Win11),
+    /// `VK_PACKET` (`0xE7`, synthesized by IMEs like EVKey64), and `>= 0xFF`.
+    pub fn is_trackable(key: u16) -> bool {
+        key != 0 && key != PACKET && key < 0xFF
+    }
 
     /// Of the mouse.
     pub(super) fn is_button(key: u16) -> bool {
@@ -90,11 +98,11 @@ pub mod vk {
                 | 0x2D..=0x5A
                 | 0x60..=0x6F
                 | 0xBA..=0xC0
-                | OEM_4..=0xE7
+                | OEM_4..=0xE6
         )
     }
 
-    pub(super) fn is_modifier(key: u16) -> bool {
+    pub(crate) fn is_modifier(key: u16) -> bool {
         matches!(
             key,
             LWIN | RWIN | CTRL | LCTRL | RCTRL | SHIFT | LSHIFT | RSHIFT | ALT | LALT | RALT
@@ -238,6 +246,8 @@ pub struct HotkeyRouter {
     below_wheel: Option<WheelArea>,
     /// When the wheel has last gone to another workspace.
     wheel_stepped: Option<Instant>,
+    /// Whether bare Left Win taps are intercepted and routed to the launcher.
+    bare_win_enabled: bool,
     /// The displays show all of their workspaces. Some keys and the wheel work without Win then.
     in_overview: bool,
 }
@@ -265,8 +275,17 @@ impl HotkeyRouter {
             aim: None,
             below_wheel: None,
             wheel_stepped: None,
+            bare_win_enabled: true,
             in_overview: false,
         }
+    }
+
+    pub fn set_bare_win_enabled(&mut self, on: bool) {
+        self.bare_win_enabled = on;
+    }
+
+    pub fn bare_win_enabled(&self) -> bool {
+        self.bare_win_enabled
     }
 
     pub fn set_in_overview(&mut self, on: bool) {
@@ -357,12 +376,14 @@ impl HotkeyRouter {
         let epoch = self.mode_epoch;
         let grabs_windows = self.grabs_windows;
         let niri_style = self.niri_style;
+        let bare_win_enabled = self.bare_win_enabled;
         let in_overview = self.in_overview;
         *self = Self::new(self.resize_step_percent);
         self.mode_epoch = epoch.wrapping_add(1);
         self.bindings = bindings;
         self.grabs_windows = grabs_windows;
         self.niri_style = niri_style;
+        self.bare_win_enabled = bare_win_enabled;
         self.in_overview = in_overview;
     }
 
@@ -382,15 +403,160 @@ impl HotkeyRouter {
     /// Consumed and resize keys are untouched because Windows does not update
     /// `GetAsyncKeyState` for keys swallowed by `WH_KEYBOARD_LL`.
     pub fn sync_passed_keys(&mut self, is_physically_down: impl Fn(u16) -> bool) {
+        self.sync_win_key(is_physically_down(vk::LWIN));
+        self.sync_non_win_passed_keys(is_physically_down);
+    }
+
+    pub(crate) fn sync_win_key(&mut self, win_is_down: bool) {
+        if self.win_down() && !win_is_down {
+            self.win = WinGesture::Up;
+            self.held_direction = None;
+        }
+    }
+
+    pub(crate) fn sync_non_win_passed_keys(&mut self, is_physically_down: impl Fn(u16) -> bool) {
+        for (vk_idx, state) in self.keys.iter_mut().enumerate() {
+            let key = vk_idx as u16;
+            if *state == KeyState::Passed && (!vk::is_trackable(key) || !is_physically_down(key)) {
+                *state = KeyState::Up;
+            }
+        }
+    }
+
+    pub(crate) fn is_alt_held(&self) -> bool {
+        [vk::ALT, vk::LALT, vk::RALT]
+            .into_iter()
+            .any(|key| self.is_held(key))
+    }
+
+    /// Whether `key` resolves to a non-destructive `Win` chord under the
+    /// currently held modifiers, so a hook-observed `LWIN` hold can survive
+    /// without an OS `GetAsyncKeyState(LWIN)` snapshot (while never risking an
+    /// accidental close, exit, or custom launch from a stale press).
+    pub(crate) fn is_safe_held_win_chord(&self, key: u16) -> bool {
+        if !self.win_down()
+            || self.is_held(vk::RWIN)
+            || vk::is_modifier(key)
+            || vk::is_button(key)
+            || vk::is_wheel(key)
+        {
+            return false;
+        }
+        let held = self.modifiers();
+        if held.alt && key == vk::TAB {
+            return false;
+        }
+        if let Some(safe) = self.configured_win_chord_is_safe(key, held) {
+            return safe;
+        }
+        !matches!(
+            self.default_win_binding(key, held),
+            InputAction::PassThrough
+                | InputAction::ExitManager
+                | InputAction::Command(ManagerCommand::CloseWindow { .. })
+        )
+    }
+
+    /// Reconciles all tracked key states across a UIPI focus boundary where an
+    /// elevated window (e.g., Wincast or Task Manager) may have hidden key-ups.
+    pub fn reconcile_after_uipi(&mut self, is_physically_down: impl Fn(u16) -> bool) {
         if self.win_down() && !is_physically_down(vk::LWIN) {
             self.win = WinGesture::Up;
             self.held_direction = None;
         }
+        // First reconcile Win and non-consumed keys so modifiers reflect physical state.
         for (vk_idx, state) in self.keys.iter_mut().enumerate() {
-            if *state == KeyState::Passed && !is_physically_down(vk_idx as u16) {
-                *state = KeyState::Up;
+            let key = vk_idx as u16;
+            match *state {
+                KeyState::Up | KeyState::Consumed => {}
+                KeyState::Grab => {
+                    if !is_physically_down(key) {
+                        *state = KeyState::Up;
+                    }
+                }
+                KeyState::Passed => {
+                    if !vk::is_trackable(key) || !is_physically_down(key) {
+                        *state = KeyState::Up;
+                    }
+                }
+                KeyState::Resize | KeyState::WorkspaceDigit | KeyState::PreviousGesture => {
+                    *state = KeyState::Up;
+                }
             }
         }
+        // Windows does not update GetAsyncKeyState for keys swallowed by WH_KEYBOARD_LL.
+        // Preserve Consumed while the key is physically down OR its current chord would
+        // still consume/re-trigger on OS repeat; clear it once the chord's modifiers are up.
+        for vk_idx in 0..self.keys.len() {
+            if self.keys[vk_idx] == KeyState::Consumed {
+                let key = vk_idx as u16;
+                if !is_physically_down(key) && !self.would_consume(key) {
+                    self.keys[vk_idx] = KeyState::Up;
+                }
+            }
+        }
+        if self
+            .held_direction
+            .is_some_and(|(key, _, _)| self.keys[usize::from(key)] == KeyState::Up)
+        {
+            self.held_direction = None;
+        }
+    }
+
+    /// Pure read-only check of whether pressing `key` with the current modifiers/mode
+    /// would match a consuming binding rather than passing through to applications.
+    fn would_consume(&self, key: u16) -> bool {
+        let held = self.modifiers();
+        let Modifiers { shift, alt, ctrl } = held;
+        if (alt && key == vk::TAB)
+            || self.is_held(vk::RWIN)
+            || vk::is_modifier(key)
+            || vk::is_button(key)
+            || vk::is_wheel(key)
+        {
+            return false;
+        }
+        if let Some(bound) = self.is_bound(key, held) {
+            return bound;
+        }
+        let no_mods = !self.win_down() && !shift && !alt && !ctrl;
+        if self.custom_mode.is_some() && no_mods {
+            return true;
+        }
+        if ctrl {
+            return false;
+        }
+        if self.win_down() {
+            return self.default_win_binding(key, held) != InputAction::PassThrough;
+        }
+        if self.resize_mode && !shift && !alt {
+            return true;
+        }
+        if alt {
+            return if shift {
+                matches!(
+                    key,
+                    vk::KEY_F
+                        | vk::KEY_T
+                        | vk::OEM_PLUS
+                        | vk::OEM_MINUS
+                        | vk::KEY_E
+                        | vk::KEY_B
+                        | vk::KEY_R
+                        | vk::KEY_O
+                        | vk::KEY_Q
+                )
+            } else {
+                matches!(
+                    key,
+                    vk::KEY_T | vk::KEY_X | vk::KEY_P | vk::OEM_PLUS | vk::OEM_MINUS
+                )
+            };
+        }
+        if self.in_overview {
+            return overview_key(key, shift) != InputAction::PassThrough;
+        }
+        false
     }
 
     pub fn on_key(&mut self, ev: KeyEvent) -> InputAction {
@@ -416,6 +582,9 @@ impl HotkeyRouter {
     fn route_at(&mut self, ev: KeyEvent, now: Instant) -> KeyDecision {
         self.pending_binding = None;
         let pass = KeyDecision::plain(InputAction::PassThrough);
+        if !vk::is_trackable(ev.vk) {
+            return pass;
+        }
         if !ev.is_key_down
             && (ev.vk == vk::LWIN
                 || (matches!(ev.vk, vk::SHIFT | vk::LSHIFT | vk::RSHIFT)
@@ -455,9 +624,13 @@ impl HotkeyRouter {
                 WinGesture::Bare => {
                     // Start or the launcher gets the next keys, even before it is there.
                     self.in_overview = false;
-                    KeyDecision {
-                        action: InputAction::ToggleWincast,
-                        mask: StartMask::Release,
+                    if self.bare_win_enabled {
+                        KeyDecision {
+                            action: InputAction::ToggleWincast,
+                            mask: StartMask::Release,
+                        }
+                    } else {
+                        pass
                     }
                 }
                 WinGesture::MaskPending => KeyDecision {
@@ -583,7 +756,7 @@ impl HotkeyRouter {
         KeyDecision::plain(action)
     }
 
-    fn is_held(&self, key: u16) -> bool {
+    pub(crate) fn is_held(&self, key: u16) -> bool {
         self.keys[usize::from(key)] == KeyState::Passed
     }
 
@@ -627,117 +800,7 @@ impl HotkeyRouter {
             return InputAction::PassThrough;
         }
         if self.win_down() {
-            if alt {
-                let column = match key {
-                    vk::KEY_W if shift => Some(ColumnChange::PreviousWidth),
-                    vk::KEY_W => Some(ColumnChange::NextWidth),
-                    vk::KEY_F if !shift => Some(ColumnChange::Fill),
-                    vk::KEY_C if !shift => Some(ColumnChange::Center),
-                    _ => None,
-                };
-                if let Some(change) = column {
-                    return InputAction::Command(ManagerCommand::Column(change));
-                }
-                if let Some(direction) = vk_arrow_direction(key) {
-                    return InputAction::Command(if shift {
-                        ManagerCommand::Preselect(Some(direction))
-                    } else {
-                        ManagerCommand::Stack(direction)
-                    });
-                }
-                if !shift {
-                    if let Some(workspace) = vk_to_local_workspace(key) {
-                        return InputAction::Command(ManagerCommand::SendToWorkspace {
-                            monitor: None,
-                            workspace,
-                        });
-                    }
-                    if matches!(key, vk::OEM_4 | vk::OEM_6) {
-                        return InputAction::Command(ManagerCommand::CycleStack {
-                            reverse: key == vk::OEM_4,
-                        });
-                    }
-                    if key == 0x53 {
-                        return InputAction::Command(ManagerCommand::Layout(Some(
-                            crate::model::LayoutMode::Scrolling,
-                        )));
-                    }
-                    if key == 0x55 {
-                        return InputAction::Command(ManagerCommand::Unstack);
-                    }
-                }
-                return InputAction::PassThrough;
-            }
-            if let Some(ws) = vk_to_local_workspace(key) {
-                return if shift {
-                    InputAction::Command(ManagerCommand::MoveAndFollow {
-                        window: None,
-                        monitor: None,
-                        workspace: ws,
-                    })
-                } else {
-                    InputAction::Command(ManagerCommand::SwitchWorkspace {
-                        monitor: None,
-                        workspace: ws,
-                    })
-                };
-            }
-
-            if matches!(key, vk::PAGE_UP | vk::PAGE_DOWN) {
-                return InputAction::Command(ManagerCommand::StepWorkspace {
-                    monitor: None,
-                    forward: key == vk::PAGE_DOWN,
-                    takes_window: shift,
-                });
-            }
-
-            if let Some(direction) = vk_arrow_direction(key) {
-                return InputAction::Command(match (self.niri_style, shift) {
-                    (true, false) => ManagerCommand::FocusDirection { direction },
-                    (true, true) | (false, false) => ManagerCommand::MoveDirection { direction },
-                    (false, true) => ManagerCommand::SwapDirection { direction },
-                });
-            }
-
-            if !shift {
-                if let Some(dir) = vk_hjkl_direction(key) {
-                    return InputAction::Command(ManagerCommand::FocusDirection { direction: dir });
-                }
-                match key {
-                    8 => return InputAction::Command(ManagerCommand::RecentWorkspace),
-                    vk::OEM_4 | vk::OEM_6 => {
-                        return InputAction::Command(ManagerCommand::CycleLayout {
-                            reverse: key == vk::OEM_4,
-                        });
-                    }
-                    vk::KEY_Q => {
-                        return InputAction::Command(ManagerCommand::CloseWindow { window: None });
-                    }
-                    vk::KEY_M => {
-                        return InputAction::Command(ManagerCommand::ToggleMinimized);
-                    }
-                    vk::KEY_O => return InputAction::ToggleOverview,
-                    _ => {}
-                }
-            }
-            if shift && self.niri_style {
-                match key {
-                    vk::OEM_PLUS => {
-                        return InputAction::Command(ManagerCommand::ResizeStep {
-                            axis: ResizeAxis::Height,
-                            grow: true,
-                        });
-                    }
-                    vk::OEM_MINUS => {
-                        return InputAction::Command(ManagerCommand::ResizeStep {
-                            axis: ResizeAxis::Height,
-                            grow: false,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            return InputAction::PassThrough;
+            return self.default_win_binding(key, held);
         }
 
         // Resize mode (Alt + Shift + E): H/J/K/L or arrows resize; Esc/Enter exits.
@@ -815,6 +878,124 @@ impl HotkeyRouter {
             return action;
         }
 
+        InputAction::PassThrough
+    }
+
+    fn default_win_binding(&self, key: u16, held: Modifiers) -> InputAction {
+        let Modifiers { shift, alt, ctrl } = held;
+        if ctrl {
+            return InputAction::PassThrough;
+        }
+        if alt {
+            let column = match key {
+                vk::KEY_W if shift => Some(ColumnChange::PreviousWidth),
+                vk::KEY_W => Some(ColumnChange::NextWidth),
+                vk::KEY_F if !shift => Some(ColumnChange::Fill),
+                vk::KEY_C if !shift => Some(ColumnChange::Center),
+                _ => None,
+            };
+            if let Some(change) = column {
+                return InputAction::Command(ManagerCommand::Column(change));
+            }
+            if let Some(direction) = vk_arrow_direction(key) {
+                return InputAction::Command(if shift {
+                    ManagerCommand::Preselect(Some(direction))
+                } else {
+                    ManagerCommand::Stack(direction)
+                });
+            }
+            if !shift {
+                if let Some(workspace) = vk_to_local_workspace(key) {
+                    return InputAction::Command(ManagerCommand::SendToWorkspace {
+                        monitor: None,
+                        workspace,
+                    });
+                }
+                if matches!(key, vk::OEM_4 | vk::OEM_6) {
+                    return InputAction::Command(ManagerCommand::CycleStack {
+                        reverse: key == vk::OEM_4,
+                    });
+                }
+                if key == 0x53 {
+                    return InputAction::Command(ManagerCommand::Layout(Some(
+                        crate::model::LayoutMode::Scrolling,
+                    )));
+                }
+                if key == 0x55 {
+                    return InputAction::Command(ManagerCommand::Unstack);
+                }
+            }
+            return InputAction::PassThrough;
+        }
+        if let Some(ws) = vk_to_local_workspace(key) {
+            return if shift {
+                InputAction::Command(ManagerCommand::MoveAndFollow {
+                    window: None,
+                    monitor: None,
+                    workspace: ws,
+                })
+            } else {
+                InputAction::Command(ManagerCommand::SwitchWorkspace {
+                    monitor: None,
+                    workspace: ws,
+                })
+            };
+        }
+
+        if matches!(key, vk::PAGE_UP | vk::PAGE_DOWN) {
+            return InputAction::Command(ManagerCommand::StepWorkspace {
+                monitor: None,
+                forward: key == vk::PAGE_DOWN,
+                takes_window: shift,
+            });
+        }
+
+        if let Some(direction) = vk_arrow_direction(key) {
+            return InputAction::Command(match (self.niri_style, shift) {
+                (true, false) => ManagerCommand::FocusDirection { direction },
+                (true, true) | (false, false) => ManagerCommand::MoveDirection { direction },
+                (false, true) => ManagerCommand::SwapDirection { direction },
+            });
+        }
+
+        if !shift {
+            if let Some(dir) = vk_hjkl_direction(key) {
+                return InputAction::Command(ManagerCommand::FocusDirection { direction: dir });
+            }
+            match key {
+                8 => return InputAction::Command(ManagerCommand::RecentWorkspace),
+                vk::OEM_4 | vk::OEM_6 => {
+                    return InputAction::Command(ManagerCommand::CycleLayout {
+                        reverse: key == vk::OEM_4,
+                    });
+                }
+                vk::KEY_Q => {
+                    return InputAction::Command(ManagerCommand::CloseWindow { window: None });
+                }
+                vk::KEY_M => {
+                    return InputAction::Command(ManagerCommand::ToggleMinimized);
+                }
+                vk::KEY_O => return InputAction::ToggleOverview,
+                _ => {}
+            }
+        }
+        if shift && self.niri_style {
+            match key {
+                vk::OEM_PLUS => {
+                    return InputAction::Command(ManagerCommand::ResizeStep {
+                        axis: ResizeAxis::Height,
+                        grow: true,
+                    });
+                }
+                vk::OEM_MINUS => {
+                    return InputAction::Command(ManagerCommand::ResizeStep {
+                        axis: ResizeAxis::Height,
+                        grow: false,
+                    });
+                }
+                _ => {}
+            }
+        }
         InputAction::PassThrough
     }
 }
@@ -1182,5 +1363,161 @@ mod tests {
                 .action,
             InputAction::Consume
         );
+    }
+
+    #[test]
+    fn disabled_bare_win_passes_taps_through_while_preserving_win_chords() {
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            "[input]\nbare_win_message = \"\"\n[bindings]\n\"Win+Shift+F\" = \"toggle-fullscreen\"",
+        )
+        .expect("config with disabled bare_win_message");
+        let mut router = HotkeyRouter::default();
+        router.configure(&cfg).expect("configure router");
+        assert!(!router.bare_win_enabled());
+
+        let down = |vk| KeyEvent {
+            vk,
+            is_key_down: true,
+        };
+        let up = |vk| KeyEvent {
+            vk,
+            is_key_down: false,
+        };
+
+        // Bare Left Win down/up passes straight through with no Start mask.
+        let win_down = router.route(down(vk::LWIN));
+        assert_eq!(win_down.action, InputAction::PassThrough);
+        assert_eq!(win_down.mask, StartMask::None);
+        assert!(!win_down.consume(true));
+
+        let win_up = router.route(up(vk::LWIN));
+        assert_eq!(win_up.action, InputAction::PassThrough);
+        assert_eq!(win_up.mask, StartMask::None);
+        assert!(!win_up.consume(true));
+        assert!(!win_up.consume(false));
+
+        // Win+1 still switches workspace and masks Start on the chord.
+        assert_eq!(
+            router.route(down(vk::LWIN)).action,
+            InputAction::PassThrough
+        );
+        let ws1 = router.route(down(vk::KEY_1));
+        assert_eq!(
+            ws1.action,
+            InputAction::Command(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 1,
+            })
+        );
+        assert_eq!(ws1.mask, StartMask::Chord);
+        assert!(ws1.consume(true));
+        router.mask_delivered();
+        assert_eq!(router.route(up(vk::KEY_1)).action, InputAction::Consume);
+        assert_eq!(router.route(up(vk::LWIN)).action, InputAction::PassThrough);
+
+        // Win+Shift+F custom binding still works.
+        router.route(down(vk::LWIN));
+        router.route(down(vk::LSHIFT));
+        let fs = router.route(down(vk::KEY_F));
+        assert_eq!(
+            fs.action,
+            InputAction::Command(ManagerCommand::ToggleFullscreen)
+        );
+        assert_eq!(fs.mask, StartMask::Chord);
+        router.mask_delivered();
+        assert_eq!(router.route(up(vk::KEY_F)).action, InputAction::Consume);
+        router.route(up(vk::LSHIFT));
+        router.route(up(vk::LWIN));
+
+        // Resetting modifiers preserves bare_win_enabled = false.
+        router.reset_modifiers();
+        assert!(!router.bare_win_enabled());
+        router.route(down(vk::LWIN));
+        let after_reset = router.route(up(vk::LWIN));
+        assert_eq!(after_reset.action, InputAction::PassThrough);
+        assert_eq!(after_reset.mask, StartMask::None);
+    }
+
+    #[test]
+    fn non_trackable_vks_never_poison_held_keys_or_bare_win() {
+        let mut router = HotkeyRouter::default();
+        let down = |vk| KeyEvent {
+            vk,
+            is_key_down: true,
+        };
+        let up = |vk| KeyEvent {
+            vk,
+            is_key_down: false,
+        };
+
+        for bad_vk in [0u16, vk::PACKET, 0xFF, 0x100] {
+            let decision = router.route(down(bad_vk));
+            assert_eq!(decision.action, InputAction::PassThrough);
+            assert_eq!(decision.mask, StartMask::None);
+        }
+
+        // Simulate Windows 11 where GetAsyncKeyState(0) permanently returns < 0.
+        router.sync_passed_keys(|k| k == 0 || k == vk::PACKET);
+
+        // Bare Win still works cleanly even if bad VKs arrive before or during the tap.
+        router.route(down(vk::LWIN));
+        assert_eq!(router.route(down(0)).action, InputAction::PassThrough);
+        assert_eq!(
+            router.route(down(vk::PACKET)).action,
+            InputAction::PassThrough
+        );
+        let release = router.route(up(vk::LWIN));
+        assert_eq!(release.action, InputAction::ToggleWincast);
+        assert_eq!(release.mask, StartMask::Release);
+    }
+
+    #[test]
+    fn uipi_reconcile_preserves_held_consumed_key_against_repeat_relaunch() {
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [bindings]
+            "Ctrl+X" = "launch notepad.exe"
+            "#,
+        )
+        .expect("custom launch binding");
+        let mut router = HotkeyRouter::default();
+        router.configure(&cfg).unwrap();
+        let down = |vk| KeyEvent {
+            vk,
+            is_key_down: true,
+        };
+        let up = |vk| KeyEvent {
+            vk,
+            is_key_down: false,
+        };
+
+        router.route(down(vk::LCTRL));
+        let (first, first_input) = router.route_input(down(vk::KEY_X));
+        assert_eq!(first.action, InputAction::Consume);
+        assert!(first_input.is_some());
+
+        // Focus crosses an elevated window while Ctrl+X remain physically held.
+        // Because WH_KEYBOARD_LL swallowed X, GetAsyncKeyState(X) reports false!
+        router.reconcile_after_uipi(|k| k == vk::LCTRL);
+
+        // OS key repeat must stay suppressed until X is released.
+        let (repeat, repeat_input) = router.route_input(down(vk::KEY_X));
+        assert_eq!(repeat.action, InputAction::Consume);
+        assert!(repeat_input.is_none());
+
+        // Releasing X clears Consumed so a fresh Ctrl+X press launches again.
+        assert_eq!(router.route(up(vk::KEY_X)).action, InputAction::Consume);
+        let (again, again_input) = router.route_input(down(vk::KEY_X));
+        assert_eq!(again.action, InputAction::Consume);
+        assert!(again_input.is_some());
+
+        // If Ctrl and X were both released while elevated, reconciliation clears X
+        // so plain typing passes through without swallowing the first letter.
+        router.reconcile_after_uipi(|_| false);
+        assert_eq!(
+            router.route(down(vk::KEY_X)).action,
+            InputAction::PassThrough
+        );
+        router.route(up(vk::KEY_X));
     }
 }
