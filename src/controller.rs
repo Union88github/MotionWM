@@ -83,6 +83,9 @@ struct SettleTarget {
     verify_float: bool,
     /// Use `set_float_bounds` (`SWP_NOSIZE` for fixed-size windows) on bounded retries.
     preserve_float_size: bool,
+    /// Set when a manager placement shrinks a monitor-covering window to a smaller target,
+    /// so transient pre-resize `LocationChanged` frames do not re-trigger `NativeFullscreen`.
+    exiting_fullscreen: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -674,7 +677,7 @@ impl<B: PlatformBackend> Controller<B> {
             }
             tracks
         } else {
-            let mut tracks = reflow_tracks(&seen, kind, closing.map(|w| w.id));
+            let mut tracks = reflow_tracks(Some(&self.model), &seen, kind, closing.map(|w| w.id));
             let follows = kind == TransitionKind::MoveAndFollow;
             if matches!(command, ManagerCommand::ToggleFullscreen) {
                 stay_below_fullscreen(&mut tracks, &seen);
@@ -916,7 +919,7 @@ impl<B: PlatformBackend> Controller<B> {
         if duration_ms == 0 || self.model.is_paused() || self.model.dragging_window().is_some() {
             return;
         }
-        let mut tracks = reflow_tracks(transition, kind, None);
+        let mut tracks = reflow_tracks(Some(&self.model), transition, kind, None);
         if self.previews[0].timeline.moves_workspaces() {
             self.keep_hidden_windows(&mut tracks, transition);
         }
@@ -1265,6 +1268,18 @@ impl<B: PlatformBackend> Controller<B> {
                 } else {
                     NORMAL_SETTLE_DELAY_MS
                 };
+                let covers_monitor = |monitor: usize, rect: Rect| {
+                    self.model.monitor_spec(monitor).is_some_and(|spec| {
+                        let m = spec.monitor_rect;
+                        rect.left() <= m.left() + 2
+                            && rect.top() <= m.top() + 2
+                            && rect.right() >= m.right() - 2
+                            && rect.bottom() >= m.bottom() - 2
+                    })
+                };
+                let exiting_fullscreen = before_p
+                    .is_some_and(|b| covers_monitor(b.monitor, b.rect))
+                    && !covers_monitor(after_p.monitor, after_p.rect);
                 self.settle_queue.insert(
                     after_p.window,
                     SettleTarget {
@@ -1276,6 +1291,7 @@ impl<B: PlatformBackend> Controller<B> {
                         rechecked_transfer: false,
                         verify_float: floating,
                         preserve_float_size,
+                        exiting_fullscreen,
                     },
                 );
             }
@@ -1623,6 +1639,7 @@ impl<B: PlatformBackend> Controller<B> {
                             rechecked_transfer: false,
                             verify_float: false,
                             preserve_float_size: false,
+                            exiting_fullscreen: false,
                         });
                 }
             }
@@ -1790,6 +1807,21 @@ impl<B: PlatformBackend> Controller<B> {
         before.iter().find(|p| p.window == id) != after.iter().find(|p| p.window == id)
     }
 
+    /// Whether a manager-initiated placement is still settling after shrinking a
+    /// monitor-covering window to a smaller target.
+    pub fn is_exiting_fullscreen(&self, window: WindowId) -> bool {
+        self.settle_queue
+            .get(&window)
+            .is_some_and(|s| s.exiting_fullscreen)
+    }
+
+    /// Clears the transient fullscreen-exit flag once the native frame has shrunk.
+    pub fn clear_exiting_fullscreen(&mut self, window: WindowId) {
+        if let Some(entry) = self.settle_queue.get_mut(&window) {
+            entry.exiting_fullscreen = false;
+        }
+    }
+
     /// Runs bounded settle verification after placement/transfer settles.
     /// Allows at most ONE correction per unchanged target (never causes a redraw loop).
     pub fn poll_settle_checks(&mut self, now_ms: u64) -> Vec<SettleAction> {
@@ -1876,6 +1908,7 @@ impl<B: PlatformBackend> Controller<B> {
             if target == observed || (settled && Self::bounds_match(target, observed)) {
                 if entry.transferred && !entry.corrected_once && !entry.rechecked_transfer {
                     entry.rechecked_transfer = true;
+                    entry.exiting_fullscreen = false;
                     entry.due_ms = now_ms.saturating_add(TRANSFER_RECHECK_DELAY_MS);
                     self.settle_queue.insert(id, entry);
                 }
@@ -1906,6 +1939,21 @@ impl<B: PlatformBackend> Controller<B> {
                     continue;
                 }
                 actions.push(SettleAction::SkippedAlreadyCorrected { window: id });
+                continue;
+            }
+
+            // Do not overwrite an app that entered native fullscreen while a non-exit settle
+            // check was pending.
+            if !entry.exiting_fullscreen
+                && let Some(spec) = self
+                    .model
+                    .window(id)
+                    .and_then(|w| self.model.monitor_spec(w.monitor))
+                && self
+                    .backend
+                    .is_window_fullscreen(fp.hwnd, spec.monitor_rect, spec.work_rect)
+            {
+                actions.push(SettleAction::SkippedMode { window: id });
                 continue;
             }
 
@@ -2032,21 +2080,47 @@ fn stay_below_fullscreen(tracks: &mut Vec<TrackTarget>, transition: &ModelTransi
 }
 
 fn reflow_tracks(
+    model: Option<&WorkspaceModel>,
     transition: &ModelTransition,
     kind: TransitionKind,
     closing_window: Option<WindowId>,
 ) -> Vec<TrackTarget> {
     let mut changed = Vec::new();
+    let mut mark = |monitor: usize| {
+        if !changed.contains(&monitor) {
+            changed.push(monitor);
+        }
+    };
     for tile in &transition.after {
-        if !transition.before.contains(tile) && !changed.contains(&tile.monitor) {
-            changed.push(tile.monitor);
+        if !transition.before.contains(tile) {
+            mark(tile.monitor);
+            if let Some(before) = transition.before.iter().find(|b| b.window == tile.window)
+                && before.monitor != tile.monitor
+            {
+                mark(before.monitor);
+                if let Some(model) = model {
+                    let way = Rect::from_ltrb(
+                        before.rect.left().min(tile.rect.left()),
+                        before.rect.top().min(tile.rect.top()),
+                        before.rect.right().max(tile.rect.right()),
+                        before.rect.bottom().max(tile.rect.bottom()),
+                    );
+                    for monitor in 0..model.monitor_count() {
+                        if model
+                            .monitor_spec(monitor)
+                            .is_some_and(|spec| spec.work_rect.overlaps(way))
+                        {
+                            mark(monitor);
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(closed) = closing_window
         && let Some(before) = transition.before.iter().find(|p| p.window == closed)
-        && !changed.contains(&before.monitor)
     {
-        changed.push(before.monitor);
+        mark(before.monitor);
     }
     // Windows itself fades a window out that closes, above everything else.
     let mut tracks: Vec<_> = transition
@@ -2227,7 +2301,7 @@ mod tests {
             visibility_changes: Vec::new(),
             reflow_suppressed_by_drag: false,
         };
-        let mut tracks = reflow_tracks(&transition, TransitionKind::MoveAndFollow, None);
+        let mut tracks = reflow_tracks(None, &transition, TransitionKind::MoveAndFollow, None);
         assert_eq!(tracks.len(), 1);
         add_leavers(&mut tracks, &transition, |_| true);
         let ids: Vec<_> = tracks.iter().map(|t| t.window).collect();

@@ -250,13 +250,20 @@ impl Session {
                                     mode,
                                     WindowMode::Floating { .. }
                                         | WindowMode::Fullscreen {
-                                            previous_was_floating: true
+                                            previous_was_floating: true,
+                                            ..
                                         }
                                 )
                         {
                             continue;
                         }
-                        if let WindowMode::Floating { rect, .. } = &mut mode {
+                        let saved_is_floating = matches!(mode, WindowMode::Floating { .. });
+                        if let WindowMode::Floating { rect, .. }
+                        | WindowMode::Fullscreen {
+                            floating: Some(SavedFloat { rect, .. }),
+                            ..
+                        } = &mut mode
+                        {
                             if rect.width <= 0
                                 || rect.height <= 0
                                 || rect.width > 65536
@@ -264,7 +271,9 @@ impl Session {
                             {
                                 return false;
                             }
-                            if let WindowMode::Floating { rect: current, .. } = win.mode {
+                            if saved_is_floating
+                                && let WindowMode::Floating { rect: current, .. } = win.mode
+                            {
                                 rect.width = current.width;
                                 rect.height = current.height;
                             }
@@ -286,7 +295,7 @@ impl Session {
                         return false;
                     }
                     mode.relocate_float(screen.area, mon.usable_rect);
-                    if matches!(mode, WindowMode::Floating { .. })
+                    if mode.has_float()
                         && live
                             .monitors
                             .get(win.monitor)
@@ -437,9 +446,7 @@ impl Disconnected {
                 .position(|k| k == &old_keys[w.monitor])
                 .unwrap_or(primary);
             let home = &old.monitors[w.monitor];
-            if matches!(w.mode, WindowMode::Floating { .. })
-                && home.spec.dpi != next.monitors[index].spec.dpi
-            {
+            if w.mode.has_float() && home.spec.dpi != next.monitors[index].spec.dpi {
                 w.min_size = None;
             }
             let ws = home.workspaces.get(usize::from(w.workspace - 1));
@@ -510,6 +517,16 @@ impl WorkspaceModel {
             }
             WindowMode::Fullscreen { .. } if ws.fullscreen.is_none() => {
                 ws.fullscreen = Some(win.id);
+            }
+            WindowMode::Fullscreen {
+                previous_was_floating: true,
+                floating,
+            } => {
+                win.mode = WindowMode::restore_float(floating, mon.usable_rect);
+                ws.floating.push(win.id);
+                if above_fullscreen {
+                    ws.above_fullscreen.push(win.id);
+                }
             }
             _ => {
                 if matches!(win.mode, WindowMode::Fullscreen { .. }) {
@@ -995,5 +1012,86 @@ mod tests {
         assert_eq!(reconciled.focused_window(), Some(WindowId(10)));
         reconciled.toggle_focus_floating().unwrap();
         assert_eq!(reconciled.focused_window(), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn legacy_minimized_and_fullscreen_modes_deserialize_without_saved_float() {
+        let legacy_min: WindowMode =
+            serde_json::from_str(r#"{"Minimized":{"previous_was_floating":true}}"#).unwrap();
+        assert_eq!(
+            legacy_min,
+            WindowMode::Minimized {
+                previous_was_floating: true,
+                floating: None,
+            }
+        );
+        let legacy_fs: WindowMode =
+            serde_json::from_str(r#"{"Fullscreen":{"previous_was_floating":true}}"#).unwrap();
+        assert_eq!(
+            legacy_fs,
+            WindowMode::Fullscreen {
+                previous_was_floating: true,
+                floating: None,
+            }
+        );
+
+        let usable = Rect::new(119, 32, 2729, 1736);
+        let restored = WindowMode::restore_float(None, usable);
+        assert_eq!(restored, WindowMode::centered_float(usable));
+        if let WindowMode::Floating { rect, .. } = restored {
+            assert!(rect.width < usable.width && rect.height < usable.height);
+        } else {
+            panic!("expected centered float fallback");
+        }
+    }
+
+    #[test]
+    fn restart_preserves_saved_float_dimensions_under_manager_fullscreen() {
+        let mut original = screens();
+        let custom = Rect::new(400, 200, 900, 600);
+        open(&mut original, 1, 1, 1, Some(custom));
+        original.toggle_fullscreen().unwrap();
+        let saved = Session::capture(&original, &keys(), ids(&original));
+
+        // On restart, a Float-rule window is rediscovered as Floating at its fullscreen size.
+        let mut fresh = screens();
+        let mon_rect = fresh.monitor_spec(1).unwrap().monitor_rect;
+        open(&mut fresh, 1, 1, 1, Some(mon_rect));
+        let live = ids(&fresh);
+        assert!(saved.restore(&mut fresh, &keys(), live, &[], &mut Disconnected::default()));
+
+        // Exiting manager fullscreen must restore the saved pre-fullscreen dimensions, not mon_rect.
+        fresh.toggle_fullscreen().unwrap();
+        assert!(matches!(
+            fresh.window(WindowId(1)).unwrap().mode,
+            WindowMode::Floating { rect, .. } if rect == custom
+        ));
+    }
+
+    #[test]
+    fn disconnect_reconcile_demotes_colliding_fullscreen_float_and_clears_dpi_minimum() {
+        let mut old = screens();
+        // Monitor 0 (96 DPI portrait) holds a customized float in manager fullscreen.
+        let custom = Rect::new(-900, 200, 600, 400);
+        open(&mut old, 1, 0, 1, Some(custom));
+        old.set_min_size(WindowId(1), Some((400, 300))).unwrap();
+        old.toggle_fullscreen().unwrap();
+        // Surviving monitor 1 (168 DPI main) already has a fullscreen tiled window.
+        open(&mut old, 2, 1, 1, None);
+        old.focus_window(WindowId(2)).unwrap();
+        old.toggle_fullscreen().unwrap();
+
+        let next = WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        let mut dis = Disconnected::default();
+        let reconciled = dis
+            .reconcile(&old, &keys(), next, &["main".into()])
+            .unwrap();
+
+        let migrated = reconciled.window(WindowId(1)).unwrap();
+        assert_eq!(migrated.min_size, None);
+        assert!(matches!(
+            migrated.mode,
+            WindowMode::Floating { rect, .. } if rect.width == custom.width && rect.height == custom.height
+        ));
     }
 }

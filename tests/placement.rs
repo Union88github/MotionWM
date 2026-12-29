@@ -21,6 +21,7 @@ struct MockWindow {
     hidden: bool,
     minimized: bool,
     maximized: bool,
+    fullscreen: bool,
     set_bounds_calls: usize,
     set_float_bounds_calls: usize,
     refuse_resize_override: Option<Rect>,
@@ -65,6 +66,7 @@ impl MockBackend {
                 hidden: false,
                 minimized: false,
                 maximized: false,
+                fullscreen: false,
                 set_bounds_calls: 0,
                 set_float_bounds_calls: 0,
                 refuse_resize_override: None,
@@ -105,6 +107,10 @@ impl PlatformBackend for MockBackend {
 
     fn is_window_maximized(&self, hwnd: isize) -> bool {
         self.windows.get(&hwnd).is_some_and(|w| w.maximized)
+    }
+
+    fn is_window_fullscreen(&self, hwnd: isize, _monitor_rect: Rect, _work_rect: Rect) -> bool {
+        self.windows.get(&hwnd).is_some_and(|w| w.fullscreen)
     }
 
     fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect> {
@@ -4868,6 +4874,144 @@ mod strips {
             assert!(ids(&tracks).contains(&id), "{id}: {tracks:?}");
         }
     }
+
+    #[test]
+    fn floating_move_and_resize_keep_stationary_strip_tiles_in_tracks() {
+        // 3 columns on monitor 1 (1 is scrolled off-screen, 2 and 3 are visible) plus
+        // an untouched tile (11) on monitor 0 and a floating window (20) on monitor 1.
+        let mut ctrl = columns(3);
+        open(&mut ctrl, 11, 0, 150_000_000_000);
+        let float_fp = HandleFingerprint { hwnd: 20, pid: 20 };
+        let float_rect = Rect::new(500, 300, 1200, 900);
+        ctrl.backend_mut().register(float_fp, float_rect);
+        ctrl.execute_command(
+            ManagerCommand::OpenWindow {
+                window: WindowId(20),
+                handle: Some(float_fp),
+                monitor: Some(1),
+                workspace: Some(1),
+                floating: Some(float_rect),
+            },
+            160_000_000_000,
+        )
+        .unwrap();
+        rest(&mut ctrl, 180_000);
+
+        let moved = motion_of(
+            &mut ctrl,
+            ManagerCommand::MoveDirection {
+                direction: Direction::Right,
+            },
+            200_000,
+        );
+        // Visible strip tiles (2, 3) must stay in tracks so the compositor does not paint
+        // bare wallpaper behind the moving floating window (20), while off-screen tile (1)
+        // and the untouched monitor's tile (11) stay excluded.
+        assert!(ids(&moved).contains(&20), "{moved:?}");
+        assert!(ids(&moved).contains(&2), "{moved:?}");
+        assert!(ids(&moved).contains(&3), "{moved:?}");
+        assert!(!ids(&moved).contains(&1), "{moved:?}");
+        assert!(!ids(&moved).contains(&11), "{moved:?}");
+        rest(&mut ctrl, 210_000);
+
+        let resized = motion_of(
+            &mut ctrl,
+            ManagerCommand::Resize {
+                axis: ResizeAxis::Width,
+                delta_percent: 5,
+            },
+            220_000,
+        );
+        assert!(ids(&resized).contains(&20), "{resized:?}");
+        assert!(ids(&resized).contains(&2), "{resized:?}");
+        assert!(ids(&resized).contains(&3), "{resized:?}");
+        assert!(!ids(&resized).contains(&1), "{resized:?}");
+        assert!(!ids(&resized).contains(&11), "{resized:?}");
+        rest(&mut ctrl, 230_000);
+
+        // Unminimizing the float must also keep visible strip tiles in tracks even though
+        // the restored float receives stationary opaque start/end poses.
+        ctrl.execute_command(
+            ManagerCommand::MinimizeWindow {
+                window: WindowId(20),
+            },
+            240_000_000_000,
+        )
+        .unwrap();
+        rest(&mut ctrl, 250_000);
+        let restored = motion_of(
+            &mut ctrl,
+            ManagerCommand::FocusWindow {
+                window: WindowId(20),
+            },
+            260_000,
+        );
+        assert!(ids(&restored).contains(&20), "{restored:?}");
+        assert!(ids(&restored).contains(&2), "{restored:?}");
+        assert!(ids(&restored).contains(&3), "{restored:?}");
+        assert!(!ids(&restored).contains(&1), "{restored:?}");
+        assert!(!ids(&restored).contains(&11), "{restored:?}");
+    }
+
+    #[test]
+    fn cross_monitor_float_transfer_keeps_source_and_intermediate_strip_tiles() {
+        let mut config = MotionConfig::default();
+        config.layout.style = motionwm::config::LayoutStyle::Niri;
+        let monitor = |id: &str, x: i32| MonitorSpec {
+            id: id.into(),
+            monitor_rect: Rect::new(x, 0, 1000, 800),
+            work_rect: Rect::new(x, 0, 1000, 800),
+            dpi: 96,
+            inner_gap_logical_px: 0,
+            outer_gap_logical_px: 0,
+            initial_workspace: 1,
+        };
+        let mut model = WorkspaceModel::new(
+            vec![
+                monitor("left", 0),
+                monitor("mid", 1000),
+                monitor("right", 2000),
+            ],
+            0,
+        )
+        .unwrap();
+        model.configure_profiles(&config, true);
+        let mut ctrl = Controller::new(model, MockBackend::default(), RecoveryJournal::in_memory());
+        for (id, mon) in [(1, 0), (2, 1), (3, 2)] {
+            open(&mut ctrl, id, mon, u64::from(id) * 1_000_000_000);
+        }
+        let float_fp = HandleFingerprint { hwnd: 20, pid: 20 };
+        let float_rect = Rect::new(150, 150, 500, 400);
+        ctrl.backend_mut().register(float_fp, float_rect);
+        ctrl.execute_command(
+            ManagerCommand::OpenWindow {
+                window: WindowId(20),
+                handle: Some(float_fp),
+                monitor: Some(0),
+                workspace: Some(1),
+                floating: Some(float_rect),
+            },
+            10_000_000_000,
+        )
+        .unwrap();
+        rest(&mut ctrl, 20_000);
+
+        let tracks = motion_of(
+            &mut ctrl,
+            ManagerCommand::MoveAndFollow {
+                window: Some(WindowId(20)),
+                monitor: Some(2),
+                workspace: 1,
+            },
+            30_000,
+        );
+        for expected in [1, 2, 3, 20] {
+            assert!(
+                ids(&tracks).contains(&expected),
+                "missing window {expected} from {tracks:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5314,4 +5458,70 @@ fn floating_resize_refreshes_minimum_after_mixed_dpi_transfer() {
         Some((600, 400))
     );
     assert_eq!(resized.after[0].rect.width, 600);
+}
+
+#[test]
+fn settle_skips_correction_when_app_enters_native_fullscreen_after_exit_clears() {
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(
+            vec![MonitorSpec {
+                id: "m0".into(),
+                monitor_rect: Rect::new(0, 0, 1000, 800),
+                work_rect: Rect::new(0, 0, 1000, 760),
+                dpi: 96,
+                inner_gap_logical_px: 0,
+                outer_gap_logical_px: 0,
+                initial_workspace: 1,
+            }],
+            0,
+        )
+        .unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    let fp = HandleFingerprint { hwnd: 406, pid: 40 };
+    let initial = Rect::new(150, 100, 600, 400);
+    ctrl.backend_mut().register(fp, initial);
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(initial),
+        },
+        0,
+    )
+    .unwrap();
+    ctrl.poll_settle_checks(500);
+
+    // Enter then exit manager fullscreen: settle marks `exiting_fullscreen = true`.
+    ctrl.execute_command(ManagerCommand::ToggleFullscreen, 1_000_000_000)
+        .unwrap();
+    ctrl.execute_command(ManagerCommand::ToggleFullscreen, 2_000_000_000)
+        .unwrap();
+    assert!(ctrl.is_exiting_fullscreen(WindowId(1)));
+
+    // Once the native frame shrinks out of fullscreen, LocationChanged clears the flag;
+    // if the app then enters genuine F11 native fullscreen before the settle check fires,
+    // poll_settle_checks must skip rather than shrinking the app back.
+    ctrl.clear_exiting_fullscreen(WindowId(1));
+    assert!(!ctrl.is_exiting_fullscreen(WindowId(1)));
+    let calls_before = ctrl.backend().windows[&fp.hwnd].set_bounds_calls;
+    {
+        let win = ctrl.backend_mut().windows.get_mut(&fp.hwnd).unwrap();
+        win.bounds = Rect::new(0, 0, 1000, 800);
+        win.fullscreen = true;
+    }
+    let actions = ctrl.poll_settle_checks(2_000 + NORMAL_SETTLE_DELAY_MS);
+    assert!(matches!(
+        actions.as_slice(),
+        [SettleAction::SkippedMode {
+            window: WindowId(1)
+        }]
+    ));
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].set_bounds_calls,
+        calls_before
+    );
 }

@@ -186,9 +186,15 @@ impl<B: PlatformBackend> Controller<B> {
             }
             let area = self.model.monitor_spec(monitor).map(|m| m.work_rect);
             let here = |t: &TrackTarget| motion.homes.get(&t.window).copied() == area;
+            let other_active_here = |t: &TrackTarget| {
+                !here(t)
+                    && area.is_some()
+                    && is_seen(t, area)
+                    && (t.start != t.end || !transition.before.iter().any(|b| b.window == t.window))
+            };
             let is_still = !tracks
                 .iter()
-                .any(|t| here(t) && is_seen(t, area) && t.start != t.end);
+                .any(|t| (here(t) && is_seen(t, area) && t.start != t.end) || other_active_here(t));
             tracks.retain(|t| !here(t) || (!is_still && is_seen(t, area)));
         }
     }

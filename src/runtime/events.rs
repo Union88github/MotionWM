@@ -321,11 +321,17 @@ impl LiveSession {
                     let was_fs = matches!(managed.mode, WindowMode::NativeFullscreen { .. });
                     let mon_idx = managed.monitor;
                     let mut is_fs = is_managed_window_fullscreen(&self.controller, hwnd, mon_idx);
-                    if is_fs
-                        && !was_fs
-                        && matches!(managed.mode, WindowMode::Tiling)
-                        && (!had_caption || Win32Backend::caption_hidden_by_manager(hwnd))
-                        && tile_covers_monitor(self.controller.model(), win_id, mon_idx)
+                    let suppressed_exit =
+                        is_fs && !was_fs && self.controller.is_exiting_fullscreen(win_id);
+                    if !is_fs {
+                        self.controller.clear_exiting_fullscreen(win_id);
+                    }
+                    if suppressed_exit
+                        || (is_fs
+                            && !was_fs
+                            && matches!(managed.mode, WindowMode::Tiling)
+                            && (!had_caption || Win32Backend::caption_hidden_by_manager(hwnd))
+                            && tile_covers_monitor(self.controller.model(), win_id, mon_idx))
                     {
                         is_fs = false;
                     }
@@ -347,7 +353,7 @@ impl LiveSession {
                             },
                             now_ns,
                         );
-                    } else if !is_fs && !was_fs {
+                    } else if !is_fs && !was_fs && !suppressed_exit {
                         self.controller.handle_external_event(
                             ExternalWindowEvent::LateAppResize { window: win_id },
                             now_ms,
