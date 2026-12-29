@@ -510,9 +510,13 @@ impl LiveSession {
     /// The user can switch Windows between light and dark mode at any time.
     pub(super) fn follow_theme(&mut self, is_light: bool) {
         if follow_windows_theme(&mut self.config, is_light) {
+            if !self.config.appearance.hover_highlight_active() {
+                self.focus.hover.clear();
+                self.focus.hover_dirty = false;
+            }
             let highlighted = self.focus.hover.highlighted(
                 self.controller.model().focused_window(),
-                self.config.appearance.hover_highlight,
+                self.config.appearance.hover_highlight_active(),
             );
             apply_all_decorations(
                 &mut self.controller,
@@ -744,7 +748,7 @@ impl LiveSession {
             {
                 eprintln!("MotionWM taskbar update failed: {err}");
             }
-            if !self.config.appearance.hover_highlight {
+            if !self.config.appearance.hover_highlight_active() {
                 self.focus.hover.clear();
                 self.focus.hover_dirty = false;
             }
@@ -763,7 +767,7 @@ impl LiveSession {
             }
             let highlighted = self.focus.hover.highlighted(
                 self.controller.model().focused_window(),
-                self.config.appearance.hover_highlight,
+                self.config.appearance.hover_highlight_active(),
             );
             apply_all_decorations(
                 &mut self.controller,

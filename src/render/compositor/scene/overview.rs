@@ -434,6 +434,7 @@ struct Shown {
 struct Ring {
     around: isize,
     size: (i32, i32),
+    bgra: [u8; 4],
     visual: IDCompositionVisual2,
 }
 
@@ -903,15 +904,22 @@ impl View {
             .panes
             .iter()
             .find(|s| s.has_focus && Win32Backend::root_owner(s.pane.hwnd) == s.pane.hwnd);
-        let wanted = focused.map(|s| (s.pane.hwnd, size(s.frame)));
+        let wanted = focused.map(|s| {
+            let bgra = if tools.known.is_stacked(s.pane.window) {
+                tools.config.stacked_focused_border_bgra
+            } else {
+                tools.config.focused_border_bgra
+            };
+            (s.pane.hwnd, size(s.frame), bgra)
+        });
         if let Some(ring) = &self.ring {
-            if wanted == Some((ring.around, ring.size))
-                && focused.is_some_and(|s| unsafe {
-                    // Another picture of the window has taken it away.
-                    s.holder.RemoveVisual(&ring.visual).is_ok()
-                        && s.holder.AddVisual(&ring.visual, true, None).is_ok()
-                })
-            {
+            if wanted.is_some_and(|(around, size, bgra)| {
+                bgra[3] > 0 && (around, size, bgra) == (ring.around, ring.size, ring.bgra)
+            }) && focused.is_some_and(|s| unsafe {
+                // Another picture of the window has taken it away.
+                s.holder.RemoveVisual(&ring.visual).is_ok()
+                    && s.holder.AddVisual(&ring.visual, true, None).is_ok()
+            }) {
                 return Ok(());
             }
             let old = self.panes.iter().find(|s| s.pane.hwnd == ring.around);
@@ -920,9 +928,12 @@ impl View {
             }
         }
         self.ring = None;
-        let (Some(focused), Some((around, size))) = (focused, wanted) else {
+        let (Some(focused), Some((around, size, ring_bgra))) = (focused, wanted) else {
             return Ok(());
         };
+        if ring_bgra[3] == 0 {
+            return Ok(());
+        }
         let dev = tools.dev;
         let logical = tools.scale.dpi_x as f32 / 96.0 / ZOOM;
         let width = (RING * logical).round() as i32;
@@ -933,14 +944,6 @@ impl View {
             0.0
         };
         let visual = unsafe { dev.dcomp.CreateVisual()? };
-        let ring_bgra = if tools.known.is_stacked(focused.pane.window) {
-            tools.config.stacked_focused_border_bgra
-        } else {
-            tools.config.focused_border_bgra
-        };
-        if ring_bgra[3] == 0 {
-            return Ok(());
-        }
         let color = colored(dev, ring_bgra, whole)?;
         let clip = round_clip(dev, whole, &Glide::rest(corner))?;
         unsafe {
@@ -958,6 +961,7 @@ impl View {
         self.ring = Some(Ring {
             around,
             size,
+            bgra: ring_bgra,
             visual,
         });
         Ok(())

@@ -823,16 +823,14 @@ impl CompatWsServer {
     pub fn set_appearance(&self, a: &crate::config::AppearanceSection) {
         if let Ok(mut value) = self.hub.appearance.write() {
             let bar = a.active_stack_bar_colors();
-            let focused = a
-                .active_border_hex(true, false)
-                .unwrap_or(&a.focused_border_hex);
-            let unfocused = a
-                .active_border_hex(false, false)
-                .unwrap_or(&a.unfocused_border_hex);
-            let stacked_focused = a.active_border_hex(true, true).unwrap_or(focused);
-            let stacked_unfocused = a.active_border_hex(false, true).unwrap_or(unfocused);
+            let focused = a.active_border_hex(true, false);
+            let unfocused = a.active_border_hex(false, false);
+            let stacked_focused = a.active_border_hex(true, true);
+            let stacked_unfocused = a.active_border_hex(false, true);
             *value = json!({
                 "bordersEnabled": a.borders_enabled,
+                "focusedBorderEnabled": a.focused_border_enabled,
+                "unfocusedBorderEnabled": a.unfocused_border_enabled,
                 "stackTabs": a.stack_tabs,
                 "borderWidth": a.border_width,
                 "roundedCorners": a.rounded_corners,

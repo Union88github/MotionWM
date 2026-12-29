@@ -491,14 +491,16 @@ static class SettingsSmoke
             File.Delete(unfocusedOffPath);
 
             string noneHexPath = Path.Combine(Path.GetDirectoryName(path), "unfocused-none.toml");
-            File.WriteAllText(noneHexPath, "[appearance]\nunfocused_border_hex = \"none\"\nstacked_focused_border_hex = \"#f9e2af\"\nlight_focused_border_hex = \"#1e66f5\"\n");
+            File.WriteAllText(noneHexPath, "[appearance]\nunfocused_border_hex = \"none\"\nstacked_focused_border_hex = \"#f9e2af\"\nlight_focused_border_hex = \"\"\n");
             using (var noneHex = new Settings(noneHexPath))
             {
                 noneHex.Navigate(1);
-                Check(Find<Button>(noneHex, "unfocused_border_hex").Text == "none" &&
+                Check(Find<CheckBox>(noneHex, "light_mode_borders").Checked &&
+                    Find<Button>(noneHex, "unfocused_border_hex").Text == "none" &&
                     Find<Button>(noneHex, "stacked_unfocused_border_hex").Text == "none" &&
+                    Find<Button>(noneHex, "light_focused_border_hex").Text == "none" &&
                     Find<Button>(noneHex, "light_unfocused_border_hex").Text == "none",
-                    "unfocused_border_hex = \"none\" renders grouped and light swatches without crashing");
+                    "unfocused_border_hex = \"none\" and explicit \"\" light override keep switches enabled and render without crashing");
             }
             File.Delete(noneHexPath);
         }

@@ -266,14 +266,32 @@ impl AppearanceSection {
         }
     }
 
+    /// True when at least one focused border state is enabled and has a color.
+    pub fn has_focused_border(&self) -> bool {
+        self.active_border_hex(true, false).is_some()
+            || self.active_border_hex(true, true).is_some()
+    }
+
+    /// True when at least one border state (focused or unfocused, normal or stacked) is active.
+    pub fn has_any_border(&self) -> bool {
+        self.has_focused_border()
+            || self.active_border_hex(false, false).is_some()
+            || self.active_border_hex(false, true).is_some()
+    }
+
+    /// Hover highlighting only applies when a focused border color exists; otherwise hovering an
+    /// unfocused window would hide its border and invert highlighting onto the focused window.
+    pub fn hover_highlight_active(&self) -> bool {
+        self.hover_highlight && self.has_focused_border()
+    }
+
     /// Native Windows 11 DWM corner preference so the window's clipped corner matches the
     /// configured border radius instead of leaving an 8 px curved gap behind a sharper border.
-    pub const fn effective_window_corner_style(&self) -> WindowCornerStyle {
+    pub fn effective_window_corner_style(&self) -> WindowCornerStyle {
         if !self.rounded_corners {
             return WindowCornerStyle::Square;
         }
-        if !self.borders_enabled || (!self.focused_border_enabled && !self.unfocused_border_enabled)
-        {
+        if !self.has_any_border() {
             return WindowCornerStyle::Round;
         }
         match self.border_radius {
@@ -1371,6 +1389,26 @@ mod tests {
                 "expected err for {bad}"
             );
         }
+
+        // Corner style treats all-"none" borders the same as disabled toggles, and hover
+        // highlighting is disabled when no focused border is active.
+        let all_none = MotionConfig::from_toml_str(
+            r##"
+            [appearance]
+            border_radius = 0
+            focused_border_hex = "none"
+            unfocused_border_hex = ""
+            "##,
+        )
+        .unwrap();
+        assert!(!all_none.appearance.has_any_border());
+        assert!(!all_none.appearance.hover_highlight_active());
+        assert_eq!(
+            all_none.appearance.effective_window_corner_style(),
+            WindowCornerStyle::Round
+        );
+        assert!(!focused_off.appearance.hover_highlight_active());
+        assert!(unfocused_off.appearance.hover_highlight_active());
     }
 
     #[test]

@@ -594,6 +594,17 @@ fn appearance_query_exposes_theme_stacked_borders_and_stack_bar_customization() 
     assert_eq!(light["data"]["focusedBorder"], "#444444");
     assert_eq!(light["data"]["stackedFocusedBorder"], "#555555");
     assert_eq!(light["data"]["stackBarBg"], "#eeeeee");
+
+    config.appearance.unfocused_border_enabled = false;
+    config.appearance.light_focused_border_hex = Some("none".into());
+    server.set_appearance(&config.appearance);
+    let disabled = ws_roundtrip(&mut client, "query appearance");
+    assert_eq!(disabled["data"]["focusedBorderEnabled"], true);
+    assert_eq!(disabled["data"]["unfocusedBorderEnabled"], false);
+    assert!(disabled["data"]["focusedBorder"].is_null());
+    assert!(disabled["data"]["unfocusedBorder"].is_null());
+    assert!(disabled["data"]["stackedUnfocusedBorder"].is_null());
+    assert_eq!(disabled["data"]["stackedFocusedBorder"], "#555555");
 }
 
 #[test]

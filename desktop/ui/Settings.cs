@@ -56,7 +56,7 @@ namespace MotionWM.Desktop
             { "gaps.reserved_right_logical_px", "Extra right screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
             { "appearance.borders_enabled", "Show colored borders around managed windows. Turn off to disable custom and DWM accent borders." },
             { "appearance.focused_border_enabled", "Show a border around the focused (or hovered) window. Turn off to hide the focused border." },
-            { "appearance.unfocused_border_enabled", "Show a border around unfocused windows. Turn off to show borders only on the focused window." },
+            { "appearance.unfocused_border_enabled", "Show a border around unfocused windows. Turn off to show borders only on the focused (or hovered) window." },
             { "appearance.focused_border_hex", "Border color for the currently focused window. Click to choose a hex color." },
             { "appearance.unfocused_border_hex", "Border color for unfocused managed windows. Click to choose a hex color." },
             { "appearance.border_width", "Custom border overlay thickness in logical pixels (1\u201312). Set to 0 to keep native Windows borders." },
@@ -494,14 +494,14 @@ namespace MotionWM.Desktop
                     bool focusedBorderOn = document.Get("appearance", "focused_border_enabled", "true") == "true";
                     bool unfocusedBorderOn = document.Get("appearance", "unfocused_border_enabled", "true") == "true";
                     bool customRadius = document.Get("appearance", "border_radius", "") != "";
-                    bool groupedBorders = document.Get("appearance", "stacked_focused_border_hex", "") != ""
-                        || document.Get("appearance", "stacked_unfocused_border_hex", "") != ""
-                        || document.Get("appearance", "light_stacked_focused_border_hex", "") != ""
-                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "") != "";
-                    bool lightBorders = document.Get("appearance", "light_focused_border_hex", "") != ""
-                        || document.Get("appearance", "light_unfocused_border_hex", "") != ""
-                        || document.Get("appearance", "light_stacked_focused_border_hex", "") != ""
-                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "") != "";
+                    bool groupedBorders = document.Get("appearance", "stacked_focused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "stacked_unfocused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_stacked_focused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "\0") != "\0";
+                    bool lightBorders = document.Get("appearance", "light_focused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_unfocused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_stacked_focused_border_hex", "\0") != "\0"
+                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "\0") != "\0";
                     bool tabsOn = document.Get("appearance", "stack_tabs", "true") == "true";
                     ToggleRefresh("appearance", "borders_enabled", "Show window borders", true);
                     if (bordersOn)
@@ -1009,16 +1009,22 @@ namespace MotionWM.Desktop
         void Swatch(string section, string key, string label, string fallback)
         {
             string raw = document.Get(section, key, fallback);
-            var field = ButtonFor(raw, Canvas, Ink);
+            bool disabled = section == "appearance" && key.EndsWith("_border_hex")
+                && (raw.Trim().Length == 0 || string.Equals(raw.Trim(), "none", StringComparison.OrdinalIgnoreCase));
+            var field = ButtonFor(disabled ? "none" : raw, Canvas, Ink);
             field.Name = key;
             field.Height = Px(32);
             field.Padding = new Padding(Px(23), 0, 0, 0);
             Color selected;
-            try { selected = ColorTranslator.FromHtml(raw); }
-            catch (Exception)
+            if (disabled) selected = Color.Transparent;
+            else
             {
-                try { selected = ColorTranslator.FromHtml(fallback); }
-                catch (Exception) { selected = Color.Transparent; }
+                try { selected = ColorTranslator.FromHtml(raw); }
+                catch (Exception)
+                {
+                    try { selected = ColorTranslator.FromHtml(fallback); }
+                    catch (Exception) { selected = Color.Transparent; }
+                }
             }
             field.Paint += delegate(object sender, PaintEventArgs e)
             {
