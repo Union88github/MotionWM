@@ -381,4 +381,53 @@ mod tests {
         assert_eq!(elsewhere(false, Some(Kind::Tile)), Place::AboveTiles);
         assert_eq!(elsewhere(false, None), Place::AboveTiles);
     }
+
+    #[test]
+    fn switching_focus_between_floating_windows_raises_the_target() {
+        let mut session = far_session(3);
+        let area = session.area();
+        let tile = App::normal(Rect::new(area.x, area.y, 420, 260));
+        let first = App::normal(Rect::new(area.x + 20, area.y + 20, 300, 200));
+        let second = App::normal(Rect::new(area.x + 20, area.y + 20, 300, 200));
+        assert_eq!(session.opens(&tile), WindowMode::Tiling);
+        assert_eq!(session.opens(&first), WindowMode::Tiling);
+        session.execute_and_animate(ManagerCommand::ToggleFloating, session.now());
+        assert_eq!(session.opens(&second), WindowMode::Tiling);
+        session.execute_and_animate(ManagerCommand::ToggleFloating, session.now());
+
+        let [t, f1, f2] = [&tile, &first, &second].map(App::id);
+        let w1 = session.windows.by_hwnd[&f1].window_id;
+        let w2 = session.windows.by_hwnd[&f2].window_id;
+
+        // Place first on top of second.
+        assert!(session.arrange_floats(Some(f1)));
+        assert_eq!(pile([&tile, &first, &second]), [f1, f2, t]);
+
+        // CycleFloating switches model focus to second; arranging floats lifts second above first.
+        session.execute_and_animate(
+            ManagerCommand::CycleFloating { reverse: false },
+            session.now(),
+        );
+        if session.controller.model().focused_window() == Some(w1) {
+            session.execute_and_animate(
+                ManagerCommand::CycleFloating { reverse: false },
+                session.now(),
+            );
+        }
+        assert_eq!(session.controller.model().focused_window(), Some(w2));
+        assert!(session.arrange_floats(Some(f2)));
+        assert_eq!(pile([&tile, &first, &second]), [f2, f1, t]);
+        assert!(is_on_top(&first) && is_on_top(&second));
+
+        // Directional focus between co-centered floats switches back to first and raises it.
+        session.execute_and_animate(
+            ManagerCommand::FocusDirection {
+                direction: crate::layout::Direction::Right,
+            },
+            session.now(),
+        );
+        assert_eq!(session.controller.model().focused_window(), Some(w1));
+        assert!(session.arrange_floats(Some(f1)));
+        assert_eq!(pile([&tile, &first, &second]), [f1, f2, t]);
+    }
 }

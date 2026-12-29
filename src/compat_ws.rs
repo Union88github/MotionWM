@@ -1354,6 +1354,8 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         })),
         ["focus", "--recent-workspace"] => Some(Direct(M::RecentWorkspace)),
         ["focus", "--toggle-floating"] => Some(Direct(M::ToggleFocusFloating)),
+        ["focus", "--next-floating"] => Some(Direct(M::CycleFloating { reverse: false })),
+        ["focus", "--prev-floating"] => Some(Direct(M::CycleFloating { reverse: true })),
         ["layout", "auto"] => Some(Direct(M::Layout(None))),
         ["stack", "--direction", dir] => {
             Some(Direct(M::Stack(serde_json::from_value(json!(dir)).ok()?)))

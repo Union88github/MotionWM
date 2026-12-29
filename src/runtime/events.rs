@@ -1301,6 +1301,7 @@ pub(super) fn bar_events(
         ManagerCommand::FocusDirection { .. }
         | ManagerCommand::FocusWindow { .. }
         | ManagerCommand::ToggleFocusFloating
+        | ManagerCommand::CycleFloating { .. }
         | ManagerCommand::ScrollStrip { .. } => "focus_changed",
         _ => "workspace_updated",
     };

@@ -131,10 +131,11 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | --- | --- |
 | `focus --workspace 3`, `focus --recent-workspace` | Switch workspace |
 | `focus --toggle-floating` | Switch focus between the tiled and floating windows |
+| `focus --next-floating`, `focus --prev-floating` | Cycle focus across the floating windows on the active workspace |
 | `focus --next-workspace`, `focus --prev-workspace` | Go to the next or the previous workspace |
 | `move --workspace 3`, `send --workspace 3` | Move with or without following |
 | `move --next-workspace`, `move --prev-workspace` | Take the window to the next or the previous workspace |
-| `focus --direction left`, `move --direction left`, `swap --direction left` | Navigate, move or swap |
+| `focus --direction left`, `move --direction left`, `swap --direction left` | Navigate, move or swap (from a float, directional focus checks other floats first, including overlapping and co-centered ones) |
 | `stack --direction left`, `cycle-stack next`, `cycle-stack previous`, `unstack` | Manage a group |
 | `preselect up`, `preselect cancel` | Choose or cancel the next split |
 | `layout grid`, `layout next`, `layout previous`, `layout auto` | Select a layout or resume automatic selection |

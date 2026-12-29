@@ -76,8 +76,8 @@ impl FocusPolicy {
             | ToggleFloating
             | ToggleFullscreen
             | ToggleMinimized => Self::Navigation(focus_changed),
-            ToggleFocusFloating if focus_changed => Self::Navigation(true),
-            ToggleFocusFloating => Self::Passive,
+            ToggleFocusFloating | CycleFloating { .. } if focus_changed => Self::Navigation(true),
+            ToggleFocusFloating | CycleFloating { .. } => Self::Passive,
             DropTile { .. } => Self::Drop(focus_changed),
             CloseWindow { .. } | MinimizeWindow { .. } => Self::Removal {
                 window_changed,

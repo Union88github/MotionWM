@@ -5,6 +5,16 @@ enum SlotChange {
     Insert(usize),
 }
 
+fn is_floating_mode(mode: WindowMode) -> bool {
+    matches!(
+        mode,
+        WindowMode::Floating { .. }
+            | WindowMode::NativeFullscreen {
+                previous: NativeFullscreenPrevious::Floating { .. }
+            }
+    )
+}
+
 impl AuthoritativeWorkspace {
     /// Whether this window can get the focus: it is on this workspace, not minimized and not
     /// hidden behind a fullscreen app.
@@ -30,21 +40,25 @@ impl AuthoritativeWorkspace {
             .or_else(|| self.equal_tiles.iter().map(|t| t.id).find(tiled))
     }
 
+    /// Whether this window is a focusable floating window on this workspace.
+    fn is_focusable_floating(&self, windows: &Windows, id: WindowId) -> bool {
+        self.floating.contains(&id)
+            && self.can_focus(windows, id)
+            && windows.get(&id).is_some_and(|w| is_floating_mode(w.mode))
+    }
+
+    /// All focusable floating windows on this workspace in deterministic floating order.
+    fn focusable_floats(&self, windows: &Windows) -> Vec<WindowId> {
+        self.floating
+            .iter()
+            .copied()
+            .filter(|&id| self.is_focusable_floating(windows, id))
+            .collect()
+    }
+
     /// The floating window that the user worked in last, or the one on top.
     fn recent_floating(&self, windows: &Windows) -> Option<WindowId> {
-        let floating = |&id: &WindowId| {
-            self.floating.contains(&id)
-                && self.can_focus(windows, id)
-                && windows.get(&id).is_some_and(|w| {
-                    matches!(
-                        w.mode,
-                        WindowMode::Floating { .. }
-                            | WindowMode::NativeFullscreen {
-                                previous: NativeFullscreenPrevious::Floating { .. }
-                            }
-                    )
-                })
-        };
+        let floating = |&id: &WindowId| self.is_focusable_floating(windows, id);
         self.recent_focus
             .iter()
             .copied()
@@ -297,15 +311,7 @@ impl WorkspaceModel {
         let focused_floats = ws
             .focused_window
             .and_then(|id| self.windows.get(&id))
-            .is_some_and(|w| {
-                matches!(
-                    w.mode,
-                    WindowMode::Floating { .. }
-                        | WindowMode::NativeFullscreen {
-                            previous: NativeFullscreenPrevious::Floating { .. }
-                        }
-                )
-            });
+            .is_some_and(|w| is_floating_mode(w.mode));
         let target = if focused_floats {
             ws.recent_tiled(&self.windows)
         } else {
@@ -313,6 +319,50 @@ impl WorkspaceModel {
         };
         let Some(target) = target else {
             return Ok(());
+        };
+        let ws = &mut self.monitors[monitor].workspaces[ws_idx];
+        ws.select_member(target);
+        ws.set_focus(Some(target));
+        if ws.mode == LayoutMode::Dwindle {
+            let _ = ws.dwindle.set_focus(target);
+        }
+        Ok(())
+    }
+
+    /// Cycles focus deterministically across all focusable floating windows on the active
+    /// workspace. Nothing happens while paused, over a fullscreen app, or when there are no
+    /// focusable floating windows.
+    pub fn cycle_focus_floating(&mut self, reverse: bool) -> Result<(), ModelError> {
+        if self.paused {
+            return Ok(());
+        }
+        let monitor = self.focused_monitor;
+        let ws_idx = self.monitors[monitor].active_workspace;
+        let ws = &self.monitors[monitor].workspaces[ws_idx];
+        if ws.fullscreen.is_some() {
+            return Ok(());
+        }
+        let floats = ws.focusable_floats(&self.windows);
+        if floats.is_empty() {
+            return Ok(());
+        }
+        let target = if let Some(idx) = ws
+            .focused_window
+            .and_then(|id| floats.iter().position(|&w| w == id))
+        {
+            if floats.len() == 1 {
+                return Ok(());
+            }
+            if reverse {
+                floats[(idx + floats.len() - 1) % floats.len()]
+            } else {
+                floats[(idx + 1) % floats.len()]
+            }
+        } else {
+            let Some(recent) = ws.recent_floating(&self.windows) else {
+                return Ok(());
+            };
+            recent
         };
         let ws = &mut self.monitors[monitor].workspaces[ws_idx];
         ws.select_member(target);
@@ -353,6 +403,97 @@ impl WorkspaceModel {
         Ok(())
     }
 
+    /// When a floating window is focused and another focusable float exists on the same
+    /// workspace, search those floats first using tiered directional matching:
+    /// 1. Non-overlapping floats via `directional_score`.
+    /// 2. Overlapping floats whose center is strictly further in `direction`.
+    /// 3. Co-centered floats in deterministic floating order.
+    fn float_neighbor(
+        &self,
+        direction: Direction,
+        placements: &[TilePlacement],
+    ) -> Option<WindowId> {
+        let monitor = self.focused_monitor;
+        let mon = &self.monitors[monitor];
+        let ws = &mon.workspaces[mon.active_workspace];
+        if ws.fullscreen.is_some() {
+            return None;
+        }
+        let focused = ws.focused_window?;
+        if !ws.is_focusable_floating(&self.windows, focused) {
+            return None;
+        }
+        let floats = ws.focusable_floats(&self.windows);
+        if floats.len() < 2 {
+            return None;
+        }
+        let rect_of = |id: WindowId| {
+            placements
+                .iter()
+                .find(|p| p.monitor == monitor && p.window == id)
+                .map(|p| p.rect)
+        };
+        let cur_rect = rect_of(focused)?;
+
+        // Tier 1: non-overlapping floats in `direction`.
+        if let Some((_, id)) = floats
+            .iter()
+            .copied()
+            .filter(|&id| id != focused)
+            .filter_map(|id| Some((directional_score(cur_rect, rect_of(id)?, direction)?, id)))
+            .min_by_key(|&(score, _)| score)
+        {
+            return Some(id);
+        }
+
+        // Tier 2: overlapping floats whose center is strictly further in `direction`.
+        let cur_cx = cur_rect.center_x_2x();
+        let cur_cy = cur_rect.center_y_2x();
+        if let Some((_, id)) = floats
+            .iter()
+            .copied()
+            .filter(|&id| id != focused)
+            .filter_map(|id| {
+                let rect = rect_of(id)?;
+                let dx = rect.center_x_2x() - cur_cx;
+                let dy = rect.center_y_2x() - cur_cy;
+                let (primary, cross) = match direction {
+                    Direction::Left if dx < 0 => (-dx, dy.abs()),
+                    Direction::Right if dx > 0 => (dx, dy.abs()),
+                    Direction::Up if dy < 0 => (-dy, dx.abs()),
+                    Direction::Down if dy > 0 => (dy, dx.abs()),
+                    _ => return None,
+                };
+                Some(((primary, cross), id))
+            })
+            .min_by_key(|&(score, _)| score)
+        {
+            return Some(id);
+        }
+
+        // Tier 3: co-centered floats in deterministic floating order.
+        let co_centered: Vec<WindowId> = floats
+            .iter()
+            .copied()
+            .filter(|&id| {
+                rect_of(id).is_some_and(|r| r.center_x_2x() == cur_cx && r.center_y_2x() == cur_cy)
+            })
+            .collect();
+        if co_centered.len() > 1
+            && let Some(idx) = co_centered.iter().position(|&id| id == focused)
+        {
+            let next = match direction {
+                Direction::Right | Direction::Down => (idx + 1) % co_centered.len(),
+                Direction::Left | Direction::Up => {
+                    (idx + co_centered.len() - 1) % co_centered.len()
+                }
+            };
+            return Some(co_centered[next]);
+        }
+
+        None
+    }
+
     /// The next window in this direction on the focused display, and where the way to it begins.
     fn next_here(
         &self,
@@ -364,7 +505,8 @@ impl WorkspaceModel {
         let current = focused.and_then(|id| placements.iter().find(|p| p.window == id));
         let origin = current.map_or(self.monitors[monitor].usable_rect, |p| p.rect);
         let next = self
-            .next_on_strip(direction)
+            .float_neighbor(direction, placements)
+            .or_else(|| self.next_on_strip(direction))
             .or_else(|| neighbor(placements, monitor, origin, direction));
         (next, origin)
     }
