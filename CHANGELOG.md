@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.4
+
+New:
+
+- Floating windows can now be moved in steps via keyboard (`input.floating_move_step_percent`, default `5%`; `100%` snaps to the edge) and resized around their center with **Alt + =/-**, **Alt + Shift + =/-**, or **Alt + Shift + E** resize mode.
+
+Fixed:
+
+- WinUI 3 / Windows App SDK apps (such as Apple Music) no longer crash (`0xc000027b`) on launch while MotionWM is running; tiling is deferred until `EVENT_OBJECT_SHOW`.
+- Eliminated Alt+Tab workspace-switch flashes and click/Alt+Tab border flicker by holding a brief cover overlay after Alt+Tab/Task View closes and aligning flush native border overlays at the bottom of `WS_EX_TOPMOST` for uncovered tiled windows (demoting them when covered by non-topmost windows or intersecting popups).
+- Preserved scrolling-strip background windows during transitions, kept floating window geometry (`rect`, `centered`, `topmost`) across fullscreen, minimize, and restore cycles, and fixed toggling floating on fullscreen windows without re-triggering native fullscreen while shrinking.
+
 ## 0.2.3
 
 New:
