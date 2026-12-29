@@ -653,7 +653,7 @@ namespace MotionWM.Desktop
                         SetCue(floatingMove, EffectiveFloatingMoveStepCue());
                     };
                     OptionalSizeList("input", "tiled_resize_presets", "Tiled resize presets",
-                        "33.33%, 50%, 66.67%");
+                        EffectiveTiledPresetsCue());
                     OptionalSizeList("input", "floating_resize_presets", "Floating resize presets",
                         "33.33%, 50%, 66.67%, 83.33%");
                     Toggle("input", "route_launcher_to_cursor_monitor", "Open launcher on pointer display", true);
@@ -897,6 +897,44 @@ namespace MotionWM.Desktop
             SendMessage(field.Handle, EM_SETCUEBANNER, new IntPtr(1), cue ?? "");
         }
 
+        static string FormatEffectiveSizeCue(string raw)
+        {
+            if (raw == null) return null;
+            string trimmed = raw.Trim();
+            if (trimmed.Length == 0) return null;
+            if (trimmed.Length >= 2 &&
+                trimmed.EndsWith("px", StringComparison.OrdinalIgnoreCase))
+            {
+                string num = trimmed.Substring(0, trimmed.Length - 2).Trim();
+                int px;
+                if (num.Length > 0 && IsAllAsciiDigits(num) &&
+                    Int32.TryParse(num, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out px) &&
+                    px >= 1 && px <= 10000)
+                    return px.ToString(System.Globalization.CultureInfo.InvariantCulture) + "px";
+                return null;
+            }
+            string numPart = trimmed.EndsWith("%", StringComparison.Ordinal)
+                ? trimmed.Substring(0, trimmed.Length - 1).Trim()
+                : trimmed;
+            double value;
+            if (!TryParseTomlPositiveDouble(numPart, out value) || value > 100.0)
+                return null;
+            int bps = (int)Math.Round(value * 100.0, MidpointRounding.AwayFromZero);
+            if (bps < 1) bps = 1;
+            if (bps > 10000) bps = 10000;
+            if (bps % 100 == 0)
+                return (bps / 100).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%";
+            return (bps / 100.0).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "%";
+        }
+
+        static bool IsAllAsciiDigits(string s)
+        {
+            for (int i = 0; i < s.Length; i++)
+                if (!IsAsciiDigit(s[i])) return false;
+            return s.Length > 0;
+        }
+
         string EffectiveTiledResizeStepCue()
         {
             int n;
@@ -906,13 +944,8 @@ namespace MotionWM.Desktop
 
         string EffectiveFloatingResizeStepCue()
         {
-            string tiled = document.Get("input", "tiled_resize_step", "").Trim();
-            if (tiled.Length > 0)
-            {
-                string normalized;
-                return TryNormalizeTomlNumberToPercent(tiled, out normalized) ? normalized : tiled;
-            }
-            return EffectiveTiledResizeStepCue();
+            string tiled = FormatEffectiveSizeCue(document.Get("input", "tiled_resize_step", ""));
+            return tiled ?? EffectiveTiledResizeStepCue();
         }
 
         string EffectiveFloatingMoveStepCue()
@@ -920,6 +953,21 @@ namespace MotionWM.Desktop
             int n;
             if (!Int32.TryParse(document.Get("input", "floating_move_step_percent", ""), out n)) n = 5;
             return Math.Min(100, Math.Max(1, n)) + "%";
+        }
+
+        string EffectiveTiledPresetsCue()
+        {
+            bool scrolling = Scrolls || document.Get("layout", "default_mode", "equal_columns") == "scrolling";
+            if (!scrolling) return "33.33%, 50%, 66.67%";
+            string[] widths = document.GetSizeArray("layout", "column_widths");
+            if (widths.Length == 0) return "33.33%, 50%, 66.67%, 83.33%, 100%";
+            var formatted = new List<string>(widths.Length);
+            foreach (string w in widths)
+            {
+                string cue = FormatEffectiveSizeCue(w);
+                formatted.Add(cue ?? w);
+            }
+            return string.Join(", ", formatted);
         }
 
         TextBox OptionalSizeAmount(string section, string key, string label, Func<string> cue, Action onChange = null)
@@ -981,11 +1029,9 @@ namespace MotionWM.Desktop
             return true;
         }
 
-        // Recognizes positive ASCII TOML numeric literals (including leading +, _ separators,
-        // and scientific notation like 3.3e1) and normalizes them to decimal percentage strings.
-        static bool TryNormalizeTomlNumberToPercent(string token, out string normalized)
+        static bool TryParseTomlPositiveDouble(string token, out double value)
         {
-            normalized = null;
+            value = 0.0;
             if (token.Length == 0) return false;
             string s = token[0] == '+' ? token.Substring(1) : token;
             if (s.Length == 0 || !IsAsciiDigit(s[0])) return false;
@@ -1016,12 +1062,20 @@ namespace MotionWM.Desktop
                 else return false;
             }
             if (prevUnderscore) return false;
-            double value;
             if (!double.TryParse(clean.ToString(),
                 System.Globalization.NumberStyles.AllowDecimalPoint | System.Globalization.NumberStyles.AllowExponent,
                 System.Globalization.CultureInfo.InvariantCulture, out value))
                 return false;
-            if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0) return false;
+            return !double.IsNaN(value) && !double.IsInfinity(value) && value > 0.0;
+        }
+
+        // Recognizes positive ASCII TOML numeric literals (including leading +, _ separators,
+        // and scientific notation like 3.3e1) and normalizes them to decimal percentage strings.
+        static bool TryNormalizeTomlNumberToPercent(string token, out string normalized)
+        {
+            normalized = null;
+            double value;
+            if (!TryParseTomlPositiveDouble(token, out value)) return false;
             normalized = value.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "%";
             return true;
         }

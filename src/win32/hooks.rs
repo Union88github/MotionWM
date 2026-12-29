@@ -82,10 +82,6 @@ impl HeldModifiers {
             }
         }
     }
-
-    fn clear_all(&mut self) {
-        self.down_at = [None; 10];
-    }
 }
 
 struct HookState {
@@ -93,8 +89,11 @@ struct HookState {
     tx: Sender<KeyboardInput>,
     win: LeftWin,
     modifiers: HeldModifiers,
-    /// Monotonic generation bumped on every physical LWin/RWin press so stale
-    /// in-flight synthetic Win-up injections from an earlier tap are swallowed.
+    /// True when LAlt inside `router` was synthesized from `LLKHF_ALTDOWN`
+    /// rather than observed from a physical LAlt key-down.
+    inferred_alt: bool,
+    /// Monotonic generation bumped on every physical LWin press so stale
+    /// in-flight synthetic LWin-up injections from an earlier tap are swallowed.
     win_press_gen: u32,
     /// Count of MotionWM's own synthetic Win-up events currently in flight.
     pending_synthetic_win_up: u32,
@@ -341,19 +340,25 @@ impl HookState {
             || self.win.raw_down_at.is_some()
     }
 
-    fn reconcile_uipi(&mut self, is_down: impl Fn(u16) -> bool) {
+    fn reconcile_uipi_at(&mut self, time: u32, is_down: impl Fn(u16) -> bool) {
         let win_physically_down = is_down(vk::LWIN);
         if !win_physically_down {
             self.win.clear_held();
         }
-        self.modifiers.clear_all();
-        self.router.reconcile_after_uipi(|key| {
-            if key == vk::LWIN {
-                win_physically_down
-            } else {
-                is_down(key)
-            }
+        if self.inferred_alt && !is_down(vk::LALT) {
+            self.inferred_alt = false;
+        }
+        self.router.reconcile_after_uipi(|key| match key {
+            vk::LWIN => win_physically_down,
+            _ if vk::is_modifier(key) => is_down(key) || self.modifiers.is_fresh(key, time),
+            _ => is_down(key),
         });
+        self.modifiers.prune(|key| self.router.is_held(key));
+    }
+
+    #[cfg(test)]
+    fn reconcile_uipi(&mut self, is_down: impl Fn(u16) -> bool) {
+        self.reconcile_uipi_at(0, is_down);
     }
 
     fn route_physical(
@@ -381,8 +386,11 @@ impl HookState {
                 None,
             );
         }
-        if ev.is_key_down && matches!(ev.vk, vk::LWIN | vk::RWIN) {
+        if ev.is_key_down && ev.vk == vk::LWIN {
             self.win_press_gen = self.win_press_gen.wrapping_add(1);
+        }
+        if ev.is_key_down && ev.vk == vk::LALT {
+            self.inferred_alt = false;
         }
         if ev.vk == vk::LWIN {
             self.win.last_hook = Some((time, ev.is_key_down));
@@ -393,8 +401,20 @@ impl HookState {
             }
         } else if !ev.is_key_down {
             self.modifiers.record(ev.vk, false, time);
+            if self.inferred_alt && matches!(ev.vk, vk::ALT | vk::LALT | vk::RALT) {
+                self.inferred_alt = false;
+                if ev.vk != vk::LALT {
+                    let _ = self.router.route_input(KeyEvent {
+                        vk: vk::LALT,
+                        is_key_down: false,
+                    });
+                }
+            }
         }
         if ev.is_key_down {
+            if !alt_down && self.inferred_alt {
+                self.inferred_alt = false;
+            }
             // Reconcile non-LWin keys first while giving freshly-pressed
             // modifiers a grace window (Windows updates GetAsyncKeyState after
             // WH_KEYBOARD_LL returns) and honoring LLKHF_ALTDOWN for Alt.
@@ -414,7 +434,7 @@ impl HookState {
                     vk: vk::LALT,
                     is_key_down: true,
                 });
-                self.modifiers.record(vk::LALT, true, time);
+                self.inferred_alt = true;
             }
 
             let win_down = self.win.raw_down_fresh(time) || is_down(vk::LWIN);
@@ -787,6 +807,7 @@ impl KeyboardHookGuard {
                     hook_thread: unsafe { GetCurrentThreadId() },
                     win: LeftWin::default(),
                     modifiers: HeldModifiers::default(),
+                    inferred_alt: false,
                     win_press_gen: 0,
                     pending_synthetic_win_up: 0,
                     workspace_keys_queued: 0,
@@ -888,7 +909,8 @@ impl KeyboardHookGuard {
             return;
         };
         let owned_before = state.router.owns_a_button();
-        state.reconcile_uipi(is_key_physically_down);
+        let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+        state.reconcile_uipi_at(now, is_key_physically_down);
         HOLDS_WINDOW.store(state.router.holds_window(), Ordering::Release);
         if owned_before && !state.router.owns_a_button() {
             wake(state.hook_thread);
@@ -1033,6 +1055,7 @@ mod tests {
             tx: std::sync::mpsc::channel().0,
             win: LeftWin::default(),
             modifiers: HeldModifiers::default(),
+            inferred_alt: false,
             win_press_gen: 0,
             pending_synthetic_win_up: 0,
             ui_thread: 0,
@@ -1647,8 +1670,17 @@ mod tests {
         state.route_physical(down(vk::RWIN), 215, |_| false);
         assert!(state.handle_synthetic_win_up(up(vk::LWIN), tap3_gen));
 
-        // Case 3: Dropped earlier synthetic Win UP never causes a later fresh release to be swallowed.
+        // Case 2b: RWin presses AND releases before LWin's synthetic UP arrives.
+        // Because neither Win key remains held, Windows must still receive LWin's release.
         state.route_physical(up(vk::RWIN), 220, |_| false);
+        state.route_physical(down(vk::LWIN), 250, |_| false);
+        state.route_physical(up(vk::LWIN), 260, |_| false);
+        let tap4_gen = state.begin_synthetic_win_up();
+        state.route_physical(down(vk::RWIN), 265, |_| false);
+        state.route_physical(up(vk::RWIN), 270, |_| false);
+        assert!(!state.handle_synthetic_win_up(up(vk::LWIN), tap4_gen));
+
+        // Case 3: Dropped earlier synthetic Win UP never causes a later fresh release to be swallowed.
         state.route_physical(down(vk::LWIN), 300, |_| false);
         state.route_physical(up(vk::LWIN), 310, |_| false);
         let _dropped_gen = state.begin_synthetic_win_up();
@@ -1902,6 +1934,62 @@ mod tests {
                 monitor: None,
                 workspace: 1,
             })
+        );
+    }
+
+    #[test]
+    fn reconcile_uipi_preserves_fresh_modifier_press_before_snapshot_updates() {
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |k| k == vk::LWIN);
+        state.route_physical(down(vk::LSHIFT), 120, |k| k == vk::LWIN);
+
+        // UIPI reconciliation fires before GetAsyncKeyState reflects the fresh Shift press.
+        state.reconcile_uipi_at(130, |k| k == vk::LWIN);
+
+        let (moved, _) = state.route_physical(down(vk::KEY_2), 140, |k| k == vk::LWIN);
+        assert_eq!(
+            moved.action,
+            InputAction::Command(ManagerCommand::MoveAndFollow {
+                window: None,
+                monitor: None,
+                workspace: 2,
+            })
+        );
+
+        // Past the grace window, a stale Shift IS pruned on reconciliation.
+        state.reconcile_uipi_at(400, |k| k == vk::LWIN);
+        let (switched, _) = state.route_physical(down(vk::KEY_3), 410, |k| k == vk::LWIN);
+        assert_eq!(
+            switched.action,
+            InputAction::Command(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn inferred_alt_clears_on_ralt_release_without_clearing_real_lalt() {
+        let mut state = hook();
+
+        // Right Alt was already held before hook start: V arrives with LLKHF_ALTDOWN.
+        state.route_physical_with_flags(down(vk::KEY_V), 100, true, |_| false);
+        state.route_physical(up(vk::KEY_V), 110, |_| false);
+        state.route_physical(up(vk::RALT), 120, |_| false);
+
+        // Pressing T within 100 ms without LLKHF_ALTDOWN must pass through (not ToggleFloating).
+        let (plain_t, _) = state.route_physical_with_flags(down(vk::KEY_T), 140, false, |_| false);
+        assert_eq!(plain_t.action, InputAction::PassThrough);
+        state.route_physical(up(vk::KEY_T), 150, |_| false);
+
+        // Conversely, a genuinely held Left Alt must NOT be cleared by releasing Right Alt.
+        state.route_physical(down(vk::LALT), 200, |k| k == vk::LALT);
+        state.route_physical(up(vk::RALT), 210, |k| k == vk::LALT);
+        let (alt_t, _) =
+            state.route_physical_with_flags(down(vk::KEY_T), 220, true, |k| k == vk::LALT);
+        assert_eq!(
+            alt_t.action,
+            InputAction::Command(ManagerCommand::ToggleFloating)
         );
     }
 }

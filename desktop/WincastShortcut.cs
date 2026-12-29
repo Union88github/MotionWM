@@ -39,7 +39,7 @@ sealed class WincastShortcut : IDisposable
     const int VkPacket = 0xE7;
     const uint InputKeyboard = 1, Extended = 1, Release = 2;
     const ushort MaskKey = 0xE8;
-    const long ReleaseTagPrefix64 = 0x4D575755L << 32;
+    const long ReleaseTagPrefix64 = 0x4D575455L << 32;
     const long ReleaseTagMask64 = unchecked((long)0xFFFFFFFF00000000UL);
     const uint ReleaseGenMask64 = 0xFFFFFFFFU;
     const string DefaultBareWinMessage = "Wincast_Toggle";
@@ -192,17 +192,19 @@ sealed class WincastShortcut : IDisposable
             if ((flags & Injected) != 0)
             {
                 uint injectedGen;
-                if ((key == WinTap.LeftWin || key == WinTap.RightWin) && !down
+                if (key == WinTap.LeftWin && !down
                     && TryDecodeReleaseTag(Marshal.ReadIntPtr(data, 16), out injectedGen))
                 {
                     if (pendingSyntheticWinUp > 0) --pendingSyntheticWinUp;
-                    if (injectedGen != (winPressGen & ReleaseGenMask64) || gesture.Held)
+                    if (injectedGen != (winPressGen & ReleaseGenMask64)
+                        || gesture.Held
+                        || heldKeys.Contains(WinTap.RightWin))
                         return new IntPtr(1);
                 }
             }
             else
             {
-                if (down && (key == WinTap.LeftWin || key == WinTap.RightWin))
+                if (down && key == WinTap.LeftWin)
                     winPressGen = unchecked(winPressGen + 1U);
 
                 if (key != WinTap.LeftWin)

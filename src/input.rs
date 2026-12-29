@@ -478,10 +478,12 @@ impl HotkeyRouter {
                         *state = KeyState::Up;
                     }
                 }
-                KeyState::Consumed
-                | KeyState::Resize
-                | KeyState::WorkspaceDigit
-                | KeyState::PreviousGesture => {
+                KeyState::Consumed => {
+                    if !is_physically_down(key) {
+                        *state = KeyState::Up;
+                    }
+                }
+                KeyState::Resize | KeyState::WorkspaceDigit | KeyState::PreviousGesture => {
                     *state = KeyState::Up;
                 }
             }
@@ -1404,5 +1406,47 @@ mod tests {
         let release = router.route(up(vk::LWIN));
         assert_eq!(release.action, InputAction::ToggleWincast);
         assert_eq!(release.mask, StartMask::Release);
+    }
+
+    #[test]
+    fn uipi_reconcile_preserves_held_consumed_key_against_repeat_relaunch() {
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [bindings]
+            "Ctrl+X" = "launch notepad.exe"
+            "#,
+        )
+        .expect("custom launch binding");
+        let mut router = HotkeyRouter::default();
+        router.configure(&cfg).unwrap();
+        let down = |vk| KeyEvent {
+            vk,
+            is_key_down: true,
+        };
+        let up = |vk| KeyEvent {
+            vk,
+            is_key_down: false,
+        };
+
+        router.route(down(vk::LCTRL));
+        let (first, first_input) = router.route_input(down(vk::KEY_X));
+        assert_eq!(first.action, InputAction::Consume);
+        assert!(first_input.is_some());
+
+        // Focus crosses an elevated window while Ctrl+X remain physically held.
+        router.reconcile_after_uipi(|k| matches!(k, vk::LCTRL | vk::KEY_X));
+
+        // OS key repeat must stay suppressed until X is physically released.
+        let (repeat, repeat_input) = router.route_input(down(vk::KEY_X));
+        assert_eq!(repeat.action, InputAction::Consume);
+        assert!(repeat_input.is_none());
+
+        // Reconciling after physical release clears X so a fresh press launches again.
+        router.reconcile_after_uipi(|k| k == vk::LCTRL);
+        let (again, again_input) = router.route_input(down(vk::KEY_X));
+        assert_eq!(again.action, InputAction::Consume);
+        assert!(again_input.is_some());
+        router.route(up(vk::KEY_X));
+        router.route(up(vk::LCTRL));
     }
 }

@@ -412,7 +412,7 @@ static class SettingsSmoke
             Check(CueOf(Find<TextBox>(f, "tiled_resize_step")) == "2%" &&
                 CueOf(Find<TextBox>(f, "floating_resize_step")) == "2%" &&
                 CueOf(Find<TextBox>(f, "floating_move_step")) == "5%" &&
-                CueOf(Find<TextBox>(f, "tiled_resize_presets")) == "33.33%, 50%, 66.67%" &&
+                CueOf(Find<TextBox>(f, "tiled_resize_presets")) == "33.33%, 50%, 66.67%, 83.33%, 100%" &&
                 CueOf(Find<TextBox>(f, "floating_resize_presets")) == "33.33%, 50%, 66.67%, 83.33%",
                 "optional size fields show effective default values as placeholders");
             Find<CheckBox>(f, "mouse_follows_focus").Checked = true;
@@ -423,6 +423,12 @@ static class SettingsSmoke
                 CueOf(Find<TextBox>(f, "floating_resize_step")) == "4%" &&
                 CueOf(Find<TextBox>(f, "floating_move_step")) == "8%",
                 "size placeholders update live when fallback percentages change");
+            Find<TextBox>(f, "tiled_resize_step").Text = "2.555";
+            Check(CueOf(Find<TextBox>(f, "floating_resize_step")) == "2.56%",
+                "floating resize placeholder rounds inherited percentage to basis-point precision");
+            Find<TextBox>(f, "tiled_resize_step").Text = "0.005";
+            Check(CueOf(Find<TextBox>(f, "floating_resize_step")) == "0.01%",
+                "floating resize placeholder clamps tiny inherited percentage to 0.01%");
             Find<TextBox>(f, "tiled_resize_step").Text = "3%";
             Check(CueOf(Find<TextBox>(f, "floating_resize_step")) == "3%",
                 "floating resize placeholder inherits live tiled_resize_step");
@@ -550,6 +556,8 @@ static class SettingsSmoke
             using (var prec = new Settings(precisionPath))
             {
                 prec.Navigate(3);
+                Check(CueOf(Find<TextBox>(prec, "tiled_resize_presets")) == "33.33%, 50%, 66.67%",
+                    "non-scrolling tiled preset placeholder shows three-value default");
                 var box = Find<TextBox>(prec, "floating_resize_presets");
                 box.Text = "33.3349999, 60";
                 var precDoc = (Document)field.GetValue(prec);
@@ -558,6 +566,16 @@ static class SettingsSmoke
                     "preset list normalization preserves round-trip precision");
             }
             File.Delete(precisionPath);
+
+            string customWidthsPath = Path.Combine(Path.GetDirectoryName(path), "custom-widths.toml");
+            File.WriteAllText(customWidthsPath, "[layout]\nstyle = \"niri\"\ncolumn_widths = [25, 50, 75]\n");
+            using (var cw = new Settings(customWidthsPath))
+            {
+                cw.Navigate(3);
+                Check(CueOf(Find<TextBox>(cw, "tiled_resize_presets")) == "25%, 50%, 75%",
+                    "scrolling tiled preset placeholder reflects custom layout.column_widths");
+            }
+            File.Delete(customWidthsPath);
         }
     }
 }
