@@ -793,6 +793,15 @@ const fn default_floating_move_step() -> i32 {
     crate::model::DEFAULT_FLOATING_MOVE_STEP_PERCENT
 }
 
+impl InputSection {
+    /// Returns the configured bare-Win launcher message, or `None` when disabled
+    /// (empty or whitespace-only).
+    pub fn effective_bare_win_message(&self) -> Option<&str> {
+        let message = self.bare_win_message.trim();
+        (!message.is_empty()).then_some(message)
+    }
+}
+
 impl Default for InputSection {
     fn default() -> Self {
         Self {
@@ -1316,11 +1325,6 @@ impl MotionConfig {
                     "gaps.{name} must be <= 512 px (got {value})"
                 )));
             }
-        }
-        if self.input.bare_win_message.trim().is_empty() {
-            return Err(ConfigError::Validation(
-                "input.bare_win_message must not be empty".to_owned(),
-            ));
         }
         for (label, hex) in [
             (
@@ -1865,6 +1869,25 @@ mod tests {
                 MotionConfig::from_toml_str(&format!("[input]\n{bad}")).is_err(),
                 "expected error for {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn empty_bare_win_message_disables_interception_while_preserving_launcher_routing() {
+        let default = MotionConfig::from_toml_str("").expect("default config parses");
+        assert_eq!(
+            default.input.effective_bare_win_message(),
+            Some("Wincast_Toggle")
+        );
+        assert!(default.input.route_launcher_to_cursor_monitor);
+
+        for raw in ["", "   "] {
+            let parsed = MotionConfig::from_toml_str(&format!(
+                "[input]\nbare_win_message = \"{raw}\"\nroute_launcher_to_cursor_monitor = true"
+            ))
+            .expect("empty bare_win_message should be accepted as opt-out");
+            assert_eq!(parsed.input.effective_bare_win_message(), None);
+            assert!(parsed.input.route_launcher_to_cursor_monitor);
         }
     }
 }

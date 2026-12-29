@@ -275,6 +275,7 @@ impl HotkeyRouter {
         self.pending_binding = None;
         self.set_resize_step_percent(cfg.input.resize_step_percent);
         self.set_grabs_windows(cfg.input.drag_with_win);
+        self.set_bare_win_enabled(cfg.input.effective_bare_win_message().is_some());
         self.niri_style = cfg.layout.style == LayoutStyle::Niri;
         self.change_mode(Mode::Custom(None));
         self.held_direction = None;
@@ -316,6 +317,22 @@ impl HotkeyRouter {
         let binding = self.bindings.find(self.custom_mode, self.mods(held), key)?;
         let passes = matches!(binding.action, Action::Send(InputAction::PassThrough));
         Some(!passes)
+    }
+
+    /// Returns `Some(true)` if a configured binding matches this Win chord and is
+    /// safe to recover without an OS snapshot (excludes PassThrough, CloseWindow,
+    /// ExitManager, and custom multi-step/launch sequences).
+    pub(super) fn configured_win_chord_is_safe(&self, key: u16, held: Modifiers) -> Option<bool> {
+        let binding = self.bindings.find(self.custom_mode, self.mods(held), key)?;
+        Some(match &binding.action {
+            Action::Send(action) => !matches!(
+                action,
+                InputAction::PassThrough
+                    | InputAction::ExitManager
+                    | InputAction::Command(ManagerCommand::CloseWindow { .. })
+            ),
+            Action::Sequence(_) => false,
+        })
     }
 
     pub(super) fn configured(&mut self, key: u16, held: Modifiers) -> Option<InputAction> {

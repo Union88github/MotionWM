@@ -221,8 +221,12 @@ sealed class MotionWMTray : ApplicationContext
         tiling.Enabled = true;
         pause.Enabled = taskbar.Enabled = reload.Enabled = false;
         tray.Text = "MotionWM - tiling stopped";
-        try { shortcut = new WincastShortcut(); }
-        catch (Exception ex) { ShowBalloon(5000, "Wincast shortcut unavailable", ex.Message, ToolTipIcon.Error, false); }
+        string bareWin = WincastShortcut.ReadBareWinMessage(Config);
+        if (!String.IsNullOrEmpty(bareWin))
+        {
+            try { shortcut = new WincastShortcut(bareWin); }
+            catch (Exception ex) { ShowBalloon(5000, "Wincast shortcut unavailable", ex.Message, ToolTipIcon.Error, false); }
+        }
         if (failure != null)
             ShowBalloon(5000, "MotionWM session failed", failure + "\n" + Config, ToolTipIcon.Error, false);
     }

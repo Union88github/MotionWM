@@ -20,15 +20,84 @@ const WIN_SNAPSHOT_GRACE_MS: u32 = 100;
 #[derive(Default)]
 struct LeftWin {
     last_hook: Option<(u32, bool)>,
-    raw_down: bool,
+    raw_down_at: Option<u32>,
     confirmed_at: Option<u32>,
     first: bool,
+}
+
+/// Timestamps of hook-observed non-LWin modifier key-downs so a lagging
+/// `GetAsyncKeyState` snapshot cannot wipe a freshly-pressed modifier before a
+/// fast 3-key chord (`Win+Alt+*`, `Win+Shift+*`, etc.) resolves.
+#[derive(Default)]
+struct HeldModifiers {
+    down_at: [Option<u32>; 10],
+}
+
+impl HeldModifiers {
+    const KEYS: [(usize, u16); 10] = [
+        (0, vk::RWIN),
+        (1, vk::SHIFT),
+        (2, vk::LSHIFT),
+        (3, vk::RSHIFT),
+        (4, vk::CTRL),
+        (5, vk::LCTRL),
+        (6, vk::RCTRL),
+        (7, vk::ALT),
+        (8, vk::LALT),
+        (9, vk::RALT),
+    ];
+
+    fn slot(key: u16) -> Option<usize> {
+        match key {
+            vk::RWIN => Some(0),
+            vk::SHIFT => Some(1),
+            vk::LSHIFT => Some(2),
+            vk::RSHIFT => Some(3),
+            vk::CTRL => Some(4),
+            vk::LCTRL => Some(5),
+            vk::RCTRL => Some(6),
+            vk::ALT => Some(7),
+            vk::LALT => Some(8),
+            vk::RALT => Some(9),
+            _ => None,
+        }
+    }
+
+    fn record(&mut self, key: u16, is_key_down: bool, time: u32) {
+        if let Some(i) = Self::slot(key) {
+            self.down_at[i] = is_key_down.then_some(time);
+        }
+    }
+
+    fn is_fresh(&self, key: u16, now: u32) -> bool {
+        Self::slot(key)
+            .and_then(|i| self.down_at[i])
+            .is_some_and(|t| now.wrapping_sub(t) <= WIN_SNAPSHOT_GRACE_MS)
+    }
+
+    fn prune(&mut self, is_held: impl Fn(u16) -> bool) {
+        for &(slot, key) in &Self::KEYS {
+            if !is_held(key) {
+                self.down_at[slot] = None;
+            }
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.down_at = [None; 10];
+    }
 }
 
 struct HookState {
     router: HotkeyRouter,
     tx: Sender<KeyboardInput>,
     win: LeftWin,
+    modifiers: HeldModifiers,
+    /// Monotonic generation bumped on every physical LWin/RWin press so stale
+    /// in-flight synthetic Win-up injections from an earlier tap are swallowed.
+    win_press_gen: u32,
+    /// Count of MotionWM's own synthetic Win-up events currently in flight.
+    pending_synthetic_win_up: u32,
     ui_thread: u32,
     /// It has the hooks, and looks after each message whether it still needs that for the mouse.
     hook_thread: u32,
@@ -119,11 +188,29 @@ pub(crate) fn hold_window() {
 const MASK_KEY: u16 = 0xE8; // Unassigned VK. Suppress the Start menu without invoking a command.
 #[cfg(windows)]
 const MASK_TAG: usize = 0x4D574D4B;
-#[cfg(windows)]
-const RELEASE_TAG: usize = 0x4D575755;
+#[cfg(target_pointer_width = "64")]
+const RELEASE_TAG_PREFIX: usize = 0x4D57_5755_0000_0000;
+#[cfg(target_pointer_width = "64")]
+const RELEASE_TAG_MASK: usize = 0xFFFF_FFFF_0000_0000;
+#[cfg(target_pointer_width = "64")]
+const RELEASE_GEN_MASK: usize = 0x0000_0000_FFFF_FFFF;
+#[cfg(not(target_pointer_width = "64"))]
+const RELEASE_TAG_PREFIX: usize = 0x4D57_5000;
+#[cfg(not(target_pointer_width = "64"))]
+const RELEASE_TAG_MASK: usize = 0xFFFF_F000;
+#[cfg(not(target_pointer_width = "64"))]
+const RELEASE_GEN_MASK: usize = 0x0000_0FFF;
 /// Tests press the keys of the user with it.
 #[cfg(all(windows, test))]
 pub(crate) const TEST_TAG: usize = 0x4D575454;
+
+fn release_tag(generation: u32) -> usize {
+    RELEASE_TAG_PREFIX | ((generation as usize) & RELEASE_GEN_MASK)
+}
+
+fn decode_release_tag(tag: usize) -> Option<u32> {
+    ((tag & RELEASE_TAG_MASK) == RELEASE_TAG_PREFIX).then_some((tag & RELEASE_GEN_MASK) as u32)
+}
 
 /// A lone Left Win tap belongs to the launcher. Without one, it opens Start as usual.
 fn start_mask(decision: KeyDecision, has_launcher: impl Fn() -> bool) -> StartMask {
@@ -135,7 +222,7 @@ fn start_mask(decision: KeyDecision, has_launcher: impl Fn() -> bool) -> StartMa
 }
 
 #[cfg(windows)]
-fn send_start_mask(mask: StartMask) -> bool {
+fn send_start_mask(mask: StartMask, release_gen: u32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
         SendInput, VIRTUAL_KEY,
@@ -164,7 +251,7 @@ fn send_start_mask(mask: StartMask) -> bool {
             vk::LWIN,
             vk::LWIN,
             KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
-            RELEASE_TAG,
+            release_tag(release_gen),
         ),
     ];
     let sent = unsafe { SendInput(&inputs[..count], size_of::<INPUT>() as i32) } as usize;
@@ -177,6 +264,9 @@ fn send_start_mask(mask: StartMask) -> bool {
 
 #[cfg(windows)]
 fn is_key_physically_down(vk: u16) -> bool {
+    if !vk::is_trackable(vk) {
+        return false;
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
@@ -189,14 +279,30 @@ impl LeftWin {
             let delta = time.wrapping_sub(t) as i32;
             // With tied timestamps, an up after this press's raw down
             // completes the pair. An unmatched up can belong to the last tap.
-            delta < 0 || (delta == 0 && held != down && (down || !self.raw_down))
+            delta < 0 || (delta == 0 && held != down && (down || self.raw_down_at.is_none()))
         }) {
             return;
         }
-        self.raw_down = down;
+        self.raw_down_at = down.then_some(time);
         if !down {
             self.confirmed_at = None;
             self.first = false;
+        }
+    }
+
+    fn raw_down_fresh(&self, now: u32) -> bool {
+        self.raw_down_at.is_some_and(|t| {
+            let delta = now.wrapping_sub(t) as i32;
+            delta.unsigned_abs() <= WIN_SNAPSHOT_GRACE_MS
+        })
+    }
+
+    fn clear_held(&mut self) {
+        self.raw_down_at = None;
+        self.confirmed_at = None;
+        self.first = false;
+        if let Some((t, true)) = self.last_hook {
+            self.last_hook = Some((t, false));
         }
     }
 }
@@ -211,9 +317,43 @@ pub(super) fn raw_left_win(down: bool, time: u32) {
 }
 
 impl HookState {
-    // A rapid second press can precede our queued replacement release.
-    fn suppress_replacement(&self, ev: KeyEvent) -> bool {
-        ev.vk == vk::LWIN && !ev.is_key_down && self.router.win_down()
+    fn begin_synthetic_win_up(&mut self) -> u32 {
+        self.pending_synthetic_win_up = self.pending_synthetic_win_up.saturating_add(1);
+        self.win_press_gen
+    }
+
+    fn cancel_synthetic_win_up(&mut self) {
+        self.pending_synthetic_win_up = self.pending_synthetic_win_up.saturating_sub(1);
+    }
+
+    // A rapid second Win press can precede our queued synthetic Win release.
+    // Swallow stale synthetic Win-up events so win32k never sees an unmasked
+    // release during Tap 2 and MotionWM keeps its Tap 2 hold state intact.
+    fn handle_synthetic_win_up(&mut self, ev: KeyEvent, injected_gen: u32) -> bool {
+        if !matches!(ev.vk, vk::LWIN | vk::RWIN) || ev.is_key_down {
+            return false;
+        }
+        self.pending_synthetic_win_up = self.pending_synthetic_win_up.saturating_sub(1);
+        let current_gen = self.win_press_gen & (RELEASE_GEN_MASK as u32);
+        injected_gen != current_gen
+            || self.router.win_down()
+            || self.router.is_held(vk::RWIN)
+            || self.win.raw_down_at.is_some()
+    }
+
+    fn reconcile_uipi(&mut self, is_down: impl Fn(u16) -> bool) {
+        let win_physically_down = is_down(vk::LWIN);
+        if !win_physically_down {
+            self.win.clear_held();
+        }
+        self.modifiers.clear_all();
+        self.router.reconcile_after_uipi(|key| {
+            if key == vk::LWIN {
+                win_physically_down
+            } else {
+                is_down(key)
+            }
+        });
     }
 
     fn route_physical(
@@ -222,37 +362,90 @@ impl HookState {
         time: u32,
         is_down: impl Fn(u16) -> bool,
     ) -> (KeyDecision, Option<KeyboardInput>) {
+        self.route_physical_with_flags(ev, time, false, is_down)
+    }
+
+    fn route_physical_with_flags(
+        &mut self,
+        ev: KeyEvent,
+        time: u32,
+        alt_down: bool,
+        is_down: impl Fn(u16) -> bool,
+    ) -> (KeyDecision, Option<KeyboardInput>) {
+        if !vk::is_trackable(ev.vk) {
+            return (
+                KeyDecision {
+                    action: InputAction::PassThrough,
+                    mask: StartMask::None,
+                },
+                None,
+            );
+        }
+        if ev.is_key_down && matches!(ev.vk, vk::LWIN | vk::RWIN) {
+            self.win_press_gen = self.win_press_gen.wrapping_add(1);
+        }
         if ev.vk == vk::LWIN {
             self.win.last_hook = Some((time, ev.is_key_down));
             if !ev.is_key_down {
-                self.win.raw_down = false;
+                self.win.raw_down_at = None;
                 self.win.confirmed_at = None;
                 self.win.first = false;
             }
+        } else if !ev.is_key_down {
+            self.modifiers.record(ev.vk, false, time);
         }
         if ev.is_key_down {
-            let win_down = self.win.raw_down || is_down(vk::LWIN);
-            let workspace_digit = self.router.is_workspace_digit(ev.vk);
-            // A hook-observed Win press stays valid for default workspace
-            // digits until either release signal or an unrelated key. A
-            // snapshot alone must never create a long-lived gesture.
+            // Reconcile non-LWin keys first while giving freshly-pressed
+            // modifiers a grace window (Windows updates GetAsyncKeyState after
+            // WH_KEYBOARD_LL returns) and honoring LLKHF_ALTDOWN for Alt.
+            self.router.sync_non_win_passed_keys(|key| match key {
+                vk::ALT | vk::LALT | vk::RALT => {
+                    alt_down || is_down(key) || self.modifiers.is_fresh(key, time)
+                }
+                _ if vk::is_modifier(key) => is_down(key) || self.modifiers.is_fresh(key, time),
+                _ => is_down(key),
+            });
+            self.modifiers.prune(|key| self.router.is_held(key));
+            if alt_down
+                && !matches!(ev.vk, vk::ALT | vk::LALT | vk::RALT)
+                && !self.router.is_alt_held()
+            {
+                let _ = self.router.route_input(KeyEvent {
+                    vk: vk::LALT,
+                    is_key_down: true,
+                });
+                self.modifiers.record(vk::LALT, true, time);
+            }
+
+            let win_down = self.win.raw_down_fresh(time) || is_down(vk::LWIN);
+            let is_modifier = vk::is_modifier(ev.vk);
+            let safe_win_chord = !is_modifier && self.router.is_safe_held_win_chord(ev.vk);
+            let hook_held = matches!(self.win.last_hook, Some((_, true)));
+            // A hook-observed LWin hold stays valid across intermediate
+            // modifiers and non-destructive Win chords until hook/raw release
+            // or an unrelated key; destructive actions (e.g. Win+Q close)
+            // still require OS confirmation beyond the initial grace window.
             let keep_win = ev.vk != vk::LWIN
                 && self.win.confirmed_at.is_some_and(|t| {
                     let recent = time.wrapping_sub(t) <= WIN_SNAPSHOT_GRACE_MS;
                     (recent && self.win.first)
-                        || (workspace_digit
-                            && (recent || matches!(self.win.last_hook, Some((_, true)))))
+                        || ((is_modifier || safe_win_chord) && (recent || hook_held))
                 });
-            self.router.sync_passed_keys(|key| match key {
-                vk::LWIN => win_down || keep_win,
-                _ => is_down(key),
-            });
+            self.router.sync_win_key(win_down || keep_win);
+            if ev.vk != vk::LWIN && !self.router.win_down() && !win_down {
+                self.win.clear_held();
+            }
             if ev.vk == vk::LWIN {
                 self.win.confirmed_at = Some(time);
                 self.win.first = !self.router.win_down();
+            } else if is_modifier {
+                self.modifiers.record(ev.vk, true, time);
+                if win_down {
+                    self.win.confirmed_at = Some(time);
+                }
             } else {
                 self.win.first = false;
-                if !workspace_digit {
+                if !safe_win_chord {
                     self.win.confirmed_at = None;
                 } else if win_down {
                     self.win.confirmed_at = Some(time);
@@ -260,6 +453,7 @@ impl HookState {
             }
             // Another hook can swallow Left Win's key-down but pass the chord key.
             if ev.vk != vk::LWIN && !self.router.win_down() && win_down {
+                self.win_press_gen = self.win_press_gen.wrapping_add(1);
                 let _ = self.router.route_input(KeyEvent {
                     vk: vk::LWIN,
                     is_key_down: true,
@@ -394,11 +588,23 @@ fn wants_mouse() -> bool {
 }
 
 #[cfg(windows)]
-fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
+fn route_key(ev: KeyEvent, time: u32, injected: bool, alt_down: bool, tag: usize) -> bool {
+    if !vk::is_trackable(ev.vk) {
+        return false;
+    }
     #[cfg(test)]
     let injected = injected && tag != TEST_TAG;
-    if injected && tag != RELEASE_TAG {
-        return false;
+    if injected {
+        let Some(injected_gen) = decode_release_tag(tag) else {
+            return false;
+        };
+        let Ok(mut guard) = KEYBOARD_STATE.lock() else {
+            return false;
+        };
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        return state.handle_synthetic_win_up(ev, injected_gen);
     }
     let Ok(mut guard) = KEYBOARD_STATE.lock() else {
         return false;
@@ -406,11 +612,9 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    if injected {
-        return state.suppress_replacement(ev);
-    }
     let old_mode = state.router.custom_mode_id();
-    let (decision, input) = state.route_physical(ev, time, is_key_physically_down);
+    let (decision, input) =
+        state.route_physical_with_flags(ev, time, alt_down, is_key_physically_down);
     if decision.is_app_key_press(ev) {
         PASSED_APP_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
     }
@@ -439,30 +643,50 @@ fn pass_on(
         return false;
     };
     let ui_thread = state.ui_thread;
-    if let Some(input) = input {
-        let switch = matches!(
-            input.single_command(),
-            Some(ManagerCommand::SwitchWorkspace { .. })
-        );
-        if state.tx.send(input).is_ok() && switch {
-            state.workspace_keys_queued += 1;
+    let is_toggle = decision.action == InputAction::ToggleWincast;
+    let deferred_toggle = if is_toggle {
+        input
+    } else {
+        if let Some(input) = input {
+            let switch = matches!(
+                input.single_command(),
+                Some(ManagerCommand::SwitchWorkspace { .. })
+            );
+            if state.tx.send(input).is_ok() && switch {
+                state.workspace_keys_queued += 1;
+            }
+            wakes = true;
         }
-        wakes = true;
-    }
-    // SendInput can reenter this callback. Record successful insertion
-    // immediately, since the injected callback may arrive in a later gesture.
+        None
+    };
+    // SendInput can reenter this callback. Record the pending synthetic release
+    // and generation before dropping the lock, and inject the Start mask before
+    // dispatching ToggleWincast so an elevated launcher cannot steal foreground
+    // ahead of our SendInput call.
     let gesture = state.win.last_hook;
+    let release_gen = (decision.mask == StartMask::Release).then(|| state.begin_synthetic_win_up());
     drop(guard);
-    let sent = send_start_mask(start_mask(decision, || {
-        crate::input::wincast_receiver().is_ok()
-    }));
-    if sent
-        && decision.mask == StartMask::Chord
+    let mask = start_mask(decision, || crate::input::wincast_receiver().is_ok());
+    let sent = send_start_mask(mask, release_gen.unwrap_or(0));
+    let cancel_release = release_gen.is_some() && !sent;
+    let mark_chord = sent && decision.mask == StartMask::Chord;
+    let send_toggle = sent && deferred_toggle.is_some();
+    if (cancel_release || mark_chord || send_toggle)
         && let Ok(mut guard) = KEYBOARD_STATE.lock()
         && let Some(state) = guard.as_mut()
-        && state.win.last_hook == gesture
     {
-        state.router.mask_delivered();
+        if cancel_release {
+            state.cancel_synthetic_win_up();
+        }
+        if mark_chord && state.win.last_hook == gesture {
+            state.router.mask_delivered();
+        }
+        if send_toggle
+            && let Some(toggle_input) = deferred_toggle
+            && state.tx.send(toggle_input).is_ok()
+        {
+            wakes = true;
+        }
     }
     if wakes {
         wake(ui_thread);
@@ -557,6 +781,9 @@ impl KeyboardHookGuard {
                     ui_thread,
                     hook_thread: unsafe { GetCurrentThreadId() },
                     win: LeftWin::default(),
+                    modifiers: HeldModifiers::default(),
+                    win_press_gen: 0,
+                    pending_synthetic_win_up: 0,
                     workspace_keys_queued: 0,
                     windows: Vec::new(),
                     displays: Vec::new(),
@@ -589,7 +816,7 @@ impl KeyboardHookGuard {
     ) -> Result<(), String> {
         use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW,
+            CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, SetWindowsHookExW,
             UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
         };
 
@@ -603,6 +830,9 @@ impl KeyboardHookGuard {
                 let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
                 if (down || up)
+                    && kb.vkCode > 0
+                    && kb.vkCode < 0xFF
+                    && kb.vkCode != u32::from(vk::PACKET)
                     && route_key(
                         KeyEvent {
                             vk: kb.vkCode as u16,
@@ -610,6 +840,7 @@ impl KeyboardHookGuard {
                         },
                         kb.time,
                         kb.flags.0 & LLKHF_INJECTED.0 != 0,
+                        kb.flags.0 & LLKHF_ALTDOWN.0 != 0,
                         kb.dwExtraInfo,
                     )
                 {
@@ -640,6 +871,23 @@ impl KeyboardHookGuard {
             eprintln!("{err}");
         }
         Ok(())
+    }
+
+    /// Reconciles stale Win and held-key state across a UIPI focus transition
+    /// (e.g., entering or leaving an elevated launcher or Task Manager).
+    pub(crate) fn reconcile_uipi() {
+        let Ok(mut guard) = KEYBOARD_STATE.lock() else {
+            return;
+        };
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        let owned_before = state.router.owns_a_button();
+        state.reconcile_uipi(is_key_physically_down);
+        HOLDS_WINDOW.store(state.router.holds_window(), Ordering::Release);
+        if owned_before && !state.router.owns_a_button() {
+            wake(state.hook_thread);
+        }
     }
 
     pub(crate) fn workspace_keys_queued() -> u64 {
@@ -779,6 +1027,9 @@ mod tests {
             router: HotkeyRouter::default(),
             tx: std::sync::mpsc::channel().0,
             win: LeftWin::default(),
+            modifiers: HeldModifiers::default(),
+            win_press_gen: 0,
+            pending_synthetic_win_up: 0,
             ui_thread: 0,
             hook_thread: 0,
             workspace_keys_queued: 0,
@@ -1064,9 +1315,11 @@ mod tests {
         assert_eq!(release.mask, StartMask::Release);
         assert!(!release.consume(false));
         assert!(release.consume(true));
-        assert!(!state.suppress_replacement(up(vk::LWIN)));
+        let release_gen = state.begin_synthetic_win_up();
+        assert!(!state.handle_synthetic_win_up(up(vk::LWIN), release_gen));
+        let stale_gen = state.begin_synthetic_win_up();
         state.route_physical(down(vk::LWIN), 140, |_| false);
-        assert!(state.suppress_replacement(up(vk::LWIN)));
+        assert!(state.handle_synthetic_win_up(up(vk::LWIN), stale_gen));
         let (_, input) = state.route_physical(down(vk::KEY_2), 150, |_| false);
         assert!(matches!(
             input.unwrap().single_command(),
@@ -1322,5 +1575,328 @@ mod tests {
                 InputAction::Command(ManagerCommand::SwitchWorkspace { workspace: 1, .. })
             ));
         }
+    }
+
+    #[test]
+    fn fast_double_tap_swallows_stale_synthetic_win_up_and_preserves_tap_2_state() {
+        let mut state = hook();
+
+        // Tap 1: Win DOWN passes through (no mask), Win UP queues synthetic Win UP.
+        let (down1, _) = state.route_physical(down(vk::LWIN), 100, |_| false);
+        assert_eq!(down1.action, InputAction::PassThrough);
+        assert_eq!(down1.mask, StartMask::None);
+        let (up1, _) = state.route_physical(up(vk::LWIN), 120, |_| false);
+        assert_eq!(up1.action, InputAction::ToggleWincast);
+        assert_eq!(up1.mask, StartMask::Release);
+        let tap1_gen = state.begin_synthetic_win_up();
+        let tap1_tag = release_tag(tap1_gen);
+        assert_eq!(decode_release_tag(tap1_tag), Some(tap1_gen));
+        assert_eq!(state.pending_synthetic_win_up, 1);
+
+        // Tap 2 starts BEFORE Tap 1's synthetic Win UP finishes traveling the hook chain.
+        let (down2, _) = state.route_physical(down(vk::LWIN), 130, |_| false);
+        assert_eq!(down2.action, InputAction::PassThrough);
+        assert_eq!(down2.mask, StartMask::None);
+        assert!(state.router.win_down());
+
+        // Tap 1's stale synthetic Win UP arrives mid-Tap-2 -> MUST be swallowed
+        // and MUST NOT reset MotionWM's hold state.
+        let decoded = decode_release_tag(tap1_tag).unwrap();
+        assert!(state.handle_synthetic_win_up(up(vk::LWIN), decoded));
+        assert_eq!(state.pending_synthetic_win_up, 0);
+        assert!(state.router.win_down());
+
+        // Tap 2 finishes cleanly and its own synthetic Win UP passes through.
+        let (up2, _) = state.route_physical(up(vk::LWIN), 150, |_| false);
+        assert_eq!(up2.action, InputAction::ToggleWincast);
+        assert_eq!(up2.mask, StartMask::Release);
+        let tap2_gen = state.begin_synthetic_win_up();
+        assert!(!state.handle_synthetic_win_up(up(vk::LWIN), tap2_gen));
+        assert_eq!(state.pending_synthetic_win_up, 0);
+    }
+
+    #[test]
+    fn ultra_fast_double_tap_and_rwin_tap_swallow_stale_synthetic_win_up() {
+        // Case 1: Tap 2 presses AND releases before Tap 1's synthetic Win UP arrives.
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.route_physical(up(vk::LWIN), 110, |_| false);
+        let tap1_gen = state.begin_synthetic_win_up();
+
+        state.route_physical(down(vk::LWIN), 115, |_| false);
+        state.route_physical(up(vk::LWIN), 120, |_| false);
+        let tap2_gen = state.begin_synthetic_win_up();
+        assert_eq!(state.pending_synthetic_win_up, 2);
+        assert!(!state.router.win_down());
+
+        // Even though Tap 2 already ended, Tap 1's synthetic Win UP is stale -> swallowed.
+        assert!(state.handle_synthetic_win_up(up(vk::LWIN), tap1_gen));
+        // Tap 2's fresh synthetic Win UP passes through to win32k.
+        assert!(!state.handle_synthetic_win_up(up(vk::LWIN), tap2_gen));
+        assert_eq!(state.pending_synthetic_win_up, 0);
+
+        // Case 2: Physical RWin DOWN arrives before Tap 1's synthetic Win UP.
+        state.route_physical(down(vk::LWIN), 200, |_| false);
+        state.route_physical(up(vk::LWIN), 210, |_| false);
+        let tap3_gen = state.begin_synthetic_win_up();
+        state.route_physical(down(vk::RWIN), 215, |_| false);
+        assert!(state.handle_synthetic_win_up(up(vk::LWIN), tap3_gen));
+
+        // Case 3: Dropped earlier synthetic Win UP never causes a later fresh release to be swallowed.
+        state.route_physical(up(vk::RWIN), 220, |_| false);
+        state.route_physical(down(vk::LWIN), 300, |_| false);
+        state.route_physical(up(vk::LWIN), 310, |_| false);
+        let _dropped_gen = state.begin_synthetic_win_up();
+        state.route_physical(down(vk::LWIN), 400, |_| false);
+        state.route_physical(up(vk::LWIN), 410, |_| false);
+        let fresh_gen = state.begin_synthetic_win_up();
+        assert!(!state.handle_synthetic_win_up(up(vk::LWIN), fresh_gen));
+    }
+
+    #[test]
+    fn non_trackable_vks_are_ignored_in_hook_even_when_vk0_reports_physically_down() {
+        let mut state = hook();
+        // Windows 11 GetAsyncKeyState(0) permanently returns -32768 (< 0).
+        let is_down = |k: u16| k == 0 || k == vk::PACKET;
+
+        for bad_vk in [0u16, vk::PACKET, 0xFF, 0x100] {
+            let (d, input) = state.route_physical(down(bad_vk), 100, is_down);
+            assert_eq!(d.action, InputAction::PassThrough);
+            assert_eq!(d.mask, StartMask::None);
+            assert!(input.is_none());
+        }
+
+        // Bare Win tap still triggers cleanly despite vk 0 / 0xE7 before and during the tap.
+        state.route_physical(down(vk::LWIN), 110, is_down);
+        state.route_physical(down(0), 115, is_down);
+        state.route_physical(down(vk::PACKET), 116, is_down);
+        let (release, input) = state.route_physical(up(vk::LWIN), 120, is_down);
+        assert_eq!(release.action, InputAction::ToggleWincast);
+        assert_eq!(release.mask, StartMask::Release);
+        assert!(input.is_some());
+    }
+
+    #[test]
+    fn disabled_bare_win_in_hook_passes_bare_win_untouched_and_keeps_chords() {
+        let cfg = crate::config::MotionConfig::from_toml_str("[input]\nbare_win_message = \"\"")
+            .expect("empty bare_win_message config");
+        let mut state = hook();
+        state.router.configure(&cfg).unwrap();
+
+        let (d_down, i_down) = state.route_physical(down(vk::LWIN), 100, |_| false);
+        assert_eq!(d_down.action, InputAction::PassThrough);
+        assert_eq!(d_down.mask, StartMask::None);
+        assert!(i_down.is_none());
+
+        let (d_up, i_up) = state.route_physical(up(vk::LWIN), 120, |_| false);
+        assert_eq!(d_up.action, InputAction::PassThrough);
+        assert_eq!(d_up.mask, StartMask::None);
+        assert!(!d_up.consume(true));
+        assert!(i_up.is_none());
+
+        // Win+1 chord still works and masks Start.
+        state.route_physical(down(vk::LWIN), 200, |_| false);
+        let (d_ws1, i_ws1) = state.route_physical(down(vk::KEY_1), 215, |_| false);
+        assert_eq!(d_ws1.mask, StartMask::Chord);
+        assert!(d_ws1.consume(true));
+        assert_eq!(
+            i_ws1.unwrap().single_command(),
+            Some(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 1,
+            })
+        );
+        state.router.mask_delivered();
+        assert!(
+            state
+                .route_physical(up(vk::KEY_1), 225, |_| false)
+                .0
+                .consume(true)
+        );
+        assert_eq!(
+            state.route_physical(up(vk::LWIN), 235, |_| false).0.action,
+            InputAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn uipi_focus_transition_reconciles_stale_win_and_held_keys_without_breaking_chords() {
+        let mut state = hook();
+        // User presses Win + Shift (raw input also records LWin down), then an elevated
+        // window (Wincast / Task Manager) takes focus and UIPI hides the releases.
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.win.raw(true, 100);
+        state.route_physical(down(vk::LSHIFT), 110, |k| k == vk::LWIN);
+        assert!(state.router.win_down());
+
+        // UIPI transition reconciles stale Win + raw_down_at + Shift.
+        state.reconcile_uipi(|_| false);
+        assert!(!state.router.win_down());
+        assert!(state.win.raw_down_at.is_none());
+
+        // Plain Q or 1 after returning to a Medium-IL window does NOT close or switch workspaces.
+        let (plain_q, _) = state.route_physical(down(vk::KEY_Q), 150, |_| false);
+        assert_eq!(plain_q.action, InputAction::PassThrough);
+        state.route_physical(up(vk::KEY_Q), 160, |_| false);
+        let (plain_1, _) = state.route_physical(down(vk::KEY_1), 170, |_| false);
+        assert_eq!(plain_1.action, InputAction::PassThrough);
+        state.route_physical(up(vk::KEY_1), 180, |_| false);
+
+        // Subsequent Win+1 chord works cleanly (and Shift is NOT stuck!).
+        state.route_physical(down(vk::LWIN), 200, |_| false);
+        let (chord, input) = state.route_physical(down(vk::KEY_1), 210, |k| k == vk::LWIN);
+        assert_eq!(
+            chord.action,
+            InputAction::Command(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 1,
+            })
+        );
+        assert_eq!(
+            input.unwrap().single_command(),
+            Some(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 1,
+            })
+        );
+        state.router.mask_delivered();
+        state.route_physical(up(vk::KEY_1), 220, |k| k == vk::LWIN);
+        state.route_physical(up(vk::LWIN), 230, |_| false);
+
+        // Even without an explicit UIPI callback, a stale raw LWin press expires cleanly
+        // after the grace window so plain Q never closes a window.
+        state.route_physical(down(vk::LWIN), 500, |_| false);
+        state.win.raw(true, 500);
+        let (after_grace, _) =
+            state.route_physical(down(vk::KEY_Q), 500 + WIN_SNAPSHOT_GRACE_MS + 1, |_| false);
+        assert_eq!(after_grace.action, InputAction::PassThrough);
+        assert!(!state.router.win_down());
+        assert!(state.win.raw_down_at.is_none());
+    }
+
+    #[test]
+    fn fast_three_key_win_chords_survive_lagging_async_modifier_state() {
+        use crate::layout::Direction;
+        use crate::model::ColumnChange;
+
+        // Win -> Shift -> W (Niri custom binding) with lagging GetAsyncKeyState.
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            "[layout]\nstyle = \"niri\"\n[niri.bindings]\n\"Win+Shift+W\" = \"column --width next\"\n\"Win+Shift+F\" = \"column --fill\"",
+        )
+        .unwrap();
+        let mut state = hook();
+        state.router.configure(&cfg).unwrap();
+
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.route_physical(down(vk::LSHIFT), 115, |_| false);
+        let (decision, input) = state.route_physical(down(vk::KEY_W), 130, |_| false);
+        assert_eq!(
+            decision.action,
+            InputAction::Command(ManagerCommand::Column(ColumnChange::NextWidth))
+        );
+        assert_eq!(decision.mask, StartMask::Chord);
+        assert_eq!(
+            input.unwrap().single_command(),
+            Some(ManagerCommand::Column(ColumnChange::NextWidth))
+        );
+        state.router.mask_delivered();
+        state.route_physical(up(vk::KEY_W), 140, |_| false);
+        state.route_physical(up(vk::LSHIFT), 150, |_| false);
+        state.route_physical(up(vk::LWIN), 160, |_| false);
+
+        // Win -> Alt -> W and Win -> Alt -> Left with lagging GetAsyncKeyState.
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 200, |_| false);
+        state.route_physical(down(vk::LALT), 215, |_| false);
+        let (w_dec, _) = state.route_physical(down(vk::KEY_W), 230, |_| false);
+        assert_eq!(
+            w_dec.action,
+            InputAction::Command(ManagerCommand::Column(ColumnChange::NextWidth))
+        );
+        assert_eq!(w_dec.mask, StartMask::Chord);
+        state.router.mask_delivered();
+        state.route_physical(up(vk::KEY_W), 240, |_| false);
+        let (left_dec, _) = state.route_physical(down(vk::LEFT), 255, |_| false);
+        assert_eq!(
+            left_dec.action,
+            InputAction::Command(ManagerCommand::Stack(Direction::Left))
+        );
+        state.route_physical(up(vk::LEFT), 265, |_| false);
+        state.route_physical(up(vk::LALT), 275, |_| false);
+        state.route_physical(up(vk::LWIN), 285, |_| false);
+
+        // LLKHF_ALTDOWN also preserves Alt beyond the grace window when GetAsyncKeyState lags.
+        state.route_physical(down(vk::LWIN), 400, |_| false);
+        state.route_physical(down(vk::LALT), 410, |_| false);
+        let (alt_flag_dec, _) =
+            state.route_physical_with_flags(down(vk::LEFT), 700, true, |_| false);
+        assert_eq!(
+            alt_flag_dec.action,
+            InputAction::Command(ManagerCommand::Stack(Direction::Left))
+        );
+    }
+
+    #[test]
+    fn held_win_past_grace_keeps_alt_shift_and_arrow_chords_without_snapshot() {
+        use crate::layout::Direction;
+        use crate::model::ColumnChange;
+
+        // Win held > WIN_SNAPSHOT_GRACE_MS, then Alt + W / Left while is_down returns false.
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.route_physical(down(vk::LALT), 500, |_| false);
+        let (w_dec, _) = state.route_physical(down(vk::KEY_W), 530, |_| false);
+        assert_eq!(
+            w_dec.action,
+            InputAction::Command(ManagerCommand::Column(ColumnChange::NextWidth))
+        );
+        state.router.mask_delivered();
+        state.route_physical(up(vk::KEY_W), 540, |_| false);
+        let (left_dec, _) = state.route_physical(down(vk::LEFT), 560, |_| false);
+        assert_eq!(
+            left_dec.action,
+            InputAction::Command(ManagerCommand::Stack(Direction::Left))
+        );
+        state.route_physical(up(vk::LEFT), 570, |_| false);
+        state.route_physical(up(vk::LALT), 580, |_| false);
+        state.route_physical(up(vk::LWIN), 590, |_| false);
+
+        // Win held > WIN_SNAPSHOT_GRACE_MS, then Shift + Left (SwapDirection) and plain Left.
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.route_physical(down(vk::LSHIFT), 500, |_| false);
+        let (swap_dec, _) = state.route_physical(down(vk::LEFT), 530, |_| false);
+        assert_eq!(
+            swap_dec.action,
+            InputAction::Command(ManagerCommand::SwapDirection {
+                direction: Direction::Left,
+            })
+        );
+        state.router.mask_delivered();
+        state.route_physical(up(vk::LEFT), 540, |_| false);
+        state.route_physical(up(vk::LSHIFT), 550, |_| false);
+
+        let (move_dec, _) = state.route_physical(down(vk::RIGHT), 700, |_| false);
+        assert_eq!(
+            move_dec.action,
+            InputAction::Command(ManagerCommand::MoveDirection {
+                direction: Direction::Right,
+            })
+        );
+        state.route_physical(up(vk::RIGHT), 710, |_| false);
+        state.route_physical(up(vk::LWIN), 720, |_| false);
+
+        // A genuinely stale Shift (no hook UP, past grace window) IS still pruned.
+        let mut state = hook();
+        state.route_physical(down(vk::LSHIFT), 100, |_| false);
+        state.route_physical(down(vk::LWIN), 500, |_| false);
+        let (ws1, _) = state.route_physical(down(vk::KEY_1), 520, |_| false);
+        assert_eq!(
+            ws1.action,
+            InputAction::Command(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 1,
+            })
+        );
     }
 }

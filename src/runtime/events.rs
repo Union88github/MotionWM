@@ -272,8 +272,12 @@ impl LiveSession {
                 }
             }
             // The hook wakes the message loop. Focus is sampled before dispatch.
-            // Refresh stale (>30 s) resting snapshots opportunistically while idle.
-            SystemEvent::ForegroundChanged { .. } => {
+            // Reconcile keyboard state if an elevated window briefly took focus, and
+            // refresh stale (>30 s) resting snapshots opportunistically while idle.
+            SystemEvent::ForegroundChanged { hwnd } => {
+                if Win32Backend::current_pid(hwnd).is_some_and(Win32Backend::is_out_of_reach) {
+                    KeyboardHookGuard::reconcile_uipi();
+                }
                 if !self.renderer.is_visible() {
                     warm_visible_cache(
                         self.controller.model(),
@@ -764,6 +768,14 @@ impl LiveSession {
                 }
                 match action {
                     InputAction::ToggleWincast => {
+                        let Some(message_name) = self
+                            .config
+                            .input
+                            .effective_bare_win_message()
+                            .map(str::to_owned)
+                        else {
+                            continue;
+                        };
                         self.clear_hover_highlight(now_ms);
                         let Some(pid) = wincast_pid() else { continue };
                         let opening = foreground.and_then(Win32Backend::current_pid) != Some(pid);
@@ -802,11 +814,8 @@ impl LiveSession {
                                 now_ms,
                             );
                         }
-                        if broadcast_wincast_toggle_cached(
-                            &self.config.input.bare_win_message,
-                            &mut self.wincast_message,
-                        )
-                        .is_err()
+                        if broadcast_wincast_toggle_cached(&message_name, &mut self.wincast_message)
+                            .is_err()
                         {
                             self.focus.launcher = None;
                         }

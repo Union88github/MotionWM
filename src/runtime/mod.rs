@@ -229,6 +229,7 @@ pub mod live {
     #[derive(Default)]
     struct FocusTracker {
         last_foreground: Option<isize>,
+        foreground_elevated: bool,
         launcher: Option<LauncherFocus>,
         pending: Option<PendingFocus>,
         decorations: PendingDecorations,
@@ -575,12 +576,23 @@ pub mod live {
     }
 
     impl LiveSession {
+        fn note_foreground_uipi(&mut self, hwnd: Option<isize>) {
+            let elevated = hwnd
+                .and_then(Win32Backend::current_pid)
+                .is_some_and(Win32Backend::is_out_of_reach);
+            if elevated || self.focus.foreground_elevated {
+                KeyboardHookGuard::reconcile_uipi();
+            }
+            self.focus.foreground_elevated = elevated;
+        }
+
         fn sync_foreground(&mut self, now_ns: u64) -> Option<isize> {
             let now_ms = now_ns / 1_000_000;
             // Alt+Tab can reveal a shell-cloaked HWND before the workspace changes.
             // Ignore stale foreground handles during our own focus transition grace window.
             let foreground = self.controller.backend().foreground_hwnd();
             if foreground != self.focus.last_foreground {
+                self.note_foreground_uipi(foreground);
                 self.check_floats(now_ms);
             }
             // Wincast may also be opened by its own shortcut or tray icon.

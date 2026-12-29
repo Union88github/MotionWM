@@ -107,10 +107,15 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     }
     let _ipc_thread = spawn_ipc_server(ipc_tx, Arc::clone(&shutdown_flag), Arc::clone(&wake_fn));
 
+    let initial_foreground = controller.backend().foreground_hwnd();
+    let initial_elevated = initial_foreground
+        .and_then(Win32Backend::current_pid)
+        .is_some_and(Win32Backend::is_out_of_reach);
     let mut session = LiveSession {
         bars,
         focus: FocusTracker {
-            last_foreground: controller.backend().foreground_hwnd(),
+            last_foreground: initial_foreground,
+            foreground_elevated: initial_elevated,
             ..Default::default()
         },
         last_settle_poll: Instant::now(),
