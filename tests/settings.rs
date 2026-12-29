@@ -57,3 +57,40 @@ fn the_settings_window_shows_the_real_defaults() {
     let reflow = default_of("motion", "reflow_or_swap_ms").unwrap();
     assert_eq!((&swap[1], &swap[2]), (&*reflow, &*reflow));
 }
+
+#[test]
+fn disabling_individual_border_states_parses_via_toggles_and_none() {
+    let cfg = MotionConfig::from_toml_str(
+        r##"
+        [appearance]
+        focused_border_enabled = true
+        unfocused_border_enabled = false
+        focused_border_hex = "#ceb8f8"
+        stacked_unfocused_border_hex = "#585b70"
+        "##,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.appearance.active_border_hex(true, false),
+        Some("#ceb8f8")
+    );
+    assert_eq!(cfg.appearance.active_border_hex(false, false), None);
+    assert_eq!(cfg.appearance.active_border_hex(false, true), None);
+
+    let via_none = MotionConfig::from_toml_str(
+        r##"
+        [appearance]
+        focused_border_hex = "#ceb8f8"
+        unfocused_border_hex = "none"
+        "##,
+    )
+    .unwrap();
+    assert_eq!(
+        via_none.appearance.active_border_hex(true, false),
+        Some("#ceb8f8")
+    );
+    assert_eq!(via_none.appearance.active_border_hex(false, false), None);
+    assert_eq!(via_none.appearance.active_border_hex(false, true), None);
+
+    assert!(MotionConfig::from_toml_str("[appearance]\nunfocused_border_hex = \"#123\"").is_err());
+}

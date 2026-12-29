@@ -831,16 +831,14 @@ impl CompatWsServer {
     pub fn set_appearance(&self, a: &crate::config::AppearanceSection) {
         if let Ok(mut value) = self.hub.appearance.write() {
             let bar = a.active_stack_bar_colors();
-            let focused = a
-                .active_border_hex(true, false)
-                .unwrap_or(&a.focused_border_hex);
-            let unfocused = a
-                .active_border_hex(false, false)
-                .unwrap_or(&a.unfocused_border_hex);
-            let stacked_focused = a.active_border_hex(true, true).unwrap_or(focused);
-            let stacked_unfocused = a.active_border_hex(false, true).unwrap_or(unfocused);
+            let focused = a.active_border_hex(true, false);
+            let unfocused = a.active_border_hex(false, false);
+            let stacked_focused = a.active_border_hex(true, true);
+            let stacked_unfocused = a.active_border_hex(false, true);
             *value = json!({
                 "bordersEnabled": a.borders_enabled,
+                "focusedBorderEnabled": a.focused_border_enabled,
+                "unfocusedBorderEnabled": a.unfocused_border_enabled,
                 "stackTabs": a.stack_tabs,
                 "borderWidth": a.border_width,
                 "roundedCorners": a.rounded_corners,
@@ -1362,6 +1360,8 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         })),
         ["focus", "--recent-workspace"] => Some(Direct(M::RecentWorkspace)),
         ["focus", "--toggle-floating"] => Some(Direct(M::ToggleFocusFloating)),
+        ["focus", "--next-floating"] => Some(Direct(M::CycleFloating { reverse: false })),
+        ["focus", "--prev-floating"] => Some(Direct(M::CycleFloating { reverse: true })),
         ["layout", "auto"] => Some(Direct(M::Layout(None))),
         ["stack", "--direction", dir] => {
             Some(Direct(M::Stack(serde_json::from_value(json!(dir)).ok()?)))

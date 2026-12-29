@@ -3473,6 +3473,33 @@ fn only_a_fullscreen_window_loses_its_frame() {
     assert_eq!(normal_off.border_bgra, cfg.unfocused_border_bgra);
     assert_eq!(stack_on.border_bgra, cfg.stacked_focused_border_bgra);
     assert_eq!(stack_off.border_bgra, cfg.stacked_unfocused_border_bgra);
+
+    // Disabled unfocused border produces zero alpha and zero content inset.
+    let disabled_cfg = HybridCompositorConfig {
+        focused_border_bgra: [0x11, 0x22, 0x33, 0xFF],
+        unfocused_border_bgra: [0, 0, 0, 0],
+        stacked_focused_border_bgra: [0xAA, 0xBB, 0xCC, 0xFF],
+        stacked_unfocused_border_bgra: [0, 0, 0, 0],
+        ..Default::default()
+    };
+    let dis_off = prepare::frame_look(
+        &mut known,
+        &disabled_cfg,
+        (scale, area),
+        (WindowId(1), None, [tile; 2]),
+        false,
+    );
+    let dis_stack_off = prepare::frame_look(
+        &mut known,
+        &disabled_cfg,
+        (scale, area),
+        (WindowId(2), None, [tile; 2]),
+        false,
+    );
+    assert_eq!(dis_off.border_bgra, [0, 0, 0, 0]);
+    assert_eq!(dis_off.inset_px(), 0.0);
+    assert_eq!(dis_stack_off.border_bgra, [0, 0, 0, 0]);
+    assert_eq!(dis_stack_off.inset_px(), 0.0);
 }
 
 /// One tile has moved, and the picture of another window is in the store.

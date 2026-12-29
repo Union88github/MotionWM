@@ -434,6 +434,7 @@ struct Shown {
 struct Ring {
     around: isize,
     size: (i32, i32),
+    bgra: [u8; 4],
     visual: IDCompositionVisual2,
 }
 
@@ -729,6 +730,22 @@ impl View {
             && self.panes.iter().zip(wanted).all(is_same)
     }
 
+    fn ring_matches(&self, config: &HybridCompositorConfig, known: &EdgeFills) -> bool {
+        let focused = self
+            .panes
+            .iter()
+            .find(|s| s.has_focus && Win32Backend::root_owner(s.pane.hwnd) == s.pane.hwnd);
+        let expected = focused.and_then(|s| {
+            let bgra = if known.is_stacked(s.pane.window) {
+                config.stacked_focused_border_bgra
+            } else {
+                config.focused_border_bgra
+            };
+            (bgra[3] > 0).then_some((s.pane.hwnd, bgra))
+        });
+        self.ring.as_ref().map(|r| (r.around, r.bgra)) == expected
+    }
+
     fn ways(&mut self) -> impl Iterator<Item = &mut Way> {
         let panes = self.panes.iter_mut().map(|shown| &mut shown.way);
         panes.chain([&mut self.camera])
@@ -903,15 +920,22 @@ impl View {
             .panes
             .iter()
             .find(|s| s.has_focus && Win32Backend::root_owner(s.pane.hwnd) == s.pane.hwnd);
-        let wanted = focused.map(|s| (s.pane.hwnd, size(s.frame)));
+        let wanted = focused.map(|s| {
+            let bgra = if tools.known.is_stacked(s.pane.window) {
+                tools.config.stacked_focused_border_bgra
+            } else {
+                tools.config.focused_border_bgra
+            };
+            (s.pane.hwnd, size(s.frame), bgra)
+        });
         if let Some(ring) = &self.ring {
-            if wanted == Some((ring.around, ring.size))
-                && focused.is_some_and(|s| unsafe {
-                    // Another picture of the window has taken it away.
-                    s.holder.RemoveVisual(&ring.visual).is_ok()
-                        && s.holder.AddVisual(&ring.visual, true, None).is_ok()
-                })
-            {
+            if wanted.is_some_and(|(around, size, bgra)| {
+                bgra[3] > 0 && (around, size, bgra) == (ring.around, ring.size, ring.bgra)
+            }) && focused.is_some_and(|s| unsafe {
+                // Another picture of the window has taken it away.
+                s.holder.RemoveVisual(&ring.visual).is_ok()
+                    && s.holder.AddVisual(&ring.visual, true, None).is_ok()
+            }) {
                 return Ok(());
             }
             let old = self.panes.iter().find(|s| s.pane.hwnd == ring.around);
@@ -920,9 +944,12 @@ impl View {
             }
         }
         self.ring = None;
-        let (Some(focused), Some((around, size))) = (focused, wanted) else {
+        let (Some(focused), Some((around, size, ring_bgra))) = (focused, wanted) else {
             return Ok(());
         };
+        if ring_bgra[3] == 0 {
+            return Ok(());
+        }
         let dev = tools.dev;
         let logical = tools.scale.dpi_x as f32 / 96.0 / ZOOM;
         let width = (RING * logical).round() as i32;
@@ -933,11 +960,6 @@ impl View {
             0.0
         };
         let visual = unsafe { dev.dcomp.CreateVisual()? };
-        let ring_bgra = if tools.known.is_stacked(focused.pane.window) {
-            tools.config.stacked_focused_border_bgra
-        } else {
-            tools.config.focused_border_bgra
-        };
         let color = colored(dev, ring_bgra, whole)?;
         let clip = round_clip(dev, whole, &Glide::rest(corner))?;
         unsafe {
@@ -955,6 +977,7 @@ impl View {
         self.ring = Some(Ring {
             around,
             size,
+            bgra: ring_bgra,
             visual,
         });
         Ok(())
@@ -1172,7 +1195,7 @@ impl HybridCompositor {
             let tiles: Vec<_> = board.workspaces.iter().flatten().map(|p| p.hwnd).collect();
             order.put_above(&tiles, view.window.raw_handle(), view.place);
             let wanted = view.wanted(board, &order, &own, scale.dpi_x);
-            if view.is_right(board, &wanted) {
+            if view.is_right(board, &wanted) && view.ring_matches(&self.config, &self.edge_fills) {
                 continue;
             }
             motion = motion.or_else(|| self.overview_motion(duration_ns));

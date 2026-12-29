@@ -753,7 +753,7 @@ impl LiveSession {
             );
             let highlighted = self.focus.hover.highlighted(
                 self.controller.model().focused_window(),
-                self.config.appearance.hover_highlight,
+                self.config.appearance.hover_highlight_active(),
             );
             for &id in &self.focus.due {
                 if let Some(meta) = self.windows.get(id) {
@@ -1168,7 +1168,7 @@ impl LiveSession {
                     let highlighted = self
                         .focus
                         .hover
-                        .highlighted(focused, self.config.appearance.hover_highlight);
+                        .highlighted(focused, self.config.appearance.hover_highlight_active());
                     let err_ms = now_ns / 1_000_000;
                     for id in [Some(prev_hov), focused].into_iter().flatten() {
                         if let Some(meta) = self.windows.get(id) {

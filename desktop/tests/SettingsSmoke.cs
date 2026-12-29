@@ -211,7 +211,8 @@ static class SettingsSmoke
                 "inner_logical_px", "outer_logical_px", "reserved_top_logical_px",
                 "reserved_bottom_logical_px", "reserved_left_logical_px", "reserved_right_logical_px" });
             f.Navigate(1);
-            checkTips(new[] { "borders_enabled", "focused_border_hex", "unfocused_border_hex", "border_width",
+            checkTips(new[] { "borders_enabled", "focused_border_enabled", "unfocused_border_enabled",
+                "focused_border_hex", "unfocused_border_hex", "border_width",
                 "rounded_corners", "custom_border_radius", "grouped_borders", "light_mode_borders",
                 "stack_tabs", "stack_bar_height", "stack_bar_rounded", "stack_bar_bg_hex",
                 "stack_bar_active_bg_hex", "stack_bar_hover_bg_hex", "stack_bar_text_hex",
@@ -343,6 +344,35 @@ static class SettingsSmoke
                 doc.Get("appearance", "light_stacked_focused_border_hex", "") == "" &&
                 doc.Get("appearance", "light_stacked_unfocused_border_hex", "") == "",
                 "omitted light stacked swatches show inherited dark stacked colors without writing");
+            Find<CheckBox>(f, "unfocused_border_enabled").Checked = false;
+            f.Navigate(1);
+            Check(doc.Get("appearance", "unfocused_border_enabled", "") == "false" &&
+                f.Controls.Find("focused_border_hex", true).Length == 1 &&
+                f.Controls.Find("stacked_focused_border_hex", true).Length == 1 &&
+                f.Controls.Find("light_focused_border_hex", true).Length == 1 &&
+                f.Controls.Find("light_stacked_focused_border_hex", true).Length == 1 &&
+                f.Controls.Find("unfocused_border_hex", true).Length == 0 &&
+                f.Controls.Find("stacked_unfocused_border_hex", true).Length == 0 &&
+                f.Controls.Find("light_unfocused_border_hex", true).Length == 0 &&
+                f.Controls.Find("light_stacked_unfocused_border_hex", true).Length == 0,
+                "disabling unfocused border hides all unfocused swatches while keeping focused ones");
+            Find<CheckBox>(f, "focused_border_enabled").Checked = false;
+            f.Navigate(1);
+            Check(doc.Get("appearance", "focused_border_enabled", "") == "false" &&
+                f.Controls.Find("focused_border_hex", true).Length == 0 &&
+                f.Controls.Find("unfocused_border_hex", true).Length == 0 &&
+                f.Controls.Find("border_width", true).Length == 0 &&
+                f.Controls.Find("border_radius", true).Length == 0,
+                "disabling both border states hides all swatches and border sizing controls");
+            Find<CheckBox>(f, "focused_border_enabled").Checked = true;
+            f.Navigate(1);
+            Check(doc.Get("appearance", "focused_border_enabled", "") == "true" &&
+                f.Controls.Find("focused_border_hex", true).Length == 1 &&
+                f.Controls.Find("unfocused_border_hex", true).Length == 0 &&
+                f.Controls.Find("border_width", true).Length == 1,
+                "re-enabling focused border restores focused swatch and border width");
+            Find<CheckBox>(f, "unfocused_border_enabled").Checked = true;
+            f.Navigate(1);
             Find<NumericUpDown>(f, "stack_bar_height").Value = 30;
             Find<CheckBox>(f, "stack_bar_rounded").Checked = false;
             Find<CheckBox>(f, "hide_taskbar").Checked = true;
@@ -463,6 +493,33 @@ static class SettingsSmoke
                     "light_stacked_* alone enables grouped and light switches");
             }
             File.Delete(lightOnlyPath);
+
+            string unfocusedOffPath = Path.Combine(Path.GetDirectoryName(path), "unfocused-off.toml");
+            File.WriteAllText(unfocusedOffPath, "[appearance]\nunfocused_border_enabled = false\nfocused_border_enabled = true\n");
+            using (var unfocusedOff = new Settings(unfocusedOffPath))
+            {
+                unfocusedOff.Navigate(1);
+                Check(Find<CheckBox>(unfocusedOff, "focused_border_enabled").Checked &&
+                    !Find<CheckBox>(unfocusedOff, "unfocused_border_enabled").Checked &&
+                    unfocusedOff.Controls.Find("focused_border_hex", true).Length == 1 &&
+                    unfocusedOff.Controls.Find("unfocused_border_hex", true).Length == 0,
+                    "loading unfocused_border_enabled = false round-trips UI state");
+            }
+            File.Delete(unfocusedOffPath);
+
+            string noneHexPath = Path.Combine(Path.GetDirectoryName(path), "unfocused-none.toml");
+            File.WriteAllText(noneHexPath, "[appearance]\nunfocused_border_hex = \"none\"\nstacked_focused_border_hex = \"#f9e2af\"\nlight_focused_border_hex = \"\"\n");
+            using (var noneHex = new Settings(noneHexPath))
+            {
+                noneHex.Navigate(1);
+                Check(Find<CheckBox>(noneHex, "light_mode_borders").Checked &&
+                    Find<Button>(noneHex, "unfocused_border_hex").Text == "none" &&
+                    Find<Button>(noneHex, "stacked_unfocused_border_hex").Text == "none" &&
+                    Find<Button>(noneHex, "light_focused_border_hex").Text == "none" &&
+                    Find<Button>(noneHex, "light_unfocused_border_hex").Text == "none",
+                    "unfocused_border_hex = \"none\" and explicit \"\" light override keep switches enabled and render without crashing");
+            }
+            File.Delete(noneHexPath);
 
             string precisionPath = Path.Combine(Path.GetDirectoryName(path), "preset-precision.toml");
             File.WriteAllText(precisionPath, "[input]\nfloating_resize_presets = [33.3349999, 50]\n");

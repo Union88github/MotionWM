@@ -122,6 +122,9 @@ pub enum ManagerCommand {
     },
     ToggleFloating,
     ToggleFocusFloating,
+    CycleFloating {
+        reverse: bool,
+    },
     ToggleFullscreen,
     SetNativeFullscreen {
         window: WindowId,
@@ -442,6 +445,9 @@ impl CommandDispatcher {
             }
             ManagerCommand::ToggleFocusFloating => {
                 model.toggle_focus_floating()?;
+            }
+            ManagerCommand::CycleFloating { reverse } => {
+                model.cycle_focus_floating(reverse)?;
             }
             ManagerCommand::ToggleFullscreen => {
                 model.toggle_fullscreen()?;

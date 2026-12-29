@@ -47,6 +47,9 @@ outer_logical_px = 8
 
 [appearance]
 borders_enabled = true
+# Toggle individual border states (or set any border *_hex value to "none" / "").
+focused_border_enabled = true
+unfocused_border_enabled = true
 focused_border_hex = "#ceb8f8"
 unfocused_border_hex = "#47434f"
 # Optional border colors for grouped (stacked) windows.
