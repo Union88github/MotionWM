@@ -40,7 +40,7 @@ Press **Win + Alt + S** to turn the current workspace into a strip of columns, a
 
 ## Monocle mode
 
-Press **Win + Alt + M** (`toggle-monocle`) to switch the current workspace to `monocle` mode, and press it again to return to its previous layout. You can also set it explicitly with `layout monocle` or cycle to it with **Win + [** / **Win + ]**.
+In Hyprland style, press **Win + Alt + M** (`toggle-monocle`) to switch the current workspace to `monocle` mode, and press it again to return to its previous layout. You can also set it explicitly with `layout monocle` or cycle to it with **Win + [** / **Win + ]**. In Niri style, layout cycling skips `monocle`, `toggle-monocle` only exits if a workspace is already in monocle, and **Win + Alt + F** (`column --fill`) fills the display instead.
 
 Every tiled window fills the usable work area, respecting bars and outer gaps (`smart_gaps = true` removes outer gaps). Only the active tiled window is visible. Cycle with **Win + H/J/K/L** (wrapping around or crossing to an adjacent monitor at edges) or **Win + Alt + [** / **Win + Alt + ]**. Floating windows stay on top without hiding the active monocle tile. Switching out preserves tile weights, Dwindle splits, and stacks. Unlike **Alt + Shift + F** fullscreen, monocle keeps bars and outer gaps visible.
 
@@ -148,7 +148,7 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | `resize --width 5`, `resize --height -5`, `resize --height step`, `resize --width +100px` | Adjust tiled or floating window size in percentage points, DPI-scaled logical pixels, or by `tiled_resize_step` / `floating_resize_step` (fallback `resize_step_percent`) |
 | `resize --width next`, `resize --width previous`, `resize --height next`, `resize --height previous` | Cycle tiled or floating window size through `tiled_resize_presets` / `floating_resize_presets` |
 | `column --width next`, `column --width 40%`, `column --fill`, `column --center` | Change a [scrolling column](scrolling.md); `next`/`previous` also cycle floating widths and non-scrolling tiled presets when configured |
-| `toggle-monocle` | Toggle [monocle mode](#monocle-mode) on the active workspace, and back |
+| `toggle-monocle` | Toggle [monocle mode](#monocle-mode) on the active workspace in Hyprland style; in Niri style, exits monocle only if already active |
 | `toggle-overview` | [See all workspaces](#see-all-workspaces), or go back |
 
 Directions accept left, right, up and down. Bindings also support `toggle-floating`, `toggle-fullscreen`, `toggle-minimized`, `toggle-tiling-direction`, `close`, `wm-toggle-pause`, `wm-redraw` and `wm-reload-config`. The bar accepts `save-layout`, `load-layout`, `move-workspace --monitor 0` and `focus --window win-7`. Window IDs are session-local.

@@ -921,7 +921,7 @@ impl HotkeyRouter {
                         crate::model::LayoutMode::Scrolling,
                     )));
                 }
-                if key == vk::KEY_M {
+                if key == vk::KEY_M && !self.niri_style {
                     return InputAction::Command(ManagerCommand::ToggleMonocle);
                 }
                 if key == 0x55 {

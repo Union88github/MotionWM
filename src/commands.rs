@@ -389,10 +389,7 @@ impl CommandDispatcher {
             ManagerCommand::CycleLayout { reverse } => {
                 let monitor = model.focused_monitor();
                 let workspace = model.active_workspace(monitor).expect("focused monitor");
-                let current = model
-                    .workspace_layout_mode(monitor, workspace)
-                    .expect("active workspace");
-                model.set_workspace_layout_mode(monitor, workspace, current.cycle(reverse))?;
+                model.cycle_workspace_layout(monitor, workspace, reverse)?;
             }
             ManagerCommand::SwapDirection { direction } => {
                 if model.dragging_window().is_some() {

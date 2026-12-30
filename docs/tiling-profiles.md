@@ -10,7 +10,7 @@ Use the **left Windows key** for MotionWM shortcuts. Each workspace on each moni
 | Win + Ctrl + Left or Right | Switch Windows virtual desktops. |
 | Win + ] | Select the next profile on this workspace. |
 | Win + [ | Select the previous profile. |
-| Win + Alt + M | Toggle monocle mode on this workspace, and back. |
+| Win + Alt + M | Toggle monocle mode on this workspace, and back (Hyprland style only). |
 | Win + arrow | Swap with the next tile, cross to the adjacent display, or create a main pane at a free edge. |
 | Win + Shift + arrow | Swap with a neighboring tile, or transfer to a monitor across that edge. |
 | Win + H, J, K, L | Focus left, down, up, or right. |
@@ -62,7 +62,7 @@ An app can close its window, hide in the notification area, or decline a close r
 | `bottom_main_horizontal_stack` | Main tile at the bottom. |
 | `dwindle` | Nested splits around the focused tile. |
 | `scrolling` | A strip of [columns that keep their width](scrolling.md). The display scrolls along it. |
-| `monocle` | Every tiled window fills the work area; only the active one is shown. |
+| `monocle` | Every tiled window fills the work area; only the active one is shown (Hyprland style; skipped by layout cycling in Niri style, where `toggle-monocle` only exits if already active). |
 
 ## Starting profiles
 
