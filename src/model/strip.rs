@@ -58,6 +58,7 @@ pub enum ColumnChange {
     /// The whole display, or back to the width before.
     Fill,
     Center,
+    ToggleTabbed,
 }
 
 /// How the strip of a workspace behaves.
@@ -98,6 +99,54 @@ pub(super) struct View {
     start: i32,
     /// This window stays in the middle until another one gets the focus.
     centered: Option<WindowId>,
+}
+
+impl View {
+    pub(super) fn replace(&mut self, old: WindowId, new: WindowId) {
+        if self.kept == Some(old) {
+            self.kept = Some(new);
+        }
+        if self.centered == Some(old) {
+            self.centered = Some(new);
+        }
+        for (id, _) in &mut self.order {
+            if *id == old {
+                *id = new;
+            }
+        }
+    }
+
+    pub(super) fn detach(&mut self, id: WindowId) {
+        if self.kept == Some(id) {
+            self.kept = None;
+        }
+        if self.centered == Some(id) {
+            self.centered = None;
+        }
+        self.order.retain(|&(w, _)| w != id);
+    }
+
+    pub(super) fn fold(&mut self, removed: &[WindowId], kept_id: WindowId) {
+        if self.kept.is_some_and(|w| removed.contains(&w)) {
+            self.kept = Some(kept_id);
+        }
+        if self.centered.is_some_and(|w| removed.contains(&w)) {
+            self.centered = Some(kept_id);
+        }
+        let mut emitted = false;
+        self.order.retain_mut(|entry| {
+            let in_column = entry.0 == kept_id || removed.contains(&entry.0);
+            if !in_column {
+                return true;
+            }
+            if emitted {
+                return false;
+            }
+            emitted = true;
+            *entry = (kept_id, false);
+            true
+        });
+    }
 }
 
 /// A column with its place on the strip.
@@ -403,7 +452,7 @@ impl AuthoritativeWorkspace {
 
     /// Takes the focused tile out of its column. If it is alone there, it goes into the next
     /// column.
-    pub(super) fn join_or_part(&mut self, behind: bool) {
+    pub(super) fn join_or_part(&mut self, behind: bool, usable: Rect, inner_gap: i32) {
         let Some(index) = self.focused_tile() else {
             return;
         };
@@ -411,8 +460,110 @@ impl AuthoritativeWorkspace {
         if column.len() > 1 {
             let other = column.start + usize::from(index == column.start);
             self.part_from(id, self.equal_tiles[other].id, behind);
+        } else if self.stacks.iter().any(|s| s[0] == id) {
+            let col_start = column.start;
+            self.detach_member(id);
+            let heir = self.equal_tiles[col_start].id;
+            self.equal_tiles
+                .insert(col_start + usize::from(behind), EqualTile::new(id));
+            let _ = self.dwindle.set_focus(heir);
+            let _ = self.dwindle.open_directed(id, usable, inner_gap, None);
+            self.follow_order();
+            let _ = self.dwindle.set_focus(id);
+            self.set_focus(Some(id));
         } else if let Some(next) = self.next_column(behind) {
-            self.join(id, self.equal_tiles[next.end - 1].id, true);
+            let target = self.equal_tiles[next.start].id;
+            if next.len() == 1
+                && id != target
+                && let Some(pos) = self.stacks.iter().position(|s| s[0] == target)
+            {
+                self.stacks[pos].insert(0, id);
+                self.take_tile(index);
+                let _ = self.dwindle.close(id);
+                self.view.detach(id);
+                self.replace_slot(target, id);
+                self.follow_order();
+                self.set_focus(Some(id));
+                let _ = self.dwindle.set_focus(id);
+            } else {
+                self.join(id, self.equal_tiles[next.end - 1].id, true);
+            }
+        }
+    }
+
+    /// Folds the focused column into one tabbed stack, or untabs a single tabbed column back
+    /// into vertical tiles.
+    pub(super) fn toggle_column_tabbed(&mut self, usable: Rect, inner_gap: i32) {
+        let Some(index) = self.focused_tile() else {
+            return;
+        };
+        let column = self.column_of(index);
+        let focused_id = self.equal_tiles[index].id;
+        let col_width = self.equal_tiles[column.start].width;
+        if column.len() > 1 {
+            let mut members = Vec::with_capacity(column.len());
+            let mut removed_slots = Vec::with_capacity(column.len() - 1);
+            for tile in &self.equal_tiles[column.clone()] {
+                if let Some(pos) = self.stacks.iter().position(|s| s[0] == tile.id) {
+                    members.extend(self.stacks.swap_remove(pos));
+                } else {
+                    members.push(tile.id);
+                }
+                if tile.id != focused_id {
+                    removed_slots.push(tile.id);
+                }
+            }
+            if let Some(pos) = members.iter().position(|&id| id == focused_id) {
+                members.rotate_left(pos);
+            }
+            self.equal_tiles.splice(
+                column,
+                [EqualTile {
+                    id: focused_id,
+                    weight: DEFAULT_TILE_WEIGHT,
+                    below: false,
+                    width: col_width,
+                }],
+            );
+            for &id in &removed_slots {
+                let _ = self.dwindle.close(id);
+                super::workspace::replace_dedup(&mut self.recent_focus, id, focused_id);
+                super::workspace::replace_dedup(&mut self.history, id, focused_id);
+            }
+            self.view.fold(&removed_slots, focused_id);
+            self.follow_order();
+            let _ = self.dwindle.set_focus(focused_id);
+            self.stacks.push(members);
+            self.set_focus(Some(focused_id));
+        } else {
+            let Some(stack_pos) = self.stacks.iter().position(|s| s[0] == focused_id) else {
+                return;
+            };
+            let members = self.stacks.swap_remove(stack_pos);
+            self.equal_tiles[column.start] = EqualTile {
+                id: focused_id,
+                weight: DEFAULT_TILE_WEIGHT,
+                below: false,
+                width: col_width,
+            };
+            for (offset, &id) in members[1..].iter().enumerate() {
+                self.equal_tiles.insert(
+                    column.start + 1 + offset,
+                    EqualTile {
+                        id,
+                        weight: DEFAULT_TILE_WEIGHT,
+                        below: true,
+                        width: ColumnWidth::default(),
+                    },
+                );
+            }
+            for &id in &members[1..] {
+                let _ = self.dwindle.set_focus(focused_id);
+                let _ = self.dwindle.open_directed(id, usable, inner_gap, None);
+            }
+            self.follow_order();
+            let _ = self.dwindle.set_focus(focused_id);
+            self.set_focus(Some(focused_id));
         }
     }
 
@@ -781,6 +932,7 @@ impl AuthoritativeWorkspace {
                     self.set_share(head, i32::from(share));
                 }
             }
+            ColumnChange::ToggleTabbed => {}
         }
     }
 }
@@ -999,8 +1151,11 @@ impl WorkspaceModel {
 
     /// Takes the focused tile out of its column, or puts it into the next one.
     pub(super) fn join_or_part(&mut self, behind: bool) {
-        if let Some(ws) = self.focused_strip() {
-            ws.join_or_part(behind);
+        let mon = &mut self.monitors[self.focused_monitor];
+        let (usable, gap) = (mon.usable_rect, mon.inner_gap_px);
+        let ws = &mut mon.workspaces[mon.active_workspace];
+        if ws.scrolls() && ws.fullscreen.is_none() {
+            ws.join_or_part(behind, usable, gap);
         }
     }
 
@@ -1031,6 +1186,15 @@ impl WorkspaceModel {
     /// floating windows (using `floating_resize_presets`) and non-scrolling tiled windows (when
     /// `tiled_resize_presets` is configured).
     pub fn change_column(&mut self, change: ColumnChange) {
+        if matches!(change, ColumnChange::ToggleTabbed) {
+            let mon = &mut self.monitors[self.focused_monitor];
+            let (usable, gap) = (mon.usable_rect, mon.inner_gap_px);
+            let ws = &mut mon.workspaces[mon.active_workspace];
+            if ws.scrolls() && ws.fullscreen.is_none() {
+                ws.toggle_column_tabbed(usable, gap);
+            }
+            return;
+        }
         if matches!(
             change,
             ColumnChange::NextWidth | ColumnChange::PreviousWidth

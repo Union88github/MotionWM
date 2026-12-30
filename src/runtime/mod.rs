@@ -1130,6 +1130,7 @@ pub mod live {
                 ManagerCommand::Stack(_)
                     | ManagerCommand::Unstack
                     | ManagerCommand::CycleStack { .. }
+                    | ManagerCommand::Column(crate::model::ColumnChange::ToggleTabbed)
                     | ManagerCommand::CloseWindow { .. }
                     | ManagerCommand::SendToWorkspace { .. }
                     | ManagerCommand::RouteWindow { .. }

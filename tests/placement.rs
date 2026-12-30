@@ -4293,6 +4293,7 @@ mod busy_day {
                 ColumnChange::Fill,
                 ColumnChange::Center,
                 ColumnChange::Width(35),
+                ColumnChange::ToggleTabbed,
             ]);
             let command = self.dice.of(&[
                 wheel,

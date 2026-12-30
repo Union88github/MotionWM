@@ -34,6 +34,8 @@ Press **Win + Alt + Left** to join the focused window to its left neighbor. The 
 
 The desktop installation shows a clickable tab strip above each group. Selecting a tab gives its window focus. The strip reserves 26 logical pixels and follows monitor scaling. Set `stack_tabs = false` in `[appearance]` to give that space back. Keyboard cycling works independently of the bar. A clean session restart restores surviving members.
 
+In scrolling/Niri workspaces, **Win + Alt + T** (`column --tabbed`) toggles a multi-window column between split tiles and a tabbed stack, and **Win + Alt + Up / Down** (**Win + Alt + Left / Right** on portrait displays) tabs tiles within a column.
+
 ## Use scrolling columns
 
 Press **Win + Alt + S** to turn the current workspace into a strip of columns, and **Win + ]** to go on to the next layout. Two columns fit on the display by default. When the focus moves on, the display scrolls along the strip. A new window never changes the size of the others, except for one that was alone and filled the display. [Scrolling columns](scrolling.md) has all shortcuts for that, and tells how to use it everywhere, like in Niri.
@@ -147,7 +149,7 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | `layout grid`, `layout next`, `layout previous`, `layout auto` | Select a layout or resume automatic selection |
 | `resize --width 5`, `resize --height -5`, `resize --height step`, `resize --width +100px` | Adjust tiled or floating window size in percentage points, DPI-scaled logical pixels, or by `tiled_resize_step` / `floating_resize_step` (fallback `resize_step_percent`) |
 | `resize --width next`, `resize --width previous`, `resize --height next`, `resize --height previous` | Cycle tiled or floating window size through `tiled_resize_presets` / `floating_resize_presets` |
-| `column --width next`, `column --width 40%`, `column --fill`, `column --center` | Change a [scrolling column](scrolling.md); `next`/`previous` also cycle floating widths and non-scrolling tiled presets when configured |
+| `column --width next`, `column --width 40%`, `column --fill`, `column --center`, `column --tabbed` | Change a [scrolling column](scrolling.md); `next`/`previous` also cycle floating widths and non-scrolling tiled presets when configured |
 | `toggle-monocle` | Toggle [monocle mode](#monocle-mode) on the active workspace in Hyprland style; in Niri style, exits monocle only if already active |
 | `toggle-overview` | [See all workspaces](#see-all-workspaces), or go back |
 

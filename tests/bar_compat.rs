@@ -896,3 +896,95 @@ fn zebar_initial_queries_metadata_events_and_commands() {
     let sparse_snap = BarStateSnapshot::from_model(&sparse_model, false, &|_| None);
     assert_eq!(sparse_snap.resolve_workspace_name("2"), Some((0, 2)));
 }
+
+#[test]
+fn niri_tabbed_column_reports_stack_bar_and_visibility_in_bar_snapshot() {
+    use motionwm::config::MotionConfig;
+    use motionwm::layout::Direction;
+    use motionwm::model::ColumnChange;
+
+    let cfg = MotionConfig::from_toml_str(
+        "[layout]\nstyle = \"niri\"\n[gaps]\ninner_logical_px = 10\nouter_logical_px = 10",
+    )
+    .unwrap();
+    let specs = vec![MonitorSpec {
+        id: r"\\.\DISPLAY1".to_owned(),
+        monitor_rect: Rect::new(0, 0, 1020, 820),
+        work_rect: Rect::new(0, 0, 1020, 820),
+        dpi: 96,
+        inner_gap_logical_px: 10,
+        outer_gap_logical_px: 10,
+        initial_workspace: 1,
+    }];
+    let mut model = WorkspaceModel::new(specs, 0).unwrap();
+    model.follow_config(None, &cfg, false);
+    model.configure_profiles(&cfg, true);
+
+    for (tick, id) in (1..=4).enumerate() {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::OpenWindow {
+                window: WindowId(id),
+                handle: Some(HandleFingerprint {
+                    hwnd: 0x7100 + id as isize,
+                    pid: 500 + id,
+                }),
+                monitor: Some(0),
+                workspace: Some(1),
+                floating: None,
+            },
+            tick as u64 + 1,
+        )
+        .unwrap();
+    }
+
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        10,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::Stack(Direction::Left), 11).unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::Column(ColumnChange::ToggleTabbed),
+        12,
+    )
+    .unwrap();
+
+    let visible_snap = BarStateSnapshot::from_model(&model, false, &|_| None);
+    let active = visible_snap.window_json(WindowId(2)).unwrap();
+    assert!(active["stackBarHeight"].as_i64().unwrap() > 0);
+    assert_eq!(active["isVisible"], true);
+    assert_eq!(active["isStackActive"], true);
+    assert_eq!(active["displayState"], "shown");
+    assert_eq!(active["stack"], json!(["win-2", "win-1"]));
+
+    let inactive = visible_snap.window_json(WindowId(1)).unwrap();
+    assert_eq!(inactive["isVisible"], false);
+    assert_eq!(inactive["isStackActive"], false);
+    assert_eq!(inactive["displayState"], "hidden");
+    assert_eq!(inactive["stack"], json!(["win-2", "win-1"]));
+
+    // Scroll far enough right so the tabbed column [2, 1] leaves the viewport.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(4),
+        },
+        13,
+    )
+    .unwrap();
+    let scrolled_snap = BarStateSnapshot::from_model(&model, false, &|_| None);
+    for id in [1, 2] {
+        let win = scrolled_snap.window_json(WindowId(id)).unwrap();
+        assert_eq!(win["isVisible"], false);
+        assert_eq!(win["displayState"], "hidden");
+        assert_eq!(win["stack"], json!(["win-2", "win-1"]));
+    }
+    let focused = scrolled_snap.window_json(WindowId(4)).unwrap();
+    assert_eq!(focused["isVisible"], true);
+    assert_eq!(focused["stack"], json!([]));
+}
