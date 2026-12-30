@@ -135,6 +135,7 @@ pub enum ManagerCommand {
         window: WindowId,
     },
     ToggleSplitAxis,
+    ToggleMonocle,
     SetLayoutMode {
         monitor: usize,
         workspace: u8,
@@ -327,6 +328,7 @@ impl CommandDispatcher {
             | ManagerCommand::CycleLayout { .. }
             | ManagerCommand::SetLayoutMode { .. }
             | ManagerCommand::ToggleSplitAxis
+            | ManagerCommand::ToggleMonocle
                 if model.dragging_window().is_some() =>
             {
                 reflow_suppressed_by_drag = true
@@ -461,6 +463,9 @@ impl CommandDispatcher {
             }
             ManagerCommand::ToggleSplitAxis => {
                 model.toggle_split_axis();
+            }
+            ManagerCommand::ToggleMonocle => {
+                model.toggle_monocle();
             }
             ManagerCommand::SetLayoutMode {
                 monitor,

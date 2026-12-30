@@ -67,6 +67,9 @@ impl AuthoritativeWorkspace {
     }
 
     fn rearrange(&mut self, slots: &mut [TilePlacement], from: usize, change: SlotChange) {
+        if slots.len() != self.equal_tiles.len() {
+            return;
+        }
         let focused = slots[from].window;
         match change {
             SlotChange::Swap(to) => slots.swap(from, to),
@@ -510,6 +513,41 @@ impl WorkspaceModel {
         None
     }
 
+    fn next_in_monocle(&self, direction: Direction) -> Option<WindowId> {
+        let monitor = self.focused_monitor;
+        let mon = &self.monitors[monitor];
+        let ws = &mon.workspaces[mon.active_workspace];
+        if ws.mode != LayoutMode::Monocle || ws.fullscreen.is_some() {
+            return None;
+        }
+        let len = ws.equal_tiles.len();
+        if len <= 1 {
+            return None;
+        }
+        let focused = ws.focused_window?;
+        let idx = ws.index_of(focused)?;
+        match direction {
+            Direction::Right | Direction::Down => {
+                if idx + 1 < len {
+                    Some(ws.equal_tiles[idx + 1].id)
+                } else if self.adjacent_monitor(monitor, direction).is_some() {
+                    None
+                } else {
+                    Some(ws.equal_tiles[0].id)
+                }
+            }
+            Direction::Left | Direction::Up => {
+                if idx > 0 {
+                    Some(ws.equal_tiles[idx - 1].id)
+                } else if self.adjacent_monitor(monitor, direction).is_some() {
+                    None
+                } else {
+                    Some(ws.equal_tiles[len - 1].id)
+                }
+            }
+        }
+    }
+
     /// The next window in this direction on the focused display, and where the way to it begins.
     fn next_here(
         &self,
@@ -523,6 +561,7 @@ impl WorkspaceModel {
         let next = self
             .float_neighbor(direction, placements)
             .or_else(|| self.next_on_strip(direction))
+            .or_else(|| self.next_in_monocle(direction))
             .or_else(|| neighbor(placements, monitor, origin, direction));
         (next, origin)
     }
@@ -531,8 +570,16 @@ impl WorkspaceModel {
     pub fn sees_workspace_next(&self, direction: Direction) -> bool {
         let mut placements = Vec::new();
         self.collect_visible_placements(&mut placements);
-        direction.along().0 == self.overview_axis(self.focused_monitor)
-            && self.next_here(direction, &placements).0.is_none()
+        if direction.along().0 != self.overview_axis(self.focused_monitor) {
+            return false;
+        }
+        let monitor = self.focused_monitor;
+        let mon = &self.monitors[monitor];
+        let ws = &mon.workspaces[mon.active_workspace];
+        if ws.mode == LayoutMode::Monocle && ws.fullscreen.is_none() {
+            return self.float_neighbor(direction, &placements).is_none();
+        }
+        self.next_here(direction, &placements).0.is_none()
     }
 
     /// The display at this point of the desktop.
@@ -629,11 +676,18 @@ impl WorkspaceModel {
         let ws = &mut mon.workspaces[mon.active_workspace];
         ws.focused_window = ws.equal_tiles.last().map(|t| t.id);
         self.move_and_follow(Some(window), Some(dest), workspace)?;
-        if self.monitors[dest].workspaces[usize::from(workspace - 1)].scrolls() {
+        let dest_ws_idx = usize::from(workspace - 1);
+        if self.monitors[dest].workspaces[dest_ws_idx].scrolls() {
             self.put_on_strip(window, dest, shown, (x, y), joins);
             return Ok(());
         }
+        if self.monitors[dest].workspaces[dest_ws_idx].mode == LayoutMode::Monocle {
+            return Ok(());
+        }
         let mut slots = self.fitted_slots(dest);
+        if slots.len() < 2 {
+            return Ok(());
+        }
         let mon = &mut self.monitors[dest];
         let from = slot_of(&slots, window)?;
         let to = closest_slot(&slots, x, y);
@@ -783,6 +837,30 @@ impl WorkspaceModel {
         }
         if self.move_on_focused_strip(direction) {
             return Ok(());
+        }
+        {
+            let mon = &mut self.monitors[monitor];
+            let ws = &mut mon.workspaces[mon.active_workspace];
+            if ws.mode == LayoutMode::Monocle
+                && ws.fullscreen.is_none()
+                && ws.equal_tiles.len() > 1
+                && let Some(idx) = ws.index_of(focused)
+            {
+                let len = ws.equal_tiles.len();
+                let swap_with = match direction {
+                    Direction::Right | Direction::Down if idx + 1 < len => Some(idx + 1),
+                    Direction::Left | Direction::Up if idx > 0 => Some(idx - 1),
+                    _ => None,
+                };
+                if let Some(other) = swap_with {
+                    let a = ws.equal_tiles[idx].id;
+                    let b = ws.equal_tiles[other].id;
+                    ws.equal_tiles[idx].id = b;
+                    ws.equal_tiles[other].id = a;
+                    let _ = ws.dwindle.swap(a, b);
+                    return Ok(());
+                }
+            }
         }
         let is_strip = self.follows_strip(direction).is_some();
         let mut slots = self.fitted_slots(monitor);

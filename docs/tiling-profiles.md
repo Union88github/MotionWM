@@ -10,11 +10,12 @@ Use the **left Windows key** for MotionWM shortcuts. Each workspace on each moni
 | Win + Ctrl + Left or Right | Switch Windows virtual desktops. |
 | Win + ] | Select the next profile on this workspace. |
 | Win + [ | Select the previous profile. |
+| Win + Alt + M | Toggle monocle mode on this workspace, and back. |
 | Win + arrow | Swap with the next tile, cross to the adjacent display, or create a main pane at a free edge. |
 | Win + Shift + arrow | Swap with a neighboring tile, or transfer to a monitor across that edge. |
 | Win + H, J, K, L | Focus left, down, up, or right. |
 | Win + Page Up or Page Down | Go to the previous or the next workspace. With Shift, the app comes along. |
-| Alt + X | Switch columns and rows, or rotate a stack. Grid and Dwindle switch to rows. |
+| Alt + X | Switch columns and rows, or rotate a stack. Grid, Dwindle, Scrolling, and Monocle switch to rows. |
 | Alt + Tab | Use the Windows switcher. MotionWM follows the selected managed app to its workspace. |
 
 Left Win passes through to Windows. MotionWM handles its assigned shortcuts and suppresses the Start menu for a managed shortcut, and for a lone tap while Wincast runs. Unassigned Win combinations stay available to Windows, including in resize mode. Right Win retains its native behavior.
@@ -61,6 +62,7 @@ An app can close its window, hide in the notification area, or decline a close r
 | `bottom_main_horizontal_stack` | Main tile at the bottom. |
 | `dwindle` | Nested splits around the focused tile. |
 | `scrolling` | A strip of [columns that keep their width](scrolling.md). The display scrolls along it. |
+| `monocle` | Every tiled window fills the work area; only the active one is shown. |
 
 ## Starting profiles
 

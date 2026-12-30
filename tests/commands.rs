@@ -910,3 +910,67 @@ fn search_shell_never_enters_tiling_while_settings_tiles_and_its_overlays_stay_i
         assert_eq!(custom.evaluate(&bar_overlay), WindowRuleAction::Ignore);
     }
 }
+
+#[test]
+fn toggle_monocle_command_switches_layout_and_is_suppressed_during_drag() {
+    let mut model = WorkspaceModel::new(dual_specs(), 1).unwrap();
+    for id in [1u32, 2u32] {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::OpenWindow {
+                window: WindowId(id),
+                handle: None,
+                monitor: Some(1),
+                workspace: Some(4),
+                floating: None,
+            },
+            id as u64,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        model.workspace_layout_mode(1, 4),
+        Some(LayoutMode::EqualColumns)
+    );
+
+    let entered =
+        CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 3).unwrap();
+    assert!(!entered.reflow_suppressed_by_drag);
+    assert_eq!(model.workspace_layout_mode(1, 4), Some(LayoutMode::Monocle));
+    assert_eq!(entered.after.len(), 1);
+    assert_eq!(entered.after[0].window, WindowId(2));
+    assert_eq!(entered.after[0].rect, model.monitor_usable_rect(1).unwrap());
+
+    let exited = CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 4).unwrap();
+    assert!(!exited.reflow_suppressed_by_drag);
+    assert_eq!(
+        model.workspace_layout_mode(1, 4),
+        Some(LayoutMode::EqualColumns)
+    );
+    assert_eq!(exited.after.len(), 2);
+
+    // User drag suppresses ToggleMonocle until the drag ends.
+    let drag = CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::BeginUserDrag {
+            window: WindowId(2),
+        },
+        5,
+    )
+    .unwrap();
+    assert!(drag.reflow_suppressed_by_drag);
+    let suppressed =
+        CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 6).unwrap();
+    assert!(suppressed.reflow_suppressed_by_drag);
+    assert_eq!(
+        model.workspace_layout_mode(1, 4),
+        Some(LayoutMode::EqualColumns)
+    );
+
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::EndUserDrag, 7).unwrap();
+    let resumed =
+        CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 8).unwrap();
+    assert!(!resumed.reflow_suppressed_by_drag);
+    assert_eq!(model.workspace_layout_mode(1, 4), Some(LayoutMode::Monocle));
+    assert_eq!(resumed.after.len(), 1);
+}

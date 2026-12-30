@@ -26,7 +26,7 @@ namespace MotionWM.Desktop
             "Edit rules, workspace names, bindings and every engine setting."
         };
         static readonly string[] Layouts = { "equal_columns", "rows", "grid", "vertical_stack", "horizontal_stack",
-            "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling" };
+            "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling", "monocle" };
         static readonly string[] Styles = { "hyprland", "niri" };
         static readonly string[] Directions = { "auto", "right", "down" };
         static readonly string[] Curves = { "hyprland", "glide", "ease_out", "balanced", "smooth", "linear" };
@@ -1346,6 +1346,23 @@ namespace MotionWM.Desktop
                 for (int i = 0; i < 3; i++) tile(0, i/3f, 1, 1/3f, i == 0);
             else if (mode == "grid")
                 for (int i = 0; i < 4; i++) tile((i%2)/2f, (i/2)/2f, .5f, .5f, i == 0);
+            else if (mode == "monocle")
+            {
+                int peek = Math.Max(3, Px(4));
+                float fw = a.Width - gap - peek * 2;
+                float fh = a.Height - gap - peek * 2;
+                using (var back = new SolidBrush(Color.FromArgb(45, 58, 80)))
+                using (var mid = new SolidBrush(Color.FromArgb(91, 115, 149)))
+                using (var focus = new SolidBrush(Color.FromArgb(91, 188, 255)))
+                using (var edge = new Pen(Ink, Math.Max(1, Px(1))))
+                {
+                    e.Graphics.FillRectangle(back, a.X + peek * 2, a.Y, fw, fh);
+                    e.Graphics.FillRectangle(mid, a.X + peek, a.Y + peek, fw, fh);
+                    e.Graphics.DrawRectangle(edge, a.X + peek, a.Y + peek, fw, fh);
+                    e.Graphics.FillRectangle(focus, a.X, a.Y + peek * 2, fw, fh);
+                    e.Graphics.DrawRectangle(edge, a.X, a.Y + peek * 2, fw, fh);
+                }
+            }
             else if (mode.EndsWith("horizontal_stack"))
             {
                 bool bottom = mode.StartsWith("bottom");

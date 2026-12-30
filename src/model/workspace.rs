@@ -58,6 +58,13 @@ impl AuthoritativeMonitor {
 
 impl AuthoritativeWorkspace {
     pub(super) fn set_manual(&mut self, mode: LayoutMode) {
+        if mode == LayoutMode::Monocle {
+            if self.mode != LayoutMode::Monocle {
+                self.pre_monocle = Some((self.mode, self.layout_source));
+            }
+        } else {
+            self.pre_monocle = None;
+        }
         self.mode = mode;
         self.layout_source = LayoutSource::Manual;
         if mode != LayoutMode::Dwindle {
@@ -188,10 +195,72 @@ impl WorkspaceModel {
         Ok(())
     }
 
+    pub fn toggle_monocle(&mut self) {
+        let mon = &mut self.monitors[self.focused_monitor];
+        let ws_idx = mon.active_workspace;
+        let default_mode = mon.default_mode_for(ws_idx);
+        let ws = &mut mon.workspaces[ws_idx];
+        if ws.mode != LayoutMode::Monocle {
+            ws.set_manual(LayoutMode::Monocle);
+            return;
+        }
+        if let Some((prev_mode, prev_source)) = ws
+            .pre_monocle
+            .take()
+            .filter(|(m, _)| *m != LayoutMode::Monocle)
+        {
+            ws.pre_monocle = None;
+            let (mode, source) = match prev_source {
+                LayoutSource::Default => (default_mode, prev_source),
+                _ => (prev_mode, prev_source),
+            };
+            if mode == LayoutMode::Monocle {
+                ws.set_manual(LayoutMode::EqualColumns);
+                self.settle_strips();
+                return;
+            }
+            ws.mode = mode;
+            ws.layout_source = source;
+            if mode != LayoutMode::Dwindle {
+                ws.preselect = None;
+            }
+            self.refresh_layouts();
+            let ws = &mut self.monitors[self.focused_monitor].workspaces[ws_idx];
+            if ws.mode == LayoutMode::Monocle {
+                ws.set_manual(LayoutMode::EqualColumns);
+                self.settle_strips();
+            }
+        } else {
+            let fallback = match default_mode {
+                LayoutMode::Monocle => LayoutMode::EqualColumns,
+                other => other,
+            };
+            ws.set_manual(fallback);
+            self.settle_strips();
+        }
+    }
+
     pub fn cycle_stack(&mut self, reverse: bool) -> Result<(), ModelError> {
         if let Some(stack) = self.focused_window().and_then(|id| self.stack_members(id)) {
             let next = if reverse { stack.len() - 1 } else { 1 };
             self.focus_window(stack[next])?;
+            return Ok(());
+        }
+        let mon = &self.monitors[self.focused_monitor];
+        let ws = &mon.workspaces[mon.active_workspace];
+        if ws.mode == LayoutMode::Monocle
+            && ws.fullscreen.is_none()
+            && ws.equal_tiles.len() > 1
+            && let Some(idx) = ws.focused_window.and_then(|fw| ws.index_of(fw))
+        {
+            let len = ws.equal_tiles.len();
+            let next = if reverse {
+                (idx + len - 1) % len
+            } else {
+                (idx + 1) % len
+            };
+            let target = ws.equal_tiles[next].id;
+            self.focus_window(target)?;
         }
         Ok(())
     }
@@ -232,6 +301,7 @@ impl WorkspaceModel {
         let ws = &mut m.workspaces[i];
         ws.layout_source = LayoutSource::Default;
         ws.preselect = None;
+        ws.pre_monocle = None;
         ws.mode = mode;
     }
 

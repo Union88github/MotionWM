@@ -11,7 +11,7 @@
 style = "hyprland"
 # Left Win + [ or ] cycles profiles for the current workspace.
 # Choose equal_columns, rows, grid, vertical_stack, horizontal_stack,
-# right_main_vertical_stack, bottom_main_horizontal_stack, dwindle or scrolling.
+# right_main_vertical_stack, bottom_main_horizontal_stack, dwindle, scrolling or monocle.
 default_mode = "equal_columns"
 # Optional starting profiles for local workspaces (length between local and max workspaces).
 # workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]

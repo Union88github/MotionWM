@@ -37,7 +37,10 @@ impl AuthoritativeWorkspace {
                 let start = index / columns * columns;
                 start..(start + columns).min(count)
             }
-            LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Grid => return false,
+            LayoutMode::EqualColumns
+            | LayoutMode::Rows
+            | LayoutMode::Grid
+            | LayoutMode::Monocle => return false,
             // The line between the main tile and all others.
             mode if axis == mode.axis() => {
                 let main_first = !matches!(
