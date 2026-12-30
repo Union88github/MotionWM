@@ -14,7 +14,7 @@ Thanks for your interest in contributing to MotionWM! Follow these rules so chan
 2. **Keep PRs focused** on one feature or fix. Open an issue first before starting large architectural changes or breaking config/IPC changes.
 3. **Commit messages:** Use clear, concise conventional prefixes (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`).
 4. **Privacy:** Remove private window titles, usernames, tokens, and personal messages from logs, screenshots, and recordings before attaching them to issues or PRs.
-5. **Licensing:** By submitting a PR, you agree that your contribution is dual-licensed under `MIT OR Apache-2.0` (see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)).
+5. **Licensing:** By submitting a PR, you agree that your contribution is licensed under `GPL-3.0-only` (see [LICENSE](LICENSE)).
 
 ## Engineering & Desktop Safety Rules
 

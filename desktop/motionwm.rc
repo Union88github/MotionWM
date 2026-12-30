@@ -13,7 +13,7 @@ BEGIN
             VALUE "CompanyName", "MotionWM contributors"
             VALUE "FileDescription", "MotionWM tiling engine"
             VALUE "FileVersion", "@VERSION@"
-            VALUE "LegalCopyright", "MIT OR Apache-2.0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 MotionWM contributors (GPL-3.0-only)"
             VALUE "OriginalFilename", "motionwm.exe"
             VALUE "ProductName", "MotionWM"
             VALUE "ProductVersion", "@VERSION@"

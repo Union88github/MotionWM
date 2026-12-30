@@ -3,7 +3,7 @@ name = "motionwm"
 version = "0.2.5"
 edition = "2024"
 description = "Standalone Windows 11 tiling window manager built from scratch in Rust"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
 
 [[bin]]
 name = "motionwm"

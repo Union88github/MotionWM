@@ -10,7 +10,7 @@
 [![Release](https://img.shields.io/github/v/release/braces157/MotionWM?color=4cc2ff&label=release)](https://github.com/braces157/MotionWM/releases/latest)
 [![Windows 11](https://img.shields.io/badge/Windows%2011-x64-0078d4)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-b7410e)](#build-from-source)
-[![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-8a8cab)](#license)
+[![License](https://img.shields.io/badge/license-GPL--3.0-8a8cab)](#license)
 
 [Download](https://github.com/braces157/MotionWM/releases/latest) · [Shortcuts](#shortcuts) · [Configuration](#configuration) · [Documentation](#documentation)
 
@@ -166,4 +166,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for branching, desktop safety rules, and 
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.
+[GNU General Public License v3.0](LICENSE).

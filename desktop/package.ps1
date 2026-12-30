@@ -27,7 +27,7 @@ try {
 Copy-Item -LiteralPath (Join-Path $dist "build\$target\release\motionwm.exe") -Destination $app
 & (Join-Path $PSScriptRoot 'build-tray.ps1') -Destination (Join-Path $app 'MotionWMTray.exe')
 & (Join-Path $PSScriptRoot 'build-settings.ps1') -Destination (Join-Path $app 'MotionWMSettings.exe')
-foreach ($file in 'config.example.toml', 'LICENSE-MIT', 'LICENSE-APACHE') {
+foreach ($file in 'config.example.toml', 'LICENSE') {
     Copy-Item -LiteralPath (Join-Path $root $file) -Destination $app
 }
 & (Join-Path $PSScriptRoot 'notices.ps1') -Out (Join-Path $app 'THIRD-PARTY-LICENSES.txt')
