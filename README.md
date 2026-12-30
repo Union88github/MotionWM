@@ -148,13 +148,15 @@ cargo build --release --locked --bin motionwm
 .\desktop\install.ps1 -StartWithWindows
 ```
 
-These checks need no live session:
+These checks do not require a running MotionWM session:
 
 ```powershell
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
+
+`cargo test --locked` runs live Win32 and compositor tests that briefly spawn and tile real test windows on your desktop. A few live capture and foreground tests (the ones skipped in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)) can be affected if an elevated or overlapping window sits over the test area while they run.
 
 `.\desktop\package.ps1` builds the installer, the ZIP and their checksums with [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 

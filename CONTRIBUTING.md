@@ -36,6 +36,8 @@ cargo test --locked
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
+Note that `cargo test --locked` runs live Win32 and compositor tests that briefly spawn real windows on the active desktop; interactive capture/foreground tests skipped in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) can fail locally if elevated or overlapping windows interfere with them.
+
 If you changed anything under `desktop/`, `config.example.toml`, config defaults, or shortcuts, also build and test the desktop helpers:
 
 ```powershell
