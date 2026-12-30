@@ -826,3 +826,506 @@ fn toggle_monocle_off_picks_up_updated_profile_default() {
     model.toggle_monocle();
     assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Grid));
 }
+
+fn single_monitor_with_style(style: &str, extra_layout: &str, count: u32) -> WorkspaceModel {
+    let mut model = WorkspaceModel::new(
+        vec![spec(
+            "main",
+            Rect::new(0, 0, 1200, 800),
+            Rect::new(0, 0, 1200, 800),
+            10,
+            5,
+        )],
+        0,
+    )
+    .unwrap();
+    let cfg =
+        MotionConfig::from_toml_str(&format!("[layout]\nstyle = \"{style}\"\n{extra_layout}"))
+            .unwrap();
+    model.follow_config(None, &cfg, false);
+    for id in 1..=count {
+        model
+            .open_window(WindowId(id), None, Some(0), Some(1), None)
+            .unwrap();
+    }
+    model
+}
+
+#[test]
+fn niri_toggle_monocle_is_noop_when_not_in_monocle() {
+    let mut model = single_monitor_with_style("niri", "", 2);
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    let before = placements(&model);
+    let before_strips = model.strips();
+
+    model.toggle_monocle();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    assert_eq!(placements(&model), before);
+    assert_eq!(model.strips(), before_strips);
+
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 1).unwrap();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    assert_eq!(placements(&model), before);
+    assert_eq!(model.strips(), before_strips);
+
+    // Manually selecting EqualColumns under Niri still refuses to enter Monocle.
+    model
+        .set_workspace_layout_mode(0, 1, LayoutMode::EqualColumns)
+        .unwrap();
+    model.toggle_monocle();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::EqualColumns)
+    );
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 2).unwrap();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::EqualColumns)
+    );
+}
+
+#[test]
+fn niri_toggle_monocle_exits_existing_monocle_and_cannot_reenter() {
+    // Case 1: Workspace already placed in Monocle via set_workspace_layout_mode under Niri.
+    let mut model = single_monitor_with_style("niri", "", 2);
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    let before = placements(&model);
+    let before_strips = model.strips();
+
+    model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Monocle)
+        .unwrap();
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
+    assert_eq!(monitor_placements(&model, 0).len(), 1);
+    assert!(model.strips().tiles.is_empty());
+
+    let exited = CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 1).unwrap();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    assert_eq!(placements(&model), before);
+    assert_eq!(exited.strips_after, before_strips);
+    assert_eq!(model.strips(), before_strips);
+
+    // Toggling again under Niri must not re-enter Monocle.
+    model.toggle_monocle();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 2).unwrap();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+
+    // Case 2: Workspace entered Monocle under Hyprland (in Scrolling), then config switched to Niri.
+    let hypr = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        style = "hyprland"
+        default_mode = "scrolling"
+        "#,
+    )
+    .unwrap();
+    let niri = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        style = "niri"
+        "#,
+    )
+    .unwrap();
+    let mut switched = single_monitor_with_style("hyprland", "default_mode = \"scrolling\"", 2);
+    let switched_before = placements(&switched);
+    let switched_strips = switched.strips();
+
+    switched.toggle_monocle();
+    assert_eq!(
+        switched.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Monocle)
+    );
+    switched.follow_config(Some(&hypr.layout), &niri, false);
+    assert_eq!(
+        switched.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Monocle),
+        "switching style without changing workspace default preserves active Monocle until exited"
+    );
+    assert!(switched.strips().tiles.is_empty());
+
+    let switched_exit =
+        CommandDispatcher::dispatch(&mut switched, ManagerCommand::ToggleMonocle, 3).unwrap();
+    assert_eq!(
+        switched.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    assert_eq!(placements(&switched), switched_before);
+    assert_eq!(switched_exit.strips_after, switched_strips);
+    assert_eq!(switched.strips(), switched_strips);
+
+    switched.toggle_monocle();
+    assert_eq!(
+        switched.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+}
+
+#[test]
+fn hyprland_toggle_monocle_still_toggles_on_scrolling_workspace() {
+    let mut model = single_monitor_with_style("hyprland", "default_mode = \"scrolling\"", 2);
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    let before = placements(&model);
+    let before_strips = model.strips();
+
+    model.toggle_monocle();
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
+    assert_eq!(monitor_placements(&model, 0).len(), 1);
+
+    model.toggle_monocle();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    assert_eq!(placements(&model), before);
+    assert_eq!(model.strips(), before_strips);
+
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 1).unwrap();
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleMonocle, 2).unwrap();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+}
+
+#[test]
+fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
+    let non_monocle_forward = [
+        LayoutMode::EqualColumns,
+        LayoutMode::Rows,
+        LayoutMode::Grid,
+        LayoutMode::VerticalStack,
+        LayoutMode::HorizontalStack,
+        LayoutMode::RightMainVerticalStack,
+        LayoutMode::BottomMainHorizontalStack,
+        LayoutMode::Dwindle,
+        LayoutMode::Scrolling,
+    ];
+    let non_monocle_reverse = [
+        LayoutMode::Scrolling,
+        LayoutMode::Dwindle,
+        LayoutMode::BottomMainHorizontalStack,
+        LayoutMode::RightMainVerticalStack,
+        LayoutMode::HorizontalStack,
+        LayoutMode::VerticalStack,
+        LayoutMode::Grid,
+        LayoutMode::Rows,
+        LayoutMode::EqualColumns,
+    ];
+    let mut ts = 1;
+
+    // Forward 9-step cycle from Scrolling skips Monocle and visits all 9 non-monocle modes.
+    let mut model = single_monitor_with_style("niri", "", 1);
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    let mut visited_forward = Vec::new();
+    for _ in 0..non_monocle_forward.len() {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleLayout { reverse: false },
+            ts,
+        )
+        .unwrap();
+        ts += 1;
+        let mode = model.workspace_layout_mode(0, 1).unwrap();
+        assert_ne!(mode, LayoutMode::Monocle);
+        visited_forward.push(mode);
+    }
+    assert_eq!(visited_forward, non_monocle_forward);
+
+    // Reverse 9-step cycle from EqualColumns skips Monocle and visits all 9 non-monocle modes.
+    model
+        .set_workspace_layout_mode(0, 1, LayoutMode::EqualColumns)
+        .unwrap();
+    let mut visited_reverse = Vec::new();
+    for _ in 0..non_monocle_reverse.len() {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleLayout { reverse: true },
+            ts,
+        )
+        .unwrap();
+        ts += 1;
+        let mode = model.workspace_layout_mode(0, 1).unwrap();
+        assert_ne!(mode, LayoutMode::Monocle);
+        visited_reverse.push(mode);
+    }
+    assert_eq!(visited_reverse, non_monocle_reverse);
+
+    // Starting from Monocle under Niri: forward lands on EqualColumns, subsequent steps never re-enter Monocle.
+    model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Monocle)
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CycleLayout { reverse: false },
+        ts,
+    )
+    .unwrap();
+    ts += 1;
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::EqualColumns)
+    );
+    for _ in 0..9 {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleLayout { reverse: false },
+            ts,
+        )
+        .unwrap();
+        ts += 1;
+        assert_ne!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
+    }
+
+    // Starting from Monocle under Niri: reverse lands on Scrolling, subsequent steps never re-enter Monocle.
+    model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Monocle)
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CycleLayout { reverse: true },
+        ts,
+    )
+    .unwrap();
+    ts += 1;
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    for _ in 0..9 {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleLayout { reverse: true },
+            ts,
+        )
+        .unwrap();
+        ts += 1;
+        assert_ne!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
+    }
+}
+
+#[test]
+fn hyprland_cycle_layout_includes_monocle() {
+    let mut model = single_monitor_with_style("hyprland", "default_mode = \"scrolling\"", 1);
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CycleLayout { reverse: false },
+        1,
+    )
+    .unwrap();
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
+
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CycleLayout { reverse: false },
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::EqualColumns)
+    );
+
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::CycleLayout { reverse: true }, 3)
+        .unwrap();
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
+}
+
+#[test]
+fn niri_toggle_monocle_fallbacks_resolve_to_scrolling_and_preserve_manual_prior() {
+    // 1. Niri workspace profile set to monocle (pre_monocle = None, default_mode = Monocle)
+    //    falls back to Scrolling (not EqualColumns) and cannot re-enter Monocle.
+    let mut profile_model = WorkspaceModel::new(
+        vec![spec(
+            "main",
+            Rect::new(0, 0, 1200, 800),
+            Rect::new(0, 0, 1200, 800),
+            10,
+            5,
+        )],
+        0,
+    )
+    .unwrap();
+    let profile_cfg = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        style = "niri"
+
+        [[workspaces]]
+        name = "m"
+        monitor = 0
+        workspace = 1
+        mode = "monocle"
+        "#,
+    )
+    .unwrap();
+    profile_model.follow_config(None, &profile_cfg, false);
+    profile_model
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    profile_model
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    assert_eq!(
+        profile_model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Monocle)
+    );
+    CommandDispatcher::dispatch(&mut profile_model, ManagerCommand::ToggleMonocle, 1).unwrap();
+    assert_eq!(
+        profile_model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+    CommandDispatcher::dispatch(&mut profile_model, ManagerCommand::ToggleMonocle, 2).unwrap();
+    assert_eq!(
+        profile_model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+
+    // 2. Niri auto_layout rule selecting Monocle still falls back to Scrolling when exiting,
+    //    both when pre_monocle is None and when pre_monocle restores Default/Automatic provenance
+    //    and refresh_layouts() would otherwise re-apply the Monocle rule.
+    let mut auto_model = WorkspaceModel::new(
+        vec![spec(
+            "main",
+            Rect::new(0, 0, 1200, 800),
+            Rect::new(0, 0, 1200, 800),
+            10,
+            5,
+        )],
+        0,
+    )
+    .unwrap();
+    let auto_cfg = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        style = "niri"
+
+        [[auto_layouts]]
+        workspace = 1
+        min_tiles = 2
+        mode = "monocle"
+        "#,
+    )
+    .unwrap();
+    auto_model.follow_config(None, &auto_cfg, false);
+    for (ts, id) in [(10, 1), (11, 2)] {
+        CommandDispatcher::dispatch(
+            &mut auto_model,
+            ManagerCommand::OpenWindow {
+                window: WindowId(id),
+                handle: None,
+                monitor: Some(0),
+                workspace: Some(1),
+                floating: None,
+            },
+            ts,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        auto_model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Monocle)
+    );
+    CommandDispatcher::dispatch(&mut auto_model, ManagerCommand::ToggleMonocle, 12).unwrap();
+    assert_eq!(
+        auto_model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+
+    // 2b. pre_monocle with Default provenance while an active auto_layout rule selects Monocle
+    //     hits the post-refresh_layouts() fallback guard and lands on Scrolling (not EqualColumns).
+    let mut post_refresh = WorkspaceModel::new(
+        vec![spec(
+            "main",
+            Rect::new(0, 0, 1200, 800),
+            Rect::new(0, 0, 1200, 800),
+            10,
+            5,
+        )],
+        0,
+    )
+    .unwrap();
+    let hypr_cfg = MotionConfig::from_toml_str("[layout]\nstyle = \"hyprland\"").unwrap();
+    post_refresh.follow_config(None, &hypr_cfg, false);
+    for (ts, id) in [(20, 1), (21, 2)] {
+        CommandDispatcher::dispatch(
+            &mut post_refresh,
+            ManagerCommand::OpenWindow {
+                window: WindowId(id),
+                handle: None,
+                monitor: Some(0),
+                workspace: Some(1),
+                floating: None,
+            },
+            ts,
+        )
+        .unwrap();
+    }
+    CommandDispatcher::dispatch(&mut post_refresh, ManagerCommand::ToggleMonocle, 22).unwrap();
+    assert_eq!(
+        post_refresh.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Monocle)
+    );
+    post_refresh.follow_config(Some(&hypr_cfg.layout), &auto_cfg, false);
+    assert_eq!(
+        post_refresh.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Monocle)
+    );
+    CommandDispatcher::dispatch(&mut post_refresh, ManagerCommand::ToggleMonocle, 23).unwrap();
+    assert_eq!(
+        post_refresh.workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling)
+    );
+
+    // 3. Exiting Monocle with a manual non-monocle prior restores that prior layout and stays out.
+    let mut manual_model = single_monitor_with_style("niri", "", 2);
+    manual_model
+        .set_workspace_layout_mode(0, 1, LayoutMode::EqualColumns)
+        .unwrap();
+    manual_model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Monocle)
+        .unwrap();
+    CommandDispatcher::dispatch(&mut manual_model, ManagerCommand::ToggleMonocle, 4).unwrap();
+    assert_eq!(
+        manual_model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::EqualColumns)
+    );
+    CommandDispatcher::dispatch(&mut manual_model, ManagerCommand::ToggleMonocle, 5).unwrap();
+    assert_eq!(
+        manual_model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::EqualColumns)
+    );
+}

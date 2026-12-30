@@ -197,10 +197,19 @@ impl WorkspaceModel {
 
     pub fn toggle_monocle(&mut self) {
         let mon = &mut self.monitors[self.focused_monitor];
+        let is_niri = mon.options.is_niri();
+        let fallback_mode = if is_niri {
+            LayoutMode::Scrolling
+        } else {
+            LayoutMode::EqualColumns
+        };
         let ws_idx = mon.active_workspace;
         let default_mode = mon.default_mode_for(ws_idx);
         let ws = &mut mon.workspaces[ws_idx];
         if ws.mode != LayoutMode::Monocle {
+            if is_niri {
+                return;
+            }
             ws.set_manual(LayoutMode::Monocle);
             return;
         }
@@ -215,7 +224,7 @@ impl WorkspaceModel {
                 _ => (prev_mode, prev_source),
             };
             if mode == LayoutMode::Monocle {
-                ws.set_manual(LayoutMode::EqualColumns);
+                ws.set_manual(fallback_mode);
                 self.settle_strips();
                 return;
             }
@@ -227,17 +236,37 @@ impl WorkspaceModel {
             self.refresh_layouts();
             let ws = &mut self.monitors[self.focused_monitor].workspaces[ws_idx];
             if ws.mode == LayoutMode::Monocle {
-                ws.set_manual(LayoutMode::EqualColumns);
+                ws.set_manual(fallback_mode);
                 self.settle_strips();
             }
         } else {
             let fallback = match default_mode {
-                LayoutMode::Monocle => LayoutMode::EqualColumns,
+                LayoutMode::Monocle => fallback_mode,
                 other => other,
             };
             ws.set_manual(fallback);
             self.settle_strips();
         }
+    }
+
+    pub fn cycle_workspace_layout(
+        &mut self,
+        monitor: usize,
+        workspace: u8,
+        reverse: bool,
+    ) -> Result<(), ModelError> {
+        let mon = self
+            .monitors
+            .get_mut(monitor)
+            .ok_or(LayoutError::InvalidMonitor(monitor))?;
+        let ws_idx = mon.ensure_workspace(workspace)?;
+        let current = mon.workspaces[ws_idx].mode;
+        let mut next = current.cycle(reverse);
+        if mon.options.is_niri() && next == LayoutMode::Monocle {
+            next = next.cycle(reverse);
+        }
+        mon.workspaces[ws_idx].set_manual(next);
+        Ok(())
     }
 
     pub fn cycle_stack(&mut self, reverse: bool) -> Result<(), ModelError> {

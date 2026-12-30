@@ -773,4 +773,33 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn toggle_monocle_hotkey_is_hyprland_only_while_cycle_layout_works_in_both_styles() {
+        let hyprland = "[layout]\nstyle = \"hyprland\"";
+        let niri = "[layout]\nstyle = \"niri\"";
+        assert_eq!(
+            press(hyprland, "Win+Alt+M"),
+            (InputAction::Command(M::ToggleMonocle), false)
+        );
+        assert_eq!(press(niri, "Win+Alt+M"), (InputAction::PassThrough, false));
+        for config in [hyprland, niri] {
+            assert_eq!(
+                press(config, "Win+]"),
+                (
+                    InputAction::Command(M::CycleLayout { reverse: false }),
+                    false
+                ),
+                "{config}"
+            );
+            assert_eq!(
+                press(config, "Win+["),
+                (
+                    InputAction::Command(M::CycleLayout { reverse: true }),
+                    false
+                ),
+                "{config}"
+            );
+        }
+    }
 }
