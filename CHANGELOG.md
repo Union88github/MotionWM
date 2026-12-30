@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.5
+
+New:
+
+- Added **Monocle** layout mode (`layout monocle`, `default_mode = "monocle"`) and per-workspace toggle via **Win + Alt + M** (`toggle-monocle`), keeping bars and outer gaps visible (`smart_gaps = true` removes outer gaps), cycling with **Win + H/J/K/L** or **Win + Alt + [ / ]**, and restoring previous layout proportions, Dwindle splits, stacks, and auto-layout provenance losslessly when toggled off.
+- Configurable percentage and DPI-scaled pixel resize/move steps and size presets (`input.tiled_resize_step`, `input.floating_resize_step`, `input.floating_move_step`, `input.tiled_resize_presets`, `input.floating_resize_presets`), plus live default placeholders in **MotionWM Settings**.
+- Individual border state toggles (`appearance.focused_border_enabled`, `appearance.unfocused_border_enabled`, or `"none"` color values) so focused and unfocused borders can be enabled or disabled independently.
+
+Fixed:
+
+- Switching focus between floating windows now works cleanly via directional focus and `focus --next-floating` / `focus --prev-floating`, including overlapping and co-centered floats, while raising the target window above sibling floats.
+- Hardened `WH_KEYBOARD_LL` modifier and bare-Win tracking across UIPI/elevated-window focus boundaries so swallowed keys and modifiers stay reconciled cleanly.
+
 ## 0.2.4
 
 New:
