@@ -782,10 +782,7 @@ mod tests {
             press(hyprland, "Win+Alt+M"),
             (InputAction::Command(M::ToggleMonocle), false)
         );
-        assert_eq!(
-            press(niri, "Win+Alt+M"),
-            (InputAction::PassThrough, false)
-        );
+        assert_eq!(press(niri, "Win+Alt+M"), (InputAction::PassThrough, false));
         for config in [hyprland, niri] {
             assert_eq!(
                 press(config, "Win+]"),

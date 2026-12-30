@@ -1047,8 +1047,12 @@ fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
     );
     let mut visited_forward = Vec::new();
     for _ in 0..non_monocle_forward.len() {
-        CommandDispatcher::dispatch(&mut model, ManagerCommand::CycleLayout { reverse: false }, ts)
-            .unwrap();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleLayout { reverse: false },
+            ts,
+        )
+        .unwrap();
         ts += 1;
         let mode = model.workspace_layout_mode(0, 1).unwrap();
         assert_ne!(mode, LayoutMode::Monocle);
@@ -1062,8 +1066,12 @@ fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
         .unwrap();
     let mut visited_reverse = Vec::new();
     for _ in 0..non_monocle_reverse.len() {
-        CommandDispatcher::dispatch(&mut model, ManagerCommand::CycleLayout { reverse: true }, ts)
-            .unwrap();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleLayout { reverse: true },
+            ts,
+        )
+        .unwrap();
         ts += 1;
         let mode = model.workspace_layout_mode(0, 1).unwrap();
         assert_ne!(mode, LayoutMode::Monocle);
@@ -1075,16 +1083,24 @@ fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
     model
         .set_workspace_layout_mode(0, 1, LayoutMode::Monocle)
         .unwrap();
-    CommandDispatcher::dispatch(&mut model, ManagerCommand::CycleLayout { reverse: false }, ts)
-        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CycleLayout { reverse: false },
+        ts,
+    )
+    .unwrap();
     ts += 1;
     assert_eq!(
         model.workspace_layout_mode(0, 1),
         Some(LayoutMode::EqualColumns)
     );
     for _ in 0..9 {
-        CommandDispatcher::dispatch(&mut model, ManagerCommand::CycleLayout { reverse: false }, ts)
-            .unwrap();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleLayout { reverse: false },
+            ts,
+        )
+        .unwrap();
         ts += 1;
         assert_ne!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
     }
@@ -1093,16 +1109,24 @@ fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
     model
         .set_workspace_layout_mode(0, 1, LayoutMode::Monocle)
         .unwrap();
-    CommandDispatcher::dispatch(&mut model, ManagerCommand::CycleLayout { reverse: true }, ts)
-        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CycleLayout { reverse: true },
+        ts,
+    )
+    .unwrap();
     ts += 1;
     assert_eq!(
         model.workspace_layout_mode(0, 1),
         Some(LayoutMode::Scrolling)
     );
     for _ in 0..9 {
-        CommandDispatcher::dispatch(&mut model, ManagerCommand::CycleLayout { reverse: true }, ts)
-            .unwrap();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleLayout { reverse: true },
+            ts,
+        )
+        .unwrap();
         ts += 1;
         assert_ne!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
     }
@@ -1116,12 +1140,20 @@ fn hyprland_cycle_layout_includes_monocle() {
         Some(LayoutMode::Scrolling)
     );
 
-    CommandDispatcher::dispatch(&mut model, ManagerCommand::CycleLayout { reverse: false }, 1)
-        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CycleLayout { reverse: false },
+        1,
+    )
+    .unwrap();
     assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
 
-    CommandDispatcher::dispatch(&mut model, ManagerCommand::CycleLayout { reverse: false }, 2)
-        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CycleLayout { reverse: false },
+        2,
+    )
+    .unwrap();
     assert_eq!(
         model.workspace_layout_mode(0, 1),
         Some(LayoutMode::EqualColumns)
