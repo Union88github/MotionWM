@@ -1393,6 +1393,7 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         })),
         ["column", "--fill"] => Some(Direct(M::Column(ColumnChange::Fill))),
         ["column", "--center"] => Some(Direct(M::Column(ColumnChange::Center))),
+        ["column", "--tabbed"] => Some(Direct(M::Column(ColumnChange::ToggleTabbed))),
         ["column", "--width", "next"] => Some(Direct(M::Column(ColumnChange::NextWidth))),
         ["column", "--width", "previous"] => Some(Direct(M::Column(ColumnChange::PreviousWidth))),
         ["column", "--width", raw] => {
@@ -1677,6 +1678,12 @@ mod tests {
                 axis: ResizeAxis::Width,
                 delta_percent: 5,
             })
+        );
+        assert_eq!(
+            parse_compat_command(&["column", "--tabbed"]),
+            Some(CompatCommand::Direct(
+                crate::commands::ManagerCommand::Column(ColumnChange::ToggleTabbed)
+            ))
         );
         for bad in [
             "0px", "-0px", "10.5px", "10001px", "px", "+px", "-px", "€", "1€", "3％",

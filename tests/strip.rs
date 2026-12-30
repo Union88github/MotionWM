@@ -313,6 +313,451 @@ fn in_niri_stacking_up_groups_a_column_as_tabs() {
 }
 
 #[test]
+fn toggle_tabbed_folds_and_expands_a_column_while_keeping_width_and_order() {
+    // Plain multi-window column surrounded by neighbors: [1, (2, 3, 4), 5].
+    let mut desk = Desk::niri(5);
+    desk.focus(3);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.focus(4);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.focus(3);
+    desk.change(ColumnChange::Width(70));
+    let before_at = desk.at(3);
+    assert_eq!(desk.order(0), [1, 2, 3, 4, 5]);
+
+    // Fold the whole column into one tabbed stack with focused window (3) at stack[0].
+    desk.change(ColumnChange::ToggleTabbed);
+    let members = desk
+        .model
+        .stack_members(WindowId(3))
+        .expect("column should now be tabbed");
+    assert_eq!(members[0], WindowId(3));
+    let mut sorted = members.to_vec();
+    sorted.sort_by_key(|w| w.0);
+    assert_eq!(sorted, [WindowId(2), WindowId(3), WindowId(4)]);
+    assert_eq!(desk.focused(), 3);
+    assert_eq!(desk.at(3), before_at);
+    assert_eq!(desk.rect(3).height, 800);
+    assert_eq!(desk.order(0), [1, 3, 5]);
+
+    // Switching to Dwindle afterwards keeps every visible tile valid.
+    desk.run(ManagerCommand::Layout(Some(LayoutMode::Dwindle)));
+    assert_eq!(desk.seen(), [1, 3, 5]);
+    for placement in desk.visible() {
+        assert!(placement.rect.width > 0 && placement.rect.height > 0);
+        assert_eq!(intersect_rect(placement.rect, wide()), Some(placement.rect));
+    }
+    desk.run(ManagerCommand::Layout(Some(LayoutMode::Scrolling)));
+    assert_eq!(desk.at(3), before_at);
+
+    // Expanding turns all stack members back into separate vertical tiles in the same column.
+    desk.change(ColumnChange::ToggleTabbed);
+    for id in [2, 3, 4] {
+        assert_eq!(desk.model.stack_members(WindowId(id)), None);
+        assert_eq!(desk.at(id), before_at);
+    }
+    assert_eq!(desk.focused(), 3);
+    let order = desk.order(0);
+    assert_eq!(order.len(), 5);
+    assert_eq!((order[0], order[4]), (1, 5));
+    let ys: Vec<_> = order[1..4].iter().map(|&id| desk.rect(id).y).collect();
+    assert!(
+        ys.windows(2).all(|w| w[0] < w[1]),
+        "tiles must stack vertically: {ys:?}"
+    );
+    let total_height: i32 = order[1..4].iter().map(|&id| desk.rect(id).height).sum();
+    assert_eq!(total_height + 20, 800);
+
+    // Toggling again re-tabs cleanly with focused window (3) at stack[0].
+    desk.change(ColumnChange::ToggleTabbed);
+    let retabbed = desk
+        .model
+        .stack_members(WindowId(3))
+        .expect("column should be re-tabbed");
+    assert_eq!(retabbed[0], WindowId(3));
+    let mut sorted = retabbed.to_vec();
+    sorted.sort_by_key(|w| w.0);
+    assert_eq!(sorted, [WindowId(2), WindowId(3), WindowId(4)]);
+    assert_eq!(desk.at(3), before_at);
+    assert_eq!(desk.order(0), [1, 3, 5]);
+}
+
+#[test]
+fn toggle_tabbed_folds_an_existing_sub_stack_inside_a_column() {
+    let mut desk = Desk::niri(5);
+    desk.focus(3);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.focus(4);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.focus(3);
+    desk.change(ColumnChange::Width(65));
+    let before_at = desk.at(3);
+
+    // Form a sub-stack [3, 2] above unstacked tile 4 in the same column.
+    desk.run(ManagerCommand::Stack(Up));
+    assert_eq!(
+        desk.model.stack_members(WindowId(3)),
+        Some([WindowId(3), WindowId(2)].as_slice())
+    );
+    assert_eq!(desk.model.stack_members(WindowId(4)), None);
+
+    // Focus 4 and toggle tabbed: folds [3, 2] and 4 into one tabbed stack with 4 at stack[0].
+    desk.focus(4);
+    desk.change(ColumnChange::ToggleTabbed);
+    let members = desk
+        .model
+        .stack_members(WindowId(4))
+        .expect("whole column should fold into one stack");
+    assert_eq!(members[0], WindowId(4));
+    let mut sorted = members.to_vec();
+    sorted.sort_by_key(|w| w.0);
+    assert_eq!(sorted, [WindowId(2), WindowId(3), WindowId(4)]);
+    assert_eq!(desk.at(4), before_at);
+    assert_eq!(desk.rect(4).height, 800);
+    assert_eq!(desk.order(0), [1, 4, 5]);
+}
+
+#[test]
+fn toggle_tabbed_works_on_hyprland_and_portrait_and_is_noop_otherwise() {
+    // Hyprland scrolling workspace.
+    let mut hypr = Desk::new(HYPRLAND, &[wide()]);
+    hypr.open(1..=3);
+    hypr.focus(2);
+    hypr.run(ManagerCommand::Stack(Left));
+    hypr.change(ColumnChange::ToggleTabbed);
+    assert_eq!(
+        hypr.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1)].as_slice())
+    );
+    hypr.change(ColumnChange::ToggleTabbed);
+    assert_eq!(hypr.model.stack_members(WindowId(2)), None);
+    assert_eq!(hypr.focused(), 2);
+
+    // Portrait display (scrolling_direction = "down").
+    let portrait_cfg = NIRI.replace("\"niri\"", "\"niri\"\nscrolling_direction = \"down\"");
+    let mut portrait = Desk::new(&portrait_cfg, &[Rect::new(0, 0, 820, 1020)]);
+    portrait.open(1..=3);
+    portrait.focus(2);
+    portrait.run(ManagerCommand::Stack(Down));
+    let row_before = (portrait.rect(2).y, portrait.rect(2).height);
+    portrait.change(ColumnChange::ToggleTabbed);
+    let members = portrait
+        .model
+        .stack_members(WindowId(2))
+        .expect("portrait row should become tabbed");
+    assert_eq!(members[0], WindowId(2));
+    assert_eq!(members.len(), 2);
+    assert_eq!((portrait.rect(2).y, portrait.rect(2).height), row_before);
+    assert_eq!(portrait.rect(2).width, 800);
+    portrait.change(ColumnChange::ToggleTabbed);
+    assert_eq!(portrait.model.stack_members(WindowId(2)), None);
+    assert_eq!(portrait.rect(2).width, 395);
+    assert_eq!(portrait.rect(3).width, 395);
+    assert_eq!((portrait.rect(2).y, portrait.rect(2).height), row_before);
+
+    // Single unstacked column is a no-op.
+    let mut single = Desk::niri(2);
+    let before = single.model.strips();
+    single.change(ColumnChange::ToggleTabbed);
+    assert_eq!(single.model.strips(), before);
+    assert_eq!(single.model.stack_members(WindowId(2)), None);
+
+    // Non-scrolling layout (EqualColumns) is a no-op.
+    let mut equal = Desk::new(TILES, &[wide()]);
+    equal.run(ManagerCommand::Layout(Some(LayoutMode::EqualColumns)));
+    equal.open(1..=2);
+    let before_visible = equal.visible();
+    equal.change(ColumnChange::ToggleTabbed);
+    assert_eq!(equal.visible(), before_visible);
+    assert_eq!(equal.model.stack_members(WindowId(2)), None);
+
+    // Active fullscreen is a no-op (both before and after tabbing).
+    let mut fs = Desk::niri(2);
+    fs.run(ManagerCommand::Stack(Left));
+    fs.run(ManagerCommand::ToggleFullscreen);
+    fs.change(ColumnChange::ToggleTabbed);
+    assert_eq!(fs.model.stack_members(WindowId(2)), None);
+    fs.run(ManagerCommand::ToggleFullscreen);
+    fs.change(ColumnChange::ToggleTabbed);
+    assert!(fs.model.stack_members(WindowId(2)).is_some());
+    fs.run(ManagerCommand::ToggleFullscreen);
+    fs.change(ColumnChange::ToggleTabbed);
+    assert!(fs.model.stack_members(WindowId(2)).is_some());
+}
+
+#[test]
+fn join_or_part_pulls_into_and_expels_from_tabbed_columns() {
+    // Horizontal strip: pull right neighbor left into pure tabbed column [[2, 1], 3, 4].
+    let mut desk = Desk::niri(4);
+    desk.focus(2);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.change(ColumnChange::Width(60));
+    desk.change(ColumnChange::ToggleTabbed);
+    let stack_width = desk.at(2).1;
+    assert_eq!(desk.order(0), [2, 3, 4]);
+
+    desk.focus(3);
+    desk.run(ManagerCommand::Stack(Left));
+    assert_eq!(
+        desk.model.stack_members(WindowId(3)),
+        Some([WindowId(3), WindowId(2), WindowId(1)].as_slice())
+    );
+    assert_eq!(desk.focused(), 3);
+    assert_eq!(desk.order(0), [3, 4]);
+    assert_eq!(desk.at(3).1, stack_width);
+
+    // Expel left from the 3-tab stack -> [3, [2, 1], 4].
+    desk.run(ManagerCommand::Stack(Left));
+    assert_eq!(desk.focused(), 3);
+    assert_eq!(desk.model.stack_members(WindowId(3)), None);
+    assert_eq!(
+        desk.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1)].as_slice())
+    );
+    assert_eq!(desk.order(0), [3, 2, 4]);
+
+    // Pull left neighbor (3) right back into the pure tabbed column [2, 1].
+    desk.run(ManagerCommand::Stack(Right));
+    assert_eq!(
+        desk.model.stack_members(WindowId(3)),
+        Some([WindowId(3), WindowId(2), WindowId(1)].as_slice())
+    );
+    assert_eq!(desk.order(0), [3, 4]);
+    assert_eq!(desk.at(3).1, stack_width);
+
+    // Expel right from the 3-tab stack -> [[2, 1], 3, 4].
+    desk.run(ManagerCommand::Stack(Right));
+    assert_eq!(desk.focused(), 3);
+    assert_eq!(desk.model.stack_members(WindowId(3)), None);
+    assert_eq!(
+        desk.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1)].as_slice())
+    );
+    assert_eq!(desk.order(0), [2, 3, 4]);
+
+    // Unstack detaches the focused tab into its own column and keeps focus on it.
+    desk.focus(2);
+    desk.run(ManagerCommand::Unstack);
+    assert_eq!(desk.focused(), 2);
+    assert_eq!(desk.model.stack_members(WindowId(2)), None);
+    assert_eq!(desk.model.stack_members(WindowId(1)), None);
+    assert_eq!(desk.order(0).len(), 4);
+    assert_ne!(desk.rect(2).x, desk.rect(1).x);
+
+    // Portrait strip: Up/Down pulls into and expels from a pure tabbed row.
+    let portrait_cfg = NIRI.replace("\"niri\"", "\"niri\"\nscrolling_direction = \"down\"");
+    let mut portrait = Desk::new(&portrait_cfg, &[Rect::new(0, 0, 820, 1020)]);
+    portrait.open(1..=4);
+    portrait.focus(2);
+    portrait.run(ManagerCommand::Stack(Up));
+    portrait.change(ColumnChange::Width(60));
+    portrait.change(ColumnChange::ToggleTabbed);
+    let row_height = portrait.rect(2).height;
+    assert_eq!(portrait.order(0), [2, 3, 4]);
+
+    portrait.focus(3);
+    portrait.run(ManagerCommand::Stack(Up));
+    assert_eq!(
+        portrait.model.stack_members(WindowId(3)),
+        Some([WindowId(3), WindowId(2), WindowId(1)].as_slice())
+    );
+    assert_eq!(portrait.focused(), 3);
+    assert_eq!(portrait.order(0), [3, 4]);
+    assert_eq!(portrait.rect(3).height, row_height);
+
+    // Expel down from tabbed row -> [[2, 1], 3, 4].
+    portrait.run(ManagerCommand::Stack(Down));
+    assert_eq!(portrait.focused(), 3);
+    assert_eq!(portrait.model.stack_members(WindowId(3)), None);
+    assert_eq!(
+        portrait.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1)].as_slice())
+    );
+    assert_eq!(portrait.order(0), [2, 3, 4]);
+
+    // Expel up from remaining 2-tab row -> [2, 1, 3, 4].
+    portrait.focus(2);
+    portrait.run(ManagerCommand::Stack(Up));
+    assert_eq!(portrait.focused(), 2);
+    assert_eq!(portrait.model.stack_members(WindowId(2)), None);
+    assert_eq!(portrait.model.stack_members(WindowId(1)), None);
+    assert_eq!(portrait.order(0), [2, 1, 3, 4]);
+}
+
+#[test]
+fn cycling_tabs_preserves_centering_anchor_and_history() {
+    // 1. Centered tabbed column stays centered when cycling forward and backward.
+    let mut desk = Desk::niri(4);
+    desk.focus(3);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.change(ColumnChange::ToggleTabbed);
+    desk.change(ColumnChange::Center);
+    let centered_at = desk.at(3);
+    assert_eq!(centered_at, (10 + (1000 - 495) / 2, 495));
+
+    desk.run(ManagerCommand::CycleStack { reverse: false });
+    assert_eq!(desk.focused(), 2);
+    assert_eq!(desk.at(2), centered_at);
+
+    desk.run(ManagerCommand::CycleStack { reverse: true });
+    assert_eq!(desk.focused(), 3);
+    assert_eq!(desk.at(3), centered_at);
+
+    // 2. Closing an earlier offscreen column after cycling tabs keeps the column anchored.
+    let mut desk = Desk::niri(6);
+    desk.focus(5);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.change(ColumnChange::ToggleTabbed);
+    desk.focus(6);
+    desk.focus(5);
+    assert_eq!([desk.at(5), desk.at(6)], [(10, 495), (515, 495)]);
+
+    desk.run(ManagerCommand::CycleStack { reverse: false });
+    assert_eq!(desk.focused(), 4);
+    desk.close(2);
+    assert_eq!([desk.at(4), desk.at(6)], [(10, 495), (515, 495)]);
+
+    // Also stays anchored when focus has moved to the neighboring column.
+    assert_eq!(desk.step(Right), 6);
+    desk.close(1);
+    assert_eq!([desk.at(4), desk.at(6)], [(10, 495), (515, 495)]);
+
+    // 3. Leaving a tabbed column and stepping back remembers the active tab.
+    assert_eq!(desk.step(Left), 4);
+    desk.run(ManagerCommand::CycleStack { reverse: false });
+    assert_eq!(desk.focused(), 5);
+    assert_eq!(desk.step(Right), 6);
+    assert_eq!(desk.step(Left), 5);
+    assert_eq!(desk.step(Left), 3);
+    assert_eq!(desk.step(Right), 5);
+
+    // 4. Selecting an inactive stack member via FocusWindow preserves centering too.
+    desk.change(ColumnChange::Center);
+    let centered_x = desk.at(5);
+    desk.focus(4);
+    assert_eq!(desk.focused(), 4);
+    assert_eq!(desk.at(4), centered_x);
+}
+
+#[test]
+fn pulling_left_into_tabbed_column_keeps_viewport_anchored_and_handles_edge_cases() {
+    // 1. On a >=5-column strip, pulling an unstacked window left into a pure tabbed column
+    //    must keep the viewport anchored on the target column (matching normal join), rather
+    //    than shifting left by one column width due to duplicate view.order entries.
+    let mut desk = Desk::niri(6);
+    // Columns: [1] [2] [3,4 tabbed] [5] [6]
+    desk.focus(4);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.change(ColumnChange::ToggleTabbed);
+    desk.focus(5);
+    let target_before = desk.at(4);
+    assert_eq!(target_before, (10, 495));
+    assert_eq!(desk.at(5), (515, 495));
+
+    desk.run(ManagerCommand::Stack(Left));
+    assert_eq!(desk.focused(), 5);
+    assert_eq!(
+        desk.model.stack_members(WindowId(5)),
+        Some([WindowId(5), WindowId(4), WindowId(3)].as_slice())
+    );
+    assert_eq!(desk.at(5), target_before);
+    assert_eq!(desk.at(6), (515, 495));
+
+    // 2. Pulling into a tabbed column when only 2 slots remain on the strip (dwindle 2 -> 1 leaf).
+    let mut two = Desk::niri(3);
+    two.focus(2);
+    two.run(ManagerCommand::Stack(Left));
+    two.change(ColumnChange::ToggleTabbed);
+    two.focus(3);
+    two.run(ManagerCommand::Stack(Left));
+    assert_eq!(two.focused(), 3);
+    assert_eq!(
+        two.model.stack_members(WindowId(3)),
+        Some([WindowId(3), WindowId(2), WindowId(1)].as_slice())
+    );
+    two.model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Dwindle)
+        .unwrap();
+    let dwindle_tiles = two.visible();
+    assert_eq!(dwindle_tiles.len(), 1);
+    assert_eq!(dwindle_tiles[0].window, WindowId(3));
+    assert_eq!(dwindle_tiles[0].rect, Rect::new(10, 10, 1000, 800));
+    two.model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+
+    // Expelling from the sole tabbed column splits back into two columns and keeps centering.
+    two.change(ColumnChange::Center);
+    let centered_at = two.at(3);
+    assert_eq!(centered_at, (10 + (1000 - 495) / 2, 495));
+    two.run(ManagerCommand::Stack(Right));
+    assert_eq!(two.focused(), 3);
+    assert_eq!(two.at(3), centered_at);
+    assert_eq!(two.model.stack_members(WindowId(3)), None);
+    assert_eq!(
+        two.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1)].as_slice())
+    );
+    assert_eq!(two.order(0), [2, 3]);
+
+    // Pulling a manually centered window into a tabbed column preserves its centering.
+    let mut centered_pull = Desk::niri(6);
+    centered_pull.focus(4);
+    centered_pull.run(ManagerCommand::Stack(Left));
+    centered_pull.change(ColumnChange::ToggleTabbed);
+    centered_pull.focus(5);
+    centered_pull.change(ColumnChange::Center);
+    let centered_x = centered_pull.at(5);
+    assert_eq!(centered_x, (10 + (1000 - 495) / 2, 495));
+    centered_pull.run(ManagerCommand::Stack(Left));
+    assert_eq!(centered_pull.focused(), 5);
+    assert_eq!(centered_pull.at(5), centered_x);
+
+    // Expelling a manually centered active tab keeps the expelled window centered.
+    let mut centered_expel = Desk::niri(6);
+    centered_expel.focus(4);
+    centered_expel.run(ManagerCommand::Stack(Left));
+    centered_expel.change(ColumnChange::ToggleTabbed);
+    centered_expel.change(ColumnChange::Center);
+    let centered_x = centered_expel.at(4);
+    assert_eq!(centered_x, (10 + (1000 - 495) / 2, 495));
+    centered_expel.run(ManagerCommand::Stack(Right));
+    assert_eq!(centered_expel.focused(), 4);
+    assert_eq!(centered_expel.at(4), centered_x);
+
+    // 3. ToggleTabbed with a floating window focused is a no-op; folding a sub-stack while
+    //    focused on the sub-stack leader merges all members cleanly.
+    let mut mixed = Desk::niri(3);
+    mixed.focus(2);
+    mixed.run(ManagerCommand::Stack(Left));
+    mixed.focus(3);
+    mixed.run(ManagerCommand::Stack(Left));
+    // Column 0 has vertical tiles [1, 2, 3]. Tab 2 up onto 1 -> column has [tabbed(2, 1), 3].
+    mixed.focus(2);
+    mixed.run(ManagerCommand::Stack(Up));
+    assert_eq!(
+        mixed.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1)].as_slice())
+    );
+    // Open a 4th window, float it, and verify ToggleTabbed while floating is a no-op.
+    mixed.open([4]);
+    mixed.run(ManagerCommand::ToggleFloating);
+    mixed.change(ColumnChange::ToggleTabbed);
+    assert_eq!(
+        mixed.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1)].as_slice())
+    );
+    mixed.close(4);
+    // Focus sub-stack leader (2) and fold the entire column [tabbed(2, 1), 3] into one stack.
+    mixed.focus(2);
+    mixed.change(ColumnChange::ToggleTabbed);
+    assert_eq!(
+        mixed.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1), WindowId(3)].as_slice())
+    );
+}
+
+#[test]
 fn a_column_moves_as_a_whole() {
     let mut desk = Desk::niri(4);
     desk.focus(3);
@@ -1569,11 +2014,12 @@ fn whatever_happens_a_strip_stays_in_order() {
                     window,
                     size: (dice.roll(900) as i32, dice.roll(700) as i32),
                 },
-                (13, _) => ManagerCommand::Column(match dice.roll(5) {
+                (13, _) => ManagerCommand::Column(match dice.roll(6) {
                     0 => ColumnChange::NextWidth,
                     1 => ColumnChange::PreviousWidth,
                     2 => ColumnChange::Fill,
                     3 => ColumnChange::Center,
+                    4 => ColumnChange::ToggleTabbed,
                     _ => ColumnChange::Width(10 + dice.roll(91) as u8),
                 }),
                 (14, _) => ManagerCommand::ScrollStrip {

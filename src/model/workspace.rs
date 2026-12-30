@@ -56,6 +56,22 @@ impl AuthoritativeMonitor {
     }
 }
 
+pub(super) fn replace_dedup(ids: &mut Vec<WindowId>, old: WindowId, new: WindowId) {
+    let mut seen = false;
+    ids.retain_mut(|id| {
+        if *id == old {
+            *id = new;
+        }
+        if *id == new {
+            let keep = !seen;
+            seen = true;
+            keep
+        } else {
+            true
+        }
+    });
+}
+
 impl AuthoritativeWorkspace {
     pub(super) fn set_manual(&mut self, mode: LayoutMode) {
         if mode == LayoutMode::Monocle {
@@ -81,7 +97,7 @@ impl AuthoritativeWorkspace {
 
     // Only the first member owns a slot. Keep both layout representations in sync
     // without rebuilding the split tree or changing the weight of the slot.
-    fn replace_slot(&mut self, old: WindowId, new: WindowId) {
+    pub(super) fn replace_slot(&mut self, old: WindowId, new: WindowId) {
         let slot = self
             .equal_tiles
             .iter_mut()
@@ -89,19 +105,9 @@ impl AuthoritativeWorkspace {
             .expect("stack has a slot");
         slot.id = new;
         self.dwindle.replace_leaf(old, new);
-        let mut seen = false;
-        self.recent_focus.retain_mut(|id| {
-            if *id == old {
-                *id = new;
-            }
-            if *id == new {
-                let keep = !seen;
-                seen = true;
-                keep
-            } else {
-                true
-            }
-        });
+        self.view.replace(old, new);
+        replace_dedup(&mut self.recent_focus, old, new);
+        replace_dedup(&mut self.history, old, new);
         if self.focused_window == Some(old) {
             self.set_focus(Some(new));
         }
@@ -303,7 +309,7 @@ impl WorkspaceModel {
             if ws.detach_member(id) {
                 ws.insert_tiled(id, mon.usable_rect, mon.inner_gap_px)?;
             } else if ws.scrolls() && ws.has_company() {
-                ws.join_or_part(true);
+                ws.join_or_part(true, mon.usable_rect, mon.inner_gap_px);
             }
         }
         Ok(())

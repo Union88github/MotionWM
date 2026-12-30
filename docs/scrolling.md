@@ -24,6 +24,10 @@ Then every workspace scrolls, and workspaces work [another way](#workspaces). Th
 | Win + Shift + Up, Down | Move the window within its column |
 | Win + mouse wheel | Go along the strip |
 | Win + Alt + Left, Right | Put the window into the next column, or take it out of a column that it shares |
+| Win + Alt + Up, Down | Group two adjacent windows in the same column into tabs |
+| Win + Alt + T | Toggle the focused column between vertical tiles and a tabbed stack (`column --tabbed`) |
+| Win + Alt + [, ] | Switch to the previous or next tab in a tabbed column |
+| Win + Alt + U | Detach the active tab from a tabbed column |
 | Win + Alt + W | Give the column the next width, and with Shift the one before |
 | Win + Alt + F | Let the column take the whole display, and back |
 | Win + Alt + C | Put the column in the middle |
@@ -37,6 +41,14 @@ These are the shortcuts of the style of Niri. In a single scrolling workspace of
 On a portrait display, the strip goes down. Its columns are rows there, so up and down follow the strip, and left and right stay within a row.
 
 The mouse works too. Hold **Left Win** and drag a window to another place on the strip, or drag the line between two columns. A click on a window that is only partly on the display brings it in once you release the button.
+
+## Tabbed columns
+
+Combine windows into a column with **Win + Alt + Left / Right**, then press **Win + Alt + T** (`column --tabbed`) to toggle the column between vertical tiles and a tabbed stack (or press **Win + Alt + Up / Down** to tab two adjacent tiles inside a column).
+
+Switch tabs with **Win + Alt + [ / ]** or click the tab bar. Press **Win + Alt + Left / Right** on a tabbed column to expel the active tab into its own column (or pull an unstacked neighbor directly into a tabbed column), and **Win + Alt + U** to detach the active tab.
+
+On a portrait display, the axis swaps so **Left / Right** stay within a row, while **Win + Alt + T** works in either orientation.
 
 ## Widths
 
@@ -81,7 +93,7 @@ Use these in `[bindings]`, or send them from a bar. See [Workspace controls](wor
 | Command | Effect |
 | --- | --- |
 | `column --width next`, `column --width previous`, `column --width 40%` | Change the width of the focused column |
-| `column --fill`, `column --center` | Let it take the whole display, or put it in the middle |
+| `column --fill`, `column --center`, `column --tabbed` | Let it take the whole display, put it in the middle, or toggle it between vertical tiles and a tabbed stack |
 | `resize --width 5`, `resize --height -5`, `resize --height step` | Resize the focused column or window in percentage points or by `resize_step_percent` |
 | `focus --next-workspace`, `focus --prev-workspace` | Go to the next or the previous workspace |
 | `move --next-workspace`, `move --prev-workspace` | Take the focused window there |

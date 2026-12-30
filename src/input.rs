@@ -892,6 +892,7 @@ impl HotkeyRouter {
                 vk::KEY_W => Some(ColumnChange::NextWidth),
                 vk::KEY_F if !shift => Some(ColumnChange::Fill),
                 vk::KEY_C if !shift => Some(ColumnChange::Center),
+                vk::KEY_T if !shift => Some(ColumnChange::ToggleTabbed),
                 _ => None,
             };
             if let Some(change) = column {

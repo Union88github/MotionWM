@@ -29,15 +29,16 @@ hyprland | Win+Alt+S | layout scrolling | Scrolling columns
 hyprland | Win+Alt+M | toggle-monocle | Monocle mode, and back
 hyprland | Win+Alt+Left | stack --direction left | Group with the window on the left
 hyprland | Win+Alt+Right | stack --direction right | Group with the window on the right
-hyprland | Win+Alt+Up | stack --direction up | Group with the window above
-hyprland | Win+Alt+Down | stack --direction down | Group with the window below
-hyprland | Win+Alt+] | cycle-stack next | Next window of the group
-hyprland | Win+Alt+[ | cycle-stack previous | Previous window of the group
-hyprland | Win+Alt+U | unstack | Out of the group
+both | Win+Alt+Up | stack --direction up | Group with the window above
+both | Win+Alt+Down | stack --direction down | Group with the window below
+both | Win+Alt+] | cycle-stack next | Next window of the group
+both | Win+Alt+[ | cycle-stack previous | Previous window of the group
+both | Win+Alt+U | unstack | Out of the group
 both | Win+Alt+W | column --width next | Wider column, one step
 both | Win+Alt+Shift+W | column --width previous | Narrower column, one step
 both | Win+Alt+F | column --fill | Column over the whole display, and back
 both | Win+Alt+C | column --center | Column in the middle
+both | Win+Alt+T | column --tabbed | Tab or split the focused column
 both | Win+PageDown | focus --next-workspace | Next workspace
 both | Win+PageUp | focus --prev-workspace | Previous workspace
 both | Win+Shift+PageDown | move --next-workspace | Take the window to the next workspace
