@@ -853,8 +853,11 @@ impl WorkspaceModel {
                     _ => None,
                 };
                 if let Some(other) = swap_with {
-                    ws.equal_tiles.swap(idx, other);
-                    ws.dwindle.reorder(ws.equal_tiles.iter().map(|t| t.id));
+                    let a = ws.equal_tiles[idx].id;
+                    let b = ws.equal_tiles[other].id;
+                    ws.equal_tiles[idx].id = b;
+                    ws.equal_tiles[other].id = a;
+                    let _ = ws.dwindle.swap(a, b);
                     return Ok(());
                 }
             }

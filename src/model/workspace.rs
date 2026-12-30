@@ -209,13 +209,27 @@ impl WorkspaceModel {
             .take()
             .filter(|(m, _)| *m != LayoutMode::Monocle)
         {
-            ws.mode = prev_mode;
-            ws.layout_source = prev_source;
             ws.pre_monocle = None;
-            if prev_mode != LayoutMode::Dwindle {
+            let (mode, source) = match prev_source {
+                LayoutSource::Default => (default_mode, prev_source),
+                _ => (prev_mode, prev_source),
+            };
+            if mode == LayoutMode::Monocle {
+                ws.set_manual(LayoutMode::EqualColumns);
+                self.settle_strips();
+                return;
+            }
+            ws.mode = mode;
+            ws.layout_source = source;
+            if mode != LayoutMode::Dwindle {
                 ws.preselect = None;
             }
             self.refresh_layouts();
+            let ws = &mut self.monitors[self.focused_monitor].workspaces[ws_idx];
+            if ws.mode == LayoutMode::Monocle {
+                ws.set_manual(LayoutMode::EqualColumns);
+                self.settle_strips();
+            }
         } else {
             let fallback = match default_mode {
                 LayoutMode::Monocle => LayoutMode::EqualColumns,

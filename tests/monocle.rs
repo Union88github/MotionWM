@@ -693,3 +693,136 @@ fn monocle_config_compat_and_hotkey() {
     key(vk::LALT, false);
     key(vk::LWIN, false);
 }
+
+#[test]
+fn monocle_swap_preserves_slot_metadata_and_dwindle_unaffected_leaves() {
+    // 1. Preserve EqualTile metadata (weight & scrolling column `below` flags) when swapping in Monocle.
+    let mut strip_model = WorkspaceModel::new(
+        vec![spec(
+            "main",
+            Rect::new(0, 0, 1200, 800),
+            Rect::new(0, 0, 1200, 800),
+            10,
+            5,
+        )],
+        0,
+    )
+    .unwrap();
+    strip_model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+    for id in 1..=3 {
+        strip_model
+            .open_window(WindowId(id), None, Some(0), Some(1), None)
+            .unwrap();
+    }
+    // Join window 2 into window 1's column -> two columns: [1, 2] and [3].
+    strip_model.focus_window(WindowId(2)).unwrap();
+    strip_model.stack(Direction::Left).unwrap();
+    let before_strip = placements(&strip_model);
+    assert_eq!(before_strip.len(), 3);
+    assert_eq!(
+        tile(&strip_model, 1).x,
+        tile(&strip_model, 2).x,
+        "1 and 2 share column 0 before monocle"
+    );
+
+    strip_model.toggle_monocle();
+    strip_model.focus_window(WindowId(1)).unwrap();
+    strip_model.swap_direction(Direction::Right).unwrap();
+    strip_model.toggle_monocle();
+
+    // After swapping 1 and 2 in Monocle, column 0 must still contain both [2, 1] stacked vertically,
+    // and column 1 must still contain [3] at full height.
+    assert_eq!(tile(&strip_model, 2), before_strip[0].rect);
+    assert_eq!(tile(&strip_model, 1), before_strip[1].rect);
+    assert_eq!(tile(&strip_model, 3), before_strip[2].rect);
+
+    // 2. Preserve unaffected Dwindle leaves after a directed (preselect) insertion.
+    let mut dwindle_model = WorkspaceModel::new(
+        vec![spec(
+            "main",
+            Rect::new(0, 0, 1200, 800),
+            Rect::new(0, 0, 1200, 800),
+            10,
+            5,
+        )],
+        0,
+    )
+    .unwrap();
+    dwindle_model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Dwindle)
+        .unwrap();
+    dwindle_model
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    dwindle_model
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    dwindle_model.focus_window(WindowId(1)).unwrap();
+    dwindle_model.preselect(Some(Direction::Left));
+    dwindle_model
+        .open_window(WindowId(3), None, Some(0), Some(1), None)
+        .unwrap();
+    let r1 = tile(&dwindle_model, 1);
+    let r2 = tile(&dwindle_model, 2);
+    let r3 = tile(&dwindle_model, 3);
+
+    dwindle_model.toggle_monocle();
+    dwindle_model.focus_window(WindowId(2)).unwrap();
+    dwindle_model.swap_direction(Direction::Left).unwrap();
+    dwindle_model.toggle_monocle();
+
+    // Window 1 did not participate in the swap and must keep its exact rect; 2 and 3 traded rects.
+    assert_eq!(tile(&dwindle_model, 1), r1);
+    assert_eq!(tile(&dwindle_model, 2), r3);
+    assert_eq!(tile(&dwindle_model, 3), r2);
+}
+
+#[test]
+fn toggle_monocle_off_picks_up_updated_profile_default() {
+    let mut model = WorkspaceModel::new(
+        vec![spec(
+            "main",
+            Rect::new(0, 0, 1200, 800),
+            Rect::new(0, 0, 1200, 800),
+            10,
+            5,
+        )],
+        0,
+    )
+    .unwrap();
+    let initial = MotionConfig::from_toml_str(
+        r#"
+        [[workspaces]]
+        name = "work"
+        monitor = 0
+        workspace = 1
+        mode = "rows"
+        "#,
+    )
+    .unwrap();
+    model.follow_config(None, &initial, false);
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Rows));
+
+    model.toggle_monocle();
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
+
+    // Reload with the workspace profile's default changed to grid while Monocle is active.
+    let updated = MotionConfig::from_toml_str(
+        r#"
+        [[workspaces]]
+        name = "work"
+        monitor = 0
+        workspace = 1
+        mode = "grid"
+        "#,
+    )
+    .unwrap();
+    model.follow_config(Some(&initial.layout), &updated, false);
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
+
+    // Toggling Monocle off restores the updated profile default (Grid), not the stale Rows.
+    model.toggle_monocle();
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Grid));
+}
