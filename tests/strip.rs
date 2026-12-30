@@ -686,16 +686,44 @@ fn pulling_left_into_tabbed_column_keeps_viewport_anchored_and_handles_edge_case
         .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
         .unwrap();
 
-    // Expelling from the sole tabbed column splits back into two columns cleanly.
+    // Expelling from the sole tabbed column splits back into two columns and keeps centering.
     two.change(ColumnChange::Center);
+    let centered_at = two.at(3);
+    assert_eq!(centered_at, (10 + (1000 - 495) / 2, 495));
     two.run(ManagerCommand::Stack(Right));
     assert_eq!(two.focused(), 3);
+    assert_eq!(two.at(3), centered_at);
     assert_eq!(two.model.stack_members(WindowId(3)), None);
     assert_eq!(
         two.model.stack_members(WindowId(2)),
         Some([WindowId(2), WindowId(1)].as_slice())
     );
     assert_eq!(two.order(0), [2, 3]);
+
+    // Pulling a manually centered window into a tabbed column preserves its centering.
+    let mut centered_pull = Desk::niri(6);
+    centered_pull.focus(4);
+    centered_pull.run(ManagerCommand::Stack(Left));
+    centered_pull.change(ColumnChange::ToggleTabbed);
+    centered_pull.focus(5);
+    centered_pull.change(ColumnChange::Center);
+    let centered_x = centered_pull.at(5);
+    assert_eq!(centered_x, (10 + (1000 - 495) / 2, 495));
+    centered_pull.run(ManagerCommand::Stack(Left));
+    assert_eq!(centered_pull.focused(), 5);
+    assert_eq!(centered_pull.at(5), centered_x);
+
+    // Expelling a manually centered active tab keeps the expelled window centered.
+    let mut centered_expel = Desk::niri(6);
+    centered_expel.focus(4);
+    centered_expel.run(ManagerCommand::Stack(Left));
+    centered_expel.change(ColumnChange::ToggleTabbed);
+    centered_expel.change(ColumnChange::Center);
+    let centered_x = centered_expel.at(4);
+    assert_eq!(centered_x, (10 + (1000 - 495) / 2, 495));
+    centered_expel.run(ManagerCommand::Stack(Right));
+    assert_eq!(centered_expel.focused(), 4);
+    assert_eq!(centered_expel.at(4), centered_x);
 
     // 3. ToggleTabbed with a floating window focused is a no-op; folding a sub-stack while
     //    focused on the sub-stack leader merges all members cleanly.

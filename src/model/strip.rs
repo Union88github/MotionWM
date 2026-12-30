@@ -457,12 +457,16 @@ impl AuthoritativeWorkspace {
             return;
         };
         let (id, column) = (self.equal_tiles[index].id, self.column_of(index));
+        let centered = self.view.centered == Some(id);
         if column.len() > 1 {
             let other = column.start + usize::from(index == column.start);
             self.part_from(id, self.equal_tiles[other].id, behind);
         } else if self.stacks.iter().any(|s| s[0] == id) {
             let col_start = column.start;
             self.detach_member(id);
+            if centered {
+                self.view.centered = Some(id);
+            }
             let heir = self.equal_tiles[col_start].id;
             self.equal_tiles
                 .insert(col_start + usize::from(behind), EqualTile::new(id));
@@ -482,6 +486,9 @@ impl AuthoritativeWorkspace {
                 let _ = self.dwindle.close(id);
                 self.view.detach(id);
                 self.replace_slot(target, id);
+                if centered {
+                    self.view.centered = Some(id);
+                }
                 self.follow_order();
                 self.set_focus(Some(id));
                 let _ = self.dwindle.set_focus(id);
