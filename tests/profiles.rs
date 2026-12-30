@@ -100,10 +100,10 @@ fn every_profile_fits_one_through_five_tiles_and_survives_closes() {
                 .collect();
             assert_eq!(
                 tiles.len(),
-                if mode == LayoutMode::Scrolling {
-                    count.min(2)
-                } else {
-                    count
+                match mode {
+                    LayoutMode::Scrolling => count.min(2),
+                    LayoutMode::Monocle => 1,
+                    _ => count,
                 }
             );
             for (i, t) in tiles.iter().enumerate() {
@@ -120,7 +120,7 @@ fn every_profile_fits_one_through_five_tiles_and_survives_closes() {
                     assert!(!r.overlaps(other.rect), "{mode:?}, {t:?}, {other:?}");
                 }
             }
-            if count == 1 {
+            if count == 1 || mode == LayoutMode::Monocle {
                 assert_eq!(tiles[0].rect, usable);
             }
             model.close_window(None).unwrap();
@@ -187,6 +187,20 @@ fn focus_and_swap_follow_geometry_in_every_layout() {
     for mode in LayoutMode::ALL {
         let mut model = setup(mode, 4);
         model.focus_window(WindowId(1)).unwrap();
+        if mode == LayoutMode::Monocle {
+            let usable = Rect::new(5, 5, 1210, 810);
+            assert_eq!(tile(&model, 1), usable);
+            model.focus_direction(Direction::Right).unwrap();
+            assert_eq!(model.focused_window(), Some(WindowId(2)), "{mode:?}");
+            assert_eq!(tile(&model, 2), usable);
+            model.focus_window(WindowId(1)).unwrap();
+            model.swap_direction(Direction::Right).unwrap();
+            assert_eq!(model.focused_window(), Some(WindowId(1)));
+            assert_eq!(tile(&model, 1), usable);
+            model.focus_direction(Direction::Left).unwrap();
+            assert_eq!(model.focused_window(), Some(WindowId(2)), "{mode:?}");
+            continue;
+        }
         let origin = tile(&model, 1);
         let (direction, target) = match mode {
             LayoutMode::Rows => (Direction::Down, 2),
@@ -197,6 +211,7 @@ fn focus_and_swap_follow_geometry_in_every_layout() {
             LayoutMode::VerticalStack => (Direction::Right, 3),
             LayoutMode::EqualColumns => (Direction::Right, 2),
             LayoutMode::Dwindle | LayoutMode::Scrolling => (Direction::Right, 2),
+            LayoutMode::Monocle => unreachable!("handled above"),
         };
         let destination = tile(&model, target);
         model.focus_direction(direction).unwrap();
@@ -1130,7 +1145,10 @@ mod dragged_edges {
             .iter()
             .flat_map(|m| (1..=6).map(move |n| (*m, n)))
             // A strip that is longer than the display moves along with the line.
-            .filter(|&(mode, count)| mode != LayoutMode::Scrolling || count <= 2)
+            // Monocle has no split lines to drag.
+            .filter(|&(mode, count)| {
+                mode != LayoutMode::Monocle && (mode != LayoutMode::Scrolling || count <= 2)
+            })
         {
             let mut model = setup(mode, count);
             for step in 0..80 {

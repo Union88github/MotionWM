@@ -118,7 +118,11 @@ impl AuthoritativeMonitor {
         }
         reserved
     }
-    fn reserved_tab_height(&self, ws: &AuthoritativeWorkspace, tile: &TilePlacement) -> i32 {
+    pub(super) fn reserved_tab_height(
+        &self,
+        ws: &AuthoritativeWorkspace,
+        tile: &TilePlacement,
+    ) -> i32 {
         let h = self.tab_height(ws, tile.window);
         if tile.rect.height > 2 * h { h } else { 0 }
     }

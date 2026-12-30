@@ -25,6 +25,12 @@ impl AuthoritativeWorkspace {
             self.emit_strip(windows, usable, gap, emit);
             return;
         }
+        if self.mode == LayoutMode::Monocle {
+            if let Some(active) = self.monocle_active() {
+                emit(active, usable);
+            }
+            return;
+        }
         if tiles.len() == 1 {
             emit(tiles[0].id, usable);
             return;
@@ -874,7 +880,9 @@ fn tiled_resize_target(
             let start = index / cols * cols;
             TiledResizeTarget::Weights(start..(start + cols).min(count))
         }
-        LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Grid => return None,
+        LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Grid | LayoutMode::Monocle => {
+            return None;
+        }
         _ if split == ws.mode.axis() => TiledResizeTarget::MainRatio,
         _ => TiledResizeTarget::Weights(1..count),
     };

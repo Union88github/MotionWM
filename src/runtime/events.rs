@@ -1306,6 +1306,7 @@ pub(super) fn bar_events(
         | ManagerCommand::MoveDirection { .. } => "focused_container_moved",
         ManagerCommand::TogglePause => "pause_changed",
         ManagerCommand::ToggleSplitAxis
+        | ManagerCommand::ToggleMonocle
         | ManagerCommand::Layout(_)
         | ManagerCommand::Preselect(_)
         | ManagerCommand::CycleLayout { .. }

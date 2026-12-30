@@ -26,6 +26,7 @@ hyprland | Win+] | layout next | Next layout
 hyprland | Win+[ | layout previous | Previous layout
 hyprland | Alt+X | toggle-tiling-direction | Columns or rows
 hyprland | Win+Alt+S | layout scrolling | Scrolling columns
+hyprland | Win+Alt+M | toggle-monocle | Monocle mode, and back
 hyprland | Win+Alt+Left | stack --direction left | Group with the window on the left
 hyprland | Win+Alt+Right | stack --direction right | Group with the window on the right
 hyprland | Win+Alt+Up | stack --direction up | Group with the window above

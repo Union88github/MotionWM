@@ -47,10 +47,11 @@ pub enum LayoutMode {
     BottomMainHorizontalStack,
     Dwindle,
     Scrolling,
+    Monocle,
 }
 
 impl LayoutMode {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::EqualColumns,
         Self::Rows,
         Self::Grid,
@@ -60,6 +61,7 @@ impl LayoutMode {
         Self::BottomMainHorizontalStack,
         Self::Dwindle,
         Self::Scrolling,
+        Self::Monocle,
     ];
 
     pub fn cycle(self, reverse: bool) -> Self {
@@ -79,6 +81,7 @@ impl LayoutMode {
             Self::BottomMainHorizontalStack => "bottom_main_horizontal_stack",
             Self::Dwindle => "dwindle",
             Self::Scrolling => "scrolling",
+            Self::Monocle => "monocle",
         }
     }
 
@@ -94,7 +97,9 @@ impl LayoutMode {
 
     fn toggled(self) -> Self {
         match self {
-            Self::EqualColumns | Self::Grid | Self::Dwindle | Self::Scrolling => Self::Rows,
+            Self::EqualColumns | Self::Grid | Self::Dwindle | Self::Scrolling | Self::Monocle => {
+                Self::Rows
+            }
             Self::Rows => Self::EqualColumns,
             Self::VerticalStack => Self::HorizontalStack,
             Self::HorizontalStack => Self::VerticalStack,
@@ -195,6 +200,8 @@ struct AuthoritativeWorkspace {
     stacks: Vec<Vec<WindowId>>,
     #[serde(skip)]
     preselect: Option<Direction>,
+    #[serde(skip)]
+    pre_monocle: Option<(LayoutMode, LayoutSource)>,
     #[serde(flatten)]
     layout_source: LayoutSource,
     equal_tiles: Vec<EqualTile>,
@@ -220,6 +227,7 @@ impl Default for AuthoritativeWorkspace {
             main_ratio_bps: DEFAULT_SPLIT_RATIO_BPS,
             stacks: Vec::new(),
             preselect: None,
+            pre_monocle: None,
             layout_source: LayoutSource::Default,
             equal_tiles: Vec::new(),
             dwindle: DwindleTree::new(InsertionSide::Second),
@@ -257,6 +265,19 @@ impl AuthoritativeWorkspace {
 
     fn tiling_contains(&self, id: WindowId) -> bool {
         self.equal_tiles.iter().any(|t| t.id == id)
+    }
+
+    pub(super) fn monocle_active(&self) -> Option<WindowId> {
+        if let Some(fw) = self.focused_window
+            && self.tiling_contains(fw)
+        {
+            return Some(fw);
+        }
+        self.recent_focus
+            .iter()
+            .copied()
+            .find(|&id| self.tiling_contains(id))
+            .or_else(|| self.equal_tiles.first().map(|t| t.id))
     }
 
     fn insert_tiled(
@@ -358,7 +379,13 @@ impl AuthoritativeWorkspace {
         let last_used = || self.last_used_tile().filter(|_| self.scrolls());
         let focus = self
             .fullscreen
-            .or_else(|| self.equal_tiles.get(last_used().unwrap_or(0)).map(|t| t.id))
+            .or_else(|| {
+                if self.mode == LayoutMode::Monocle {
+                    self.monocle_active()
+                } else {
+                    self.equal_tiles.get(last_used().unwrap_or(0)).map(|t| t.id)
+                }
+            })
             .or_else(|| self.floating.last().copied());
         self.set_focus(focus);
     }

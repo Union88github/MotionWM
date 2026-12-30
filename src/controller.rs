@@ -15,7 +15,8 @@ use crate::config::MotionSection;
 use crate::lab::{LifecycleAction, PreviewLifecycle};
 use crate::layout::{Direction, Rect, TilePlacement, Visibility, WindowId};
 use crate::model::{
-    HandleFingerprint, ModelError, ModelTransition, WindowMode, WorkspaceModel, diff_visibility,
+    HandleFingerprint, LayoutMode, ModelError, ModelTransition, WindowMode, WorkspaceModel,
+    diff_visibility,
 };
 use crate::recovery::{RecoveryJournal, RecoveryReport};
 use crate::timeline::{MotionTimeline, Pose, TrackTarget, TransitionKind};
@@ -678,9 +679,14 @@ impl<B: PlatformBackend> Controller<B> {
         // A stack switch replaces the occupant of a stationary slot. A captured
         // preview would show the hidden window at its old size and delay focus.
         let switching_member = kind == TransitionKind::ReflowOrSwap
-            && transition
-                .focused_window_after
-                .is_some_and(|id| self.model.stack_members(id).is_some())
+            && transition.focused_window_after.is_some_and(|id| {
+                self.model.stack_members(id).is_some()
+                    || self.model.window(id).is_some_and(|w| {
+                        w.mode == WindowMode::Tiling
+                            && self.model.workspace_layout_mode(w.monitor, w.workspace)
+                                == Some(LayoutMode::Monocle)
+                    })
+            })
             && transition.before.len() == transition.after.len()
             && transition
                 .before

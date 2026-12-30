@@ -425,8 +425,12 @@ impl AuthoritativeWorkspace {
     /// Whether its only tile takes the whole display.
     pub(super) fn fills_display(&self) -> bool {
         let is_whole = |tile: &EqualTile| tile.width.share_or(self.strip.share) == WHOLE;
-        self.equal_tiles.len() == 1
-            && (!self.scrolls() || self.strip.fills_alone || is_whole(&self.equal_tiles[0]))
+        !self.equal_tiles.is_empty()
+            && (self.mode == LayoutMode::Monocle
+                || (self.equal_tiles.len() == 1
+                    && (!self.scrolls()
+                        || self.strip.fills_alone
+                        || is_whole(&self.equal_tiles[0]))))
     }
 
     /// The columns with their places on the strip, for a display with this much space.
@@ -896,6 +900,30 @@ impl WorkspaceModel {
             return;
         };
         let is_active = mon.active_workspace == i;
+        if ws.mode == LayoutMode::Monocle {
+            let (area, _) = mon.slot_area(i);
+            if area.is_empty() {
+                return;
+            }
+            let visible_tile = (is_active && ws.fullscreen.is_none())
+                .then(|| ws.monocle_active())
+                .flatten();
+            for t in &ws.equal_tiles {
+                if Some(t.id) != visible_tile {
+                    let mut tile = TilePlacement {
+                        window: t.id,
+                        monitor,
+                        workspace,
+                        rect: area,
+                    };
+                    let h = mon.reserved_tab_height(ws, &tile);
+                    tile.rect.y += h;
+                    tile.rect.height -= h;
+                    out.push(tile);
+                }
+            }
+            return;
+        }
         if !ws.scrolls() {
             if !is_active {
                 self.collect_workspace_placements(monitor, workspace, out);

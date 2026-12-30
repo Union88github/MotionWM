@@ -1420,6 +1420,7 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["resize", "--width", raw] => parse_resize_arg(ResizeAxis::Width, raw),
         ["resize", "--height", raw] => parse_resize_arg(ResizeAxis::Height, raw),
         ["toggle-tiling-direction"] => Some(CompatCommand::ToggleTilingDirection),
+        ["toggle-monocle"] => Some(Direct(M::ToggleMonocle)),
         ["toggle-floating"] => Some(CompatCommand::ToggleFloating),
         ["toggle-fullscreen"] => Some(CompatCommand::ToggleFullscreen),
         ["toggle-minimized"] => Some(CompatCommand::ToggleMinimized),
