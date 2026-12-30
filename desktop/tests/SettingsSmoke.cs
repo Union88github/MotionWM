@@ -1,9 +1,11 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using MotionWM.Desktop;
@@ -11,8 +13,73 @@ using MotionWM.Desktop;
 static class SettingsSmoke
 {
     const int EM_GETCUEBANNER = 0x1502;
+    const int WM_CLOSE = 0x0010;
+    delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr SendMessage(IntPtr hwnd, int msg, StringBuilder wParam, int lParam);
+    [DllImport("user32.dll")]
+    static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lParam);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassName(IntPtr hwnd, StringBuilder buffer, int maxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr hwnd, StringBuilder buffer, int maxCount);
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    static bool CloseModalWithTitle(uint targetPid, string expectedTitle)
+    {
+        bool closed = false;
+        EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
+        {
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid != targetPid || !IsWindowVisible(hwnd)) return true;
+            var cls = new StringBuilder(64);
+            GetClassName(hwnd, cls, cls.Capacity);
+            if (cls.ToString() != "#32770") return true;
+            var title = new StringBuilder(256);
+            GetWindowText(hwnd, title, title.Capacity);
+            if (title.ToString() != expectedTitle) return true;
+            PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            closed = true;
+            return false;
+        }, IntPtr.Zero);
+        return closed;
+    }
+
+    static bool RunDismissingErrorDialog(string expectedTitle, Action action)
+    {
+        uint pid = (uint)Process.GetCurrentProcess().Id;
+        int dismissed = 0;
+        int ticking = 0;
+        var timer = new System.Threading.Timer(delegate(object state)
+        {
+            if (Interlocked.CompareExchange(ref ticking, 1, 0) != 0) return;
+            try
+            {
+                if (CloseModalWithTitle(pid, expectedTitle))
+                    Interlocked.Increment(ref dismissed);
+            }
+            finally { Interlocked.Exchange(ref ticking, 0); }
+        }, null, 25, 25);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            using (var disposed = new ManualResetEvent(false))
+            {
+                timer.Dispose(disposed);
+                disposed.WaitOne();
+            }
+        }
+        return Volatile.Read(ref dismissed) > 0;
+    }
 
     static string CueOf(TextBox box)
     {
@@ -84,6 +151,10 @@ static class SettingsSmoke
             !new Document("[updates]\n\"check_on_startup\" = false").CanEdit &&
             !new Document("updates.check_on_startup = false").CanEdit &&
             !new Document("updates = { check_on_startup = false }").CanEdit &&
+            !new Document("[app]\n\"always_run_as_admin\" = true").CanEdit &&
+            !new Document("app.always_run_as_admin = true").CanEdit &&
+            !new Document("app = { always_run_as_admin = true }").CanEdit &&
+            new Document("[app]\nalways_run_as_admin = true").CanEdit &&
             new Document("[appearance]\nupdates = false").CanEdit &&
             new Document("[updates]\ncheck_on_startup = false").CanEdit &&
             new Document("[niri]\n[niri.bindings]\n\"Win+O\" = \"close\"").CanEdit &&
@@ -143,6 +214,7 @@ static class SettingsSmoke
             var saveBtn = Find<Button>(f, "save");
             var checkBtn = Find<Button>(f, "validate");
             var reloadBtn = Find<Button>(f, "reload");
+            var reloadAppBtn = Find<Button>(f, "reload_app");
 
             // Initial placement stays centered inside both landscape and narrow portrait displays.
             Rectangle wide = Settings.CenteredBounds(new Rectangle(0, 0, 2880, 1752), new Size(1631, 1416), new Size(928, 770));
@@ -161,17 +233,30 @@ static class SettingsSmoke
             Check(allTabsTipped &&
                 !String.IsNullOrEmpty(chromeTip.GetToolTip(saveBtn)) &&
                 !String.IsNullOrEmpty(chromeTip.GetToolTip(checkBtn)) &&
-                !String.IsNullOrEmpty(chromeTip.GetToolTip(reloadBtn)),
-                "sidebar tabs and footer buttons have tooltips");
+                !String.IsNullOrEmpty(chromeTip.GetToolTip(reloadBtn)) &&
+                !String.IsNullOrEmpty(chromeTip.GetToolTip(reloadAppBtn)),
+                "sidebar tabs, header reload button and footer buttons have tooltips");
 
-            // Busy state disables footer actions without disabling the form itself (avoids focus/repaint blink).
+            // Busy state disables footer and reload actions without disabling the form itself (avoids focus/repaint blink).
             var setBusy = typeof(Settings).GetMethod("SetBusy", BindingFlags.Instance | BindingFlags.NonPublic);
             setBusy.Invoke(f, new object[] { true });
-            Check(f.Enabled && !saveBtn.Enabled && !checkBtn.Enabled && !reloadBtn.Enabled,
-                "busy state keeps form enabled while disabling footer actions");
+            Check(f.Enabled && !saveBtn.Enabled && !checkBtn.Enabled && !reloadBtn.Enabled && !reloadAppBtn.Enabled,
+                "busy state keeps form enabled while disabling footer and reload actions");
             setBusy.Invoke(f, new object[] { false });
-            Check(f.Enabled && !saveBtn.Enabled && checkBtn.Enabled && reloadBtn.Enabled,
-                "clearing busy state restores footer actions cleanly");
+            Check(f.Enabled && !saveBtn.Enabled && checkBtn.Enabled && reloadBtn.Enabled && reloadAppBtn.Enabled,
+                "clearing busy state restores footer and reload actions cleanly");
+
+            var reloadGate = new TaskCompletionSource<string>();
+            bool reloadCalled = false;
+            Task reloadTask = f.ReloadAppAsync(delegate
+            {
+                reloadCalled = true;
+                return reloadGate.Task;
+            });
+            Check(reloadCalled && !reloadAppBtn.Enabled, "ReloadAppAsync invokes delegate and disables reload_app while in flight");
+            reloadGate.SetResult(null);
+            reloadTask.GetAwaiter().GetResult();
+            Check(reloadAppBtn.Enabled, "ReloadAppAsync re-enables reload_app on completion");
 
             for (int i = 0; i < 6; i++) f.Navigate(i);
             Check(doc.Text == original, "opening all six pages is read-only");
@@ -242,7 +327,7 @@ static class SettingsSmoke
                 "tiled_resize_step", "floating_resize_step", "floating_move_step",
                 "tiled_resize_presets", "floating_resize_presets",
                 "route_launcher_to_cursor_monitor", "bare_win_message",
-                "check_on_startup" });
+                "check_on_startup", "always_run_as_admin" });
             f.Navigate(4);
             checkTips(new[] { "shown_style", "Win+Q", "reset_shortcuts" });
             var stylePicker = Find<Control>(f, "shown_style");
@@ -276,6 +361,101 @@ static class SettingsSmoke
                 saveBtn.Enabled &&
                 f.Controls.Find("border_radius", true).Length == 1,
                 "in-flight edit stays dirty against submitted snapshot and deferred same-page refresh executes");
+            origField.SetValue(f, original);
+            doc.Text = original;
+
+            // ReloadAppWithPromptAsync handles Cancel, No (discard), Yes (save succeeds), and Yes (save fails).
+            f.Navigate(1);
+            var promptBorder = Find<NumericUpDown>(f, "border_width");
+            promptBorder.Controls[1].Text = "5";
+            Check(saveBtn.Enabled && doc.Text != original, "setup dirty state for ReloadAppWithPromptAsync tests");
+
+            bool cancelValidatorRan = false;
+            bool cancelReloaderRan = false;
+            f.ReloadAppWithPromptAsync(
+                delegate { return DialogResult.Cancel; },
+                delegate(string p, string oldText, string newText, bool apply)
+                {
+                    cancelValidatorRan = true;
+                    return Task.FromResult<string>(null);
+                },
+                delegate
+                {
+                    cancelReloaderRan = true;
+                    return Task.FromResult<string>(null);
+                }).GetAwaiter().GetResult();
+            Check(!cancelValidatorRan && !cancelReloaderRan &&
+                doc.Get("appearance", "border_width", "") == "5" && saveBtn.Enabled,
+                "ReloadAppWithPromptAsync Cancel skips validator and reloader and keeps edits dirty");
+
+            bool noValidatorRan = false;
+            bool noReloaderRan = false;
+            f.ReloadAppWithPromptAsync(
+                delegate { return DialogResult.No; },
+                delegate(string p, string oldText, string newText, bool apply)
+                {
+                    noValidatorRan = true;
+                    return Task.FromResult<string>(null);
+                },
+                delegate
+                {
+                    noReloaderRan = true;
+                    return Task.FromResult<string>(null);
+                }).GetAwaiter().GetResult();
+            Check(!noValidatorRan && noReloaderRan &&
+                doc.Text == original && !saveBtn.Enabled,
+                "ReloadAppWithPromptAsync No discards unsaved edits, reloads from disk, and runs reloader");
+
+            f.Navigate(1);
+            Find<NumericUpDown>(f, "border_width").Controls[1].Text = "6";
+            bool yesValidatorRan = false;
+            bool yesApply = false;
+            bool yesReloaderRan = false;
+            f.ReloadAppWithPromptAsync(
+                delegate { return DialogResult.Yes; },
+                delegate(string p, string oldText, string newText, bool apply)
+                {
+                    yesValidatorRan = true;
+                    yesApply = apply;
+                    return Task.FromResult<string>(null);
+                },
+                delegate
+                {
+                    yesReloaderRan = true;
+                    return Task.FromResult<string>(null);
+                }).GetAwaiter().GetResult();
+            Check(yesValidatorRan && yesApply && yesReloaderRan && !saveBtn.Enabled,
+                "ReloadAppWithPromptAsync Yes with valid save applies, clears dirty state, and runs reloader");
+
+            origField.SetValue(f, original);
+            doc.Text = original;
+            f.Navigate(1);
+            Find<NumericUpDown>(f, "border_width").Controls[1].Text = "8";
+            string dirtyBeforeFail = doc.Text;
+            bool failValidatorRan = false;
+            bool failReloaderRan = false;
+            bool dismissedError = RunDismissingErrorDialog(f.Text, delegate
+            {
+                f.ReloadAppWithPromptAsync(
+                    delegate { return DialogResult.Yes; },
+                    delegate(string p, string oldText, string newText, bool apply)
+                    {
+                        failValidatorRan = true;
+                        var failed = new TaskCompletionSource<string>();
+                        failed.SetException(new InvalidDataException("simulated reload save failure"));
+                        return failed.Task;
+                    },
+                    delegate
+                    {
+                        failReloaderRan = true;
+                        return Task.FromResult<string>(null);
+                    }).GetAwaiter().GetResult();
+            });
+            Check(failValidatorRan && !failReloaderRan &&
+                doc.Text == dirtyBeforeFail && saveBtn.Enabled &&
+                (string)origField.GetValue(f) == original && dismissedError,
+                "ReloadAppWithPromptAsync Yes with failing validator skips reloader and keeps edits dirty");
+
             origField.SetValue(f, original);
             doc.Text = original;
 
@@ -443,6 +623,7 @@ static class SettingsSmoke
             Find<TextBox>(f, "tiled_resize_presets").Text = "33%, 50%, 66%";
             Find<TextBox>(f, "floating_resize_presets").Text = "640px, 960px, 1280px";
             Find<CheckBox>(f, "check_on_startup").Checked = false;
+            Find<CheckBox>(f, "always_run_as_admin").Checked = true;
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("appearance","border_radius","") == "10" &&
                 doc.Get("appearance","stacked_focused_border_hex","") == "#f9e2af" &&
@@ -465,6 +646,11 @@ static class SettingsSmoke
             int next = updates < 0 ? -1 : doc.Text.IndexOf("\n[", updates + 1);
             Check(doc.Get("updates","check_on_startup","") == "false" && toggled > updates &&
                 (next < 0 || toggled < next), "the update toggle writes check_on_startup = false under [updates]");
+            int appSection = doc.Text.IndexOf("[app]");
+            int adminToggled = appSection < 0 ? -1 : doc.Text.IndexOf("always_run_as_admin = true", appSection);
+            int appNext = appSection < 0 ? -1 : doc.Text.IndexOf("\n[", appSection + 1);
+            Check(doc.Get("app","always_run_as_admin","") == "true" && adminToggled > appSection &&
+                (appNext < 0 || adminToggled < appNext), "the admin toggle writes always_run_as_admin = true under [app]");
             Check(doc.Text.Contains("[[rules]]") && doc.Text.Contains("#"), "preserve rules and comments");
             System.Threading.SynchronizationContext.SetSynchronizationContext(null);
             ConfigStore.Validate(path, original, doc.Text, false).GetAwaiter().GetResult();

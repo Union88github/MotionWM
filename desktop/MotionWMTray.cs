@@ -33,43 +33,198 @@ sealed class MotionWMTray : ApplicationContext
     readonly MenuItem pause = new MenuItem("Pause / Resume");
     readonly MenuItem taskbar = new MenuItem("Toggle taskbar");
     readonly MenuItem reload = new MenuItem("Reload config");
+    readonly MenuItem reloadApp = new MenuItem("Reload app");
+    readonly MenuItem runAsAdmin = new MenuItem("Always open as administrator");
     readonly MenuItem installUpdate = new MenuItem();
     readonly MenuItem checkUpdates = new MenuItem("Check for updates");
     readonly System.Windows.Forms.Timer rest = new System.Windows.Forms.Timer { Interval = 10000 };
+    readonly bool syncStartup;
+    readonly string startupWarning;
     CancellationTokenSource updateCts = new CancellationTokenSource();
     SynchronizationContext uiContext;
     WincastShortcut shortcut;
-    RegisteredWaitHandle resume, leave;
+    RegisteredWaitHandle resume, leave, reloadWait;
     Task session;
     UpdateInfo availableUpdate;
     UpdateOp updateOp = UpdateOp.Idle;
     Process activeInstaller;
     string activeInstallerTempDir;
     bool exiting;
+    bool reloading;
     bool disposed;
     bool updateBalloonShown;
-
-    const string StartSignal = @"Local\MotionWMTray.Start", ExitSignal = @"Local\MotionWMTray.Exit";
+    bool lastAlwaysRunAsAdmin;
+    bool dropElevationOnReload;
 
     [STAThread]
     static int Main(string[] args)
     {
-        if (args.Length == 1 && args[0] == "--exit") return ExitRunning();
-        PreferInteractivePriority();
-        bool first;
-        using (var start = new EventWaitHandle(false, EventResetMode.AutoReset, StartSignal, out first))
+        TrayLaunchOptions opts = AppLifecycle.ParseArgs(args);
+        if (opts.Exit) return ExitRunning();
+        if (opts.InstallStartupTask)
         {
-            if (!first)
+            try
             {
-                start.Set();
+                AppLifecycle.RegisterElevatedStartupTask(
+                    StartupTask, Application.ExecutablePath, Application.StartupPath, opts.ExpectedSid);
                 return 0;
             }
+            catch (Exception)
+            {
+                return 1;
+            }
+        }
+        if (opts.Reload)
+        {
+            int reloadResult = ReloadRunning();
+            if (reloadResult >= 0) return reloadResult;
+            bool reloadAdmin = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
+            bool reloadElevated = AutoUpdater.IsElevated();
+            LaunchResult startResult = reloadAdmin && !reloadElevated
+                ? AppLifecycle.LaunchElevatedWithHandoff(
+                    Application.ExecutablePath,
+                    Application.StartupPath,
+                    0,
+                    false,
+                    AppLifecycle.CurrentUserSid(),
+                    5000)
+                : AppLifecycle.LaunchTrayProcess(
+                    Application.ExecutablePath,
+                    Application.StartupPath,
+                    "",
+                    reloadAdmin,
+                    reloadElevated);
+            if (startResult.Status == LaunchStatus.Started) return 0;
+            if (startResult.Status == LaunchStatus.Cancelled) return AppLifecycle.ExitCodeCancelled;
+            return 1;
+        }
+        if (!String.IsNullOrEmpty(opts.ExpectedSid) && !AppLifecycle.MatchesExpectedSid(opts.ExpectedSid))
+            return AppLifecycle.ExitCodeAccountMismatch;
+        if (!String.IsNullOrEmpty(opts.HandoffEvent))
+            AppLifecycle.SignalHandoffEvent(opts.HandoffEvent);
+        PreferInteractivePriority();
+        if (opts.WaitPid > 0)
+            AppLifecycle.WaitForProcessExit(opts.WaitPid, 15000);
+
+        bool wantAdmin = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
+        bool isElevated = AutoUpdater.IsElevated();
+        if (opts.WaitPid <= 0)
+        {
+            EventWaitHandle existing;
+            try
+            {
+                if (EventWaitHandle.TryOpenExisting(AppLifecycle.StartSignal, out existing))
+                {
+                    using (existing) existing.Set();
+                    return 0;
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                if (wantAdmin && !isElevated && !opts.ElevatedRelaunch)
+                {
+                    string expectedSid = !String.IsNullOrEmpty(opts.ExpectedSid)
+                        ? opts.ExpectedSid
+                        : AppLifecycle.CurrentUserSid();
+                    LaunchResult signalLaunch = AppLifecycle.LaunchElevatedWithHandoff(
+                        Application.ExecutablePath,
+                        Application.StartupPath,
+                        0,
+                        opts.SyncStartup,
+                        expectedSid,
+                        5000);
+                    return signalLaunch.Status == LaunchStatus.Started ? 0 : 1;
+                }
+                return 0;
+            }
+        }
+
+        string startupWarning = null;
+        if (wantAdmin && !isElevated && !opts.ElevatedRelaunch)
+        {
+            LaunchResult result = AppLifecycle.LaunchElevatedWithHandoff(
+                Application.ExecutablePath,
+                Application.StartupPath,
+                opts.WaitPid,
+                opts.SyncStartup,
+                AppLifecycle.CurrentUserSid(),
+                5000);
+            if (result.Status == LaunchStatus.Started) return 0;
+            if (result.Status == LaunchStatus.Cancelled) return 1;
+            startupWarning = result.ErrorMessage ?? "MotionWM could not open as administrator and started normally instead.";
+        }
+        else if (wantAdmin && !isElevated && opts.ElevatedRelaunch)
+        {
+            startupWarning = "MotionWM could not open as administrator and started normally instead.";
+        }
+
+        EventWaitHandle start = null;
+        bool first = false;
+        int maxAttempts = opts.WaitPid > 0 ? 50 : 1;
+        try
+        {
+            for (int attempt = 0; attempt < maxAttempts; ++attempt)
+            {
+                EventWaitHandle candidate;
+                try
+                {
+                    candidate = new EventWaitHandle(false, EventResetMode.AutoReset, AppLifecycle.StartSignal, out first);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (attempt + 1 < maxAttempts)
+                    {
+                        Thread.Sleep(100);
+                        continue;
+                    }
+                    return 0;
+                }
+                if (first)
+                {
+                    start = candidate;
+                    break;
+                }
+                if (attempt + 1 < maxAttempts)
+                {
+                    candidate.Dispose();
+                    Thread.Sleep(100);
+                    continue;
+                }
+                using (candidate) candidate.Set();
+                return 0;
+            }
+            if (start == null) return 0;
             Application.EnableVisualStyles();
-            using (var exit = new EventWaitHandle(false, EventResetMode.AutoReset, ExitSignal))
-            using (var context = new MotionWMTray(start, exit))
+            using (var exit = new EventWaitHandle(false, EventResetMode.AutoReset, AppLifecycle.ExitSignal))
+            using (var reloadSignal = new EventWaitHandle(false, EventResetMode.AutoReset, AppLifecycle.ReloadSignal))
+            using (var context = new MotionWMTray(start, exit, reloadSignal, opts.SyncStartup, startupWarning))
                 Application.Run(context);
         }
+        catch (UnauthorizedAccessException)
+        {
+            return 0;
+        }
+        finally
+        {
+            if (start != null) start.Dispose();
+        }
         return 0;
+    }
+
+    // Returns 0 if signaled, 2 if access denied (elevated tray), or -1 if not running.
+    static int ReloadRunning()
+    {
+        EventWaitHandle signal;
+        try
+        {
+            if (!EventWaitHandle.TryOpenExisting(AppLifecycle.ReloadSignal, out signal)) return -1;
+            using (signal) signal.Set();
+            return 0;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return AppLifecycle.ExitCodeAccessDenied;
+        }
     }
 
     // The installer closes a running tray this way before it replaces the files.
@@ -78,11 +233,11 @@ sealed class MotionWMTray : ApplicationContext
         EventWaitHandle signal;
         try
         {
-            if (!EventWaitHandle.TryOpenExisting(ExitSignal, out signal)) return 0;
+            if (!EventWaitHandle.TryOpenExisting(AppLifecycle.ExitSignal, out signal)) return 0;
             using (signal) signal.Set();
             for (int i = 0; i < 100; ++i)
             {
-                if (!EventWaitHandle.TryOpenExisting(StartSignal, out signal)) return 0;
+                if (!EventWaitHandle.TryOpenExisting(AppLifecycle.StartSignal, out signal)) return 0;
                 signal.Dispose();
                 Thread.Sleep(100);
             }
@@ -121,14 +276,18 @@ sealed class MotionWMTray : ApplicationContext
             SetProcessWorkingSetSize(self.Handle, new IntPtr(-1), new IntPtr(-1));
     }
 
-    MotionWMTray(EventWaitHandle start, EventWaitHandle exit)
+    MotionWMTray(EventWaitHandle start, EventWaitHandle exit, EventWaitHandle reloadSignal, bool syncStartup, string startupWarning)
     {
+        this.syncStartup = syncStartup;
+        this.startupWarning = startupWarning;
+        lastAlwaysRunAsAdmin = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
         rest.Tick += delegate { GiveMemoryBack(); };
         tiling.Click += delegate { if (session == null) StartSession(); else StopSession(false); };
         pause.Click += delegate { Command("pause"); };
         taskbar.Click += delegate { Command("taskbar"); };
         reload.Click += delegate { Command("reload"); };
-        menu.MenuItems.AddRange(new[] { tiling, pause, taskbar, reload });
+        reloadApp.Click += delegate { ReloadApp(false); };
+        menu.MenuItems.AddRange(new[] { tiling, pause, taskbar, reload, reloadApp });
         menu.MenuItems.Add("Settings...", delegate {
             try {
                 Process.Start(Path.Combine(Application.StartupPath, "MotionWMSettings.exe"), "--config \"" + Config + "\"");
@@ -145,9 +304,13 @@ sealed class MotionWMTray : ApplicationContext
         menu.MenuItems.Add("-");
         RefreshUpdateMenu();
         var startup = menu.MenuItems.Add("Start with Windows", ToggleStartup);
+        runAsAdmin.Click += ToggleRunAsAdmin;
+        menu.MenuItems.Add(runAsAdmin);
         menu.Popup += delegate
         {
             startup.Checked = File.Exists(StartupLink) || IsStartupTaskEnabled();
+            runAsAdmin.Checked = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
+            reloadApp.Enabled = !exiting && !reloading && tiling.Enabled && !IsInstallerAlive();
             rest.Start();
         };
         menu.MenuItems.Add("Exit", delegate { StopSession(true); });
@@ -157,7 +320,7 @@ sealed class MotionWMTray : ApplicationContext
         tray.ContextMenu = menu;
         tray.BalloonTipClicked += delegate
         {
-            if (updateBalloonShown && availableUpdate != null && updateOp == UpdateOp.Idle && !IsInstallerAlive() && !exiting)
+            if (updateBalloonShown && availableUpdate != null && updateOp == UpdateOp.Idle && !IsInstallerAlive() && !exiting && !reloading)
             {
                 updateBalloonShown = false;
                 InstallUpdate(availableUpdate);
@@ -173,9 +336,29 @@ sealed class MotionWMTray : ApplicationContext
                 delegate { ui.Post(delegate { StartSession(); }, null); }, null, Timeout.Infinite, false);
             leave = ThreadPool.RegisterWaitForSingleObject(exit,
                 delegate { ui.Post(delegate { StopSession(true); }, null); }, null, Timeout.Infinite, false);
+            reloadWait = ThreadPool.RegisterWaitForSingleObject(reloadSignal,
+                delegate { ui.Post(delegate { ReloadApp(false); }, null); }, null, Timeout.Infinite, false);
             tray.Visible = true;
             try { EnsureConfig(); }
             catch (Exception ex) { ShowBalloon(5000, "Could not create the configuration", ex.Message, ToolTipIcon.Error, false); }
+            if ((this.syncStartup || AppLifecycle.ReadAlwaysRunAsAdmin(Config)) && AutoUpdater.IsElevated() && File.Exists(StartupLink))
+            {
+                try
+                {
+                    AppLifecycle.RegisterElevatedStartupTask(StartupTask, Application.ExecutablePath, Application.StartupPath, null);
+                    File.Delete(StartupLink);
+                }
+                catch (Exception ex)
+                {
+                    ShowBalloon(5000, "MotionWM", "Could not update startup task: " + ex.Message, ToolTipIcon.Warning, false);
+                }
+            }
+            else if (ReconcileDisabledAdminStartupTask(true))
+            {
+                dropElevationOnReload = true;
+            }
+            if (!String.IsNullOrEmpty(this.startupWarning))
+                ShowBalloon(5000, "MotionWM", this.startupWarning, ToolTipIcon.Warning, false);
             StartSession();
             Task.Run(delegate { AutoUpdater.CleanupOldDownloads(); });
             if (AutoUpdater.ReadCheckOnStartup(Config))
@@ -186,7 +369,7 @@ sealed class MotionWMTray : ApplicationContext
 
     async void StartSession()
     {
-        if (session != null || exiting) return;
+        if (session != null || exiting || reloading) return;
         if (shortcut != null)
         {
             shortcut.Dispose();
@@ -211,9 +394,9 @@ sealed class MotionWMTray : ApplicationContext
             catch (Exception) { /* The next start tries again. */ }
         }
         session = null;
-        if (exiting)
+        if (exiting || reloading)
         {
-            ExitThread();
+            if (exiting) ExitThread();
             return;
         }
 
@@ -245,7 +428,7 @@ sealed class MotionWMTray : ApplicationContext
         {
             return;
         }
-        if (exiting) return;
+        if (exiting || reloading) return;
         CheckForUpdates(false);
     }
 
@@ -271,7 +454,7 @@ sealed class MotionWMTray : ApplicationContext
     void RefreshUpdateMenu()
     {
         bool installerRunning = IsInstallerAlive();
-        bool busy = exiting || updateOp != UpdateOp.Idle || installerRunning;
+        bool busy = exiting || reloading || updateOp != UpdateOp.Idle || installerRunning;
         checkUpdates.Enabled = !busy;
         checkUpdates.Text = updateOp == UpdateOp.Checking ? "Checking for updates..." : "Check for updates";
         installUpdate.Visible = availableUpdate != null;
@@ -291,7 +474,7 @@ sealed class MotionWMTray : ApplicationContext
 
     async void CheckForUpdates(bool manual)
     {
-        if (exiting || updateOp != UpdateOp.Idle || IsInstallerAlive()) return;
+        if (exiting || reloading || updateOp != UpdateOp.Idle || IsInstallerAlive()) return;
         CancellationToken token = updateCts.Token;
         updateOp = UpdateOp.Checking;
         RefreshUpdateMenu();
@@ -313,7 +496,7 @@ sealed class MotionWMTray : ApplicationContext
             if (updateOp == UpdateOp.Checking) updateOp = UpdateOp.Idle;
             RefreshUpdateMenu();
         }
-        if (exiting || token.IsCancellationRequested || result == null) return;
+        if (exiting || reloading || token.IsCancellationRequested || result == null) return;
         if (result.Status == UpdateCheckStatus.UpdateAvailable && result.Update != null)
         {
             UpdateInfo offered = result.Update;
@@ -332,7 +515,7 @@ sealed class MotionWMTray : ApplicationContext
                     "MotionWM " + offered.Tag + " is available.\n\n" +
                     (autoInstall ? "Download, verify, and install it now?" : "Open the release page on GitHub?"),
                     "MotionWM Update", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if (answer == DialogResult.Yes && !exiting && updateOp == UpdateOp.Idle && !IsInstallerAlive())
+                if (answer == DialogResult.Yes && !exiting && !reloading && updateOp == UpdateOp.Idle && !IsInstallerAlive())
                     InstallUpdate(offered);
             }
         }
@@ -354,7 +537,7 @@ sealed class MotionWMTray : ApplicationContext
 
     async void InstallUpdate(UpdateInfo target)
     {
-        if (exiting || updateOp != UpdateOp.Idle || IsInstallerAlive() || target == null) return;
+        if (exiting || reloading || updateOp != UpdateOp.Idle || IsInstallerAlive() || target == null) return;
         updateBalloonShown = false;
         if (!AutoUpdater.CanAutoInstall(Application.StartupPath, target))
         {
@@ -487,11 +670,13 @@ sealed class MotionWMTray : ApplicationContext
 
     async void StopSession(bool quit)
     {
+        if (reloading && !quit) return;
         exiting |= quit;
         if (exiting)
         {
             CancelUpdates();
             RefreshUpdateMenu();
+            ReconcileDisabledAdminStartupTask(false);
         }
         if (session == null)
         {
@@ -535,6 +720,138 @@ sealed class MotionWMTray : ApplicationContext
             RefreshUpdateMenu();
             tiling.Enabled = true;
             ShowBalloon(5000, "Could not stop MotionWM", ex.Message, ToolTipIcon.Error, false);
+        }
+    }
+
+    async void ReloadApp(bool syncStartup)
+    {
+        if (exiting || reloading || !tiling.Enabled || IsInstallerAlive()) return;
+        reloading = true;
+        bool hadSession = session != null;
+        tiling.Enabled = false;
+        reloadApp.Enabled = false;
+        pause.Enabled = taskbar.Enabled = reload.Enabled = false;
+        CancelUpdates();
+        RefreshUpdateMenu();
+
+        if (session != null)
+        {
+            var stopping = session;
+            try
+            {
+                var deadline = Stopwatch.StartNew();
+                Exception lastError = null;
+                while (!stopping.IsCompleted && deadline.ElapsedMilliseconds < 5000)
+                {
+                    try
+                    {
+                        await RunEngine("stop");
+                        lastError = null;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastError = ex;
+                    }
+                    if (stopping.IsCompleted) break;
+                    int remaining = Math.Max(1, 5000 - (int)deadline.ElapsedMilliseconds);
+                    await Task.WhenAny(stopping, Task.Delay(Math.Min(200, remaining)));
+                }
+                if (!stopping.IsCompleted)
+                    throw lastError ?? new TimeoutException("MotionWM is still running. Retry Reload app.");
+            }
+            catch (Exception ex)
+            {
+                reloading = false;
+                exiting = false;
+                ResetUpdateCancellation();
+                RefreshUpdateMenu();
+                tiling.Enabled = true;
+                reloadApp.Enabled = true;
+                pause.Enabled = taskbar.Enabled = reload.Enabled = (session != null);
+                ShowBalloon(5000, "Could not reload MotionWM", ex.Message, ToolTipIcon.Error, false);
+                return;
+            }
+
+            // Wait for StartSession's continuation to clear session before relaunching.
+            var clearDeadline = Stopwatch.StartNew();
+            while (session != null && clearDeadline.ElapsedMilliseconds < 5000)
+                await Task.Delay(50);
+            if (session != null)
+            {
+                reloading = false;
+                exiting = false;
+                ResetUpdateCancellation();
+                RefreshUpdateMenu();
+                tiling.Enabled = true;
+                reloadApp.Enabled = true;
+                pause.Enabled = taskbar.Enabled = reload.Enabled = true;
+                ShowBalloon(5000, "Could not reload MotionWM", "MotionWM is still shutting down. Retry Reload app.", ToolTipIcon.Error, false);
+                return;
+            }
+        }
+
+        if (exiting)
+        {
+            reloading = false;
+            ExitThread();
+            return;
+        }
+
+        bool wantAdmin = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
+        bool isElevated = AutoUpdater.IsElevated();
+        bool reconciledDisabledTask = ReconcileDisabledAdminStartupTask(true);
+        bool dropElevation = dropElevationOnReload || reconciledDisabledTask || (lastAlwaysRunAsAdmin && !wantAdmin);
+        int pid;
+        using (var self = Process.GetCurrentProcess())
+            pid = self.Id;
+        LaunchResult result;
+        if (wantAdmin && !isElevated)
+        {
+            result = AppLifecycle.LaunchElevatedWithHandoff(
+                Application.ExecutablePath,
+                Application.StartupPath,
+                pid,
+                syncStartup,
+                AppLifecycle.CurrentUserSid(),
+                5000);
+        }
+        else
+        {
+            string relaunchArgs = AppLifecycle.BuildRelaunchArgs(pid, false, syncStartup);
+            bool targetAdmin = wantAdmin || (isElevated && !dropElevation);
+            result = AppLifecycle.LaunchTrayProcess(
+                Application.ExecutablePath, Application.StartupPath, relaunchArgs, targetAdmin, isElevated);
+        }
+        if (result.Status == LaunchStatus.Started)
+        {
+            exiting = true;
+            ExitThread();
+            return;
+        }
+
+        reloading = false;
+        ResetUpdateCancellation();
+        RefreshUpdateMenu();
+        tiling.Enabled = true;
+        reloadApp.Enabled = true;
+        if (hadSession)
+        {
+            StartSession();
+        }
+        else
+        {
+            tiling.Text = "Start tiling";
+            pause.Enabled = taskbar.Enabled = reload.Enabled = false;
+            tray.Text = "MotionWM - tiling stopped";
+        }
+        if (result.Status == LaunchStatus.Failed)
+        {
+            ShowBalloon(5000, "Could not reload MotionWM",
+                result.ErrorMessage ?? "Failed to restart MotionWM.", ToolTipIcon.Error, false);
+        }
+        else
+        {
+            ShowBalloon(4000, "MotionWM", "Reload cancelled.", ToolTipIcon.Info, false);
         }
     }
 
@@ -725,6 +1042,140 @@ sealed class MotionWMTray : ApplicationContext
         type.InvokeMember("Save", Call, null, link, null);
     }
 
+    static void EnsureStartupLink()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(StartupLink));
+        if (File.Exists(StartMenuLink)) File.Copy(StartMenuLink, StartupLink);
+        else CreateLink(StartupLink);
+    }
+
+    static void DowngradeStartupTaskToShortcut()
+    {
+        bool createdLink = !File.Exists(StartupLink);
+        if (createdLink)
+            EnsureStartupLink();
+        try
+        {
+            SetStartupTaskEnabled(false);
+        }
+        catch
+        {
+            if (createdLink)
+            {
+                try { if (File.Exists(StartupLink)) File.Delete(StartupLink); }
+                catch (Exception) { }
+            }
+            throw;
+        }
+    }
+
+    bool ReconcileDisabledAdminStartupTask(bool warnOnError)
+    {
+        if (!AutoUpdater.IsElevated() || AppLifecycle.ReadAlwaysRunAsAdmin(Config))
+            return false;
+        try
+        {
+            if (QueryStartupTaskState() != StartupTaskState.Enabled)
+                return false;
+            if (!lastAlwaysRunAsAdmin && !AppLifecycle.IsTrayManagedStartupTask(StartupTask))
+                return false;
+            DowngradeStartupTaskToShortcut();
+            lastAlwaysRunAsAdmin = false;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (warnOnError)
+                ShowBalloon(5000, "MotionWM", "Could not update startup task: " + ex.Message, ToolTipIcon.Warning, false);
+            return false;
+        }
+    }
+
+    void ToggleRunAsAdmin(object sender, EventArgs args)
+    {
+        if (exiting || reloading) return;
+        try
+        {
+            EnsureConfig();
+            bool current = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
+            bool next = !current;
+            string enginePath = Path.Combine(Application.StartupPath, "motionwm.exe");
+            bool linkExists = File.Exists(StartupLink);
+            StartupTaskState taskState = QueryStartupTaskState();
+            bool startupEnabled = linkExists || taskState == StartupTaskState.Enabled;
+            bool isElevated = AutoUpdater.IsElevated();
+            if (next)
+            {
+                AppLifecycle.WriteAlwaysRunAsAdmin(Config, true, enginePath);
+                lastAlwaysRunAsAdmin = true;
+                dropElevationOnReload = false;
+                if (isElevated)
+                {
+                    if (startupEnabled)
+                    {
+                        AppLifecycle.RegisterElevatedStartupTask(StartupTask, Application.ExecutablePath, Application.StartupPath, null);
+                        if (linkExists) File.Delete(StartupLink);
+                    }
+                }
+                else
+                {
+                    DialogResult answer = MessageBox.Show(
+                        "MotionWM will always open as administrator.\n\nReload MotionWM as administrator now?",
+                        "MotionWM", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (answer == DialogResult.Yes)
+                        ReloadApp(startupEnabled);
+                }
+            }
+            else
+            {
+                // Verify config is safely editable before touching the scheduled task.
+                string existing = File.Exists(Config) ? File.ReadAllText(Config, System.Text.Encoding.UTF8) : "";
+                AppLifecycle.SetAlwaysRunAsAdminText(existing, false);
+
+                bool downgradedTask = false;
+                if (startupEnabled && taskState == StartupTaskState.Enabled)
+                {
+                    DowngradeStartupTaskToShortcut();
+                    downgradedTask = true;
+                }
+
+                try
+                {
+                    AppLifecycle.WriteAlwaysRunAsAdmin(Config, false, enginePath);
+                }
+                catch
+                {
+                    if (downgradedTask)
+                    {
+                        try { SetStartupTaskEnabled(true); }
+                        catch (Exception) { }
+                        if (!linkExists)
+                        {
+                            try { if (File.Exists(StartupLink)) File.Delete(StartupLink); }
+                            catch (Exception) { }
+                        }
+                    }
+                    throw;
+                }
+                lastAlwaysRunAsAdmin = false;
+                dropElevationOnReload = isElevated;
+
+                if (startupEnabled && taskState != StartupTaskState.Enabled && !linkExists)
+                    EnsureStartupLink();
+
+                if (isElevated)
+                {
+                    DialogResult answer = MessageBox.Show(
+                        "MotionWM will no longer open as administrator.\n\nReload MotionWM without administrator privileges now?",
+                        "MotionWM", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (answer == DialogResult.Yes)
+                        ReloadApp(false);
+                }
+            }
+        }
+        catch (Exception ex) { ShowBalloon(5000, "MotionWM", ex.Message, ToolTipIcon.Error, false); }
+    }
+
     void ToggleStartup(object sender, EventArgs args)
     {
         try
@@ -738,15 +1189,34 @@ sealed class MotionWMTray : ApplicationContext
                 if (linkExists)
                     File.Delete(StartupLink);
             }
-            else if (taskState == StartupTaskState.Disabled)
-            {
-                SetStartupTaskEnabled(true);
-            }
             else
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(StartupLink));
-                if (File.Exists(StartMenuLink)) File.Copy(StartMenuLink, StartupLink);
-                else CreateLink(StartupLink);
+                bool wantAdmin = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
+                if (wantAdmin)
+                {
+                    if (AutoUpdater.IsElevated())
+                    {
+                        AppLifecycle.RegisterElevatedStartupTask(StartupTask, Application.ExecutablePath, Application.StartupPath, null);
+                    }
+                    else
+                    {
+                        string sid;
+                        using (var identity = WindowsIdentity.GetCurrent())
+                            sid = identity.User.Value;
+                        LaunchResult res = AppLifecycle.RunElevatedStartupTaskInstall(
+                            Application.ExecutablePath, Application.StartupPath, sid);
+                        if (res.Status == LaunchStatus.Failed)
+                            throw new InvalidOperationException(res.ErrorMessage ?? "Could not create elevated startup task.");
+                        if (res.Status == LaunchStatus.Cancelled)
+                            return;
+                    }
+                    if (File.Exists(StartupLink))
+                        File.Delete(StartupLink);
+                }
+                else
+                {
+                    EnsureStartupLink();
+                }
             }
         }
         catch (Exception ex) { ShowBalloon(5000, "MotionWM", ex.Message, ToolTipIcon.Error, false); }
@@ -769,6 +1239,7 @@ sealed class MotionWMTray : ApplicationContext
             activeInstallerTempDir = null;
             if (resume != null) resume.Unregister(null);
             if (leave != null) leave.Unregister(null);
+            if (reloadWait != null) reloadWait.Unregister(null);
             if (shortcut != null) shortcut.Dispose();
             rest.Dispose();
             tray.Dispose();
