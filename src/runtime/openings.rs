@@ -61,12 +61,11 @@ impl Opening {
             return Some(from);
         }
         // The app has only moved it, for example to the middle of another window.
-        let (wider, higher) = (now.width - from.width, now.height - from.height);
         let is_as_large = (now.width, now.height) == (tile.width, tile.height);
         is_as_large.then(|| {
             Rect::new(
-                now.x + wider / 2,
-                now.y + higher / 2,
+                now.x + now.width / 2 - from.width / 2,
+                now.y + now.height / 2 - from.height / 2,
                 from.width,
                 from.height,
             )
@@ -1055,5 +1054,35 @@ mod tests {
         // Once the grace window expires without a workspace switch, the overlay retires cleanly.
         session.turn_for(500);
         assert!(!session.renderer.covers(area));
+    }
+
+    #[test]
+    fn own_place_preserves_center_across_even_and_odd_sizes() {
+        let middle = |r: Rect| (r.x + r.width / 2, r.y + r.height / 2);
+        // Includes the 100% DPI 1080p case where DWM's 7px bottom frame makes a 260px dialog
+        // 253px tall (odd) inside an even-height tile.
+        let cases = [
+            (Rect::new(280, 592, 406, 253), Rect::new(88, 500, 884, 544)),
+            (Rect::new(280, 592, 405, 254), Rect::new(88, 500, 884, 544)),
+            (Rect::new(280, 592, 405, 253), Rect::new(88, 500, 885, 545)),
+            (Rect::new(280, 592, 406, 254), Rect::new(88, 500, 885, 545)),
+            (Rect::new(280, 592, 406, 254), Rect::new(88, 500, 884, 544)),
+        ];
+        for (from, tile) in cases {
+            let opening = Opening {
+                fingerprint: HandleFingerprint { hwnd: 1, pid: 1 },
+                app: (String::new(), String::new()),
+                made_ms: 0,
+                shown: None,
+                moved: Some((from, tile)),
+                monitor: Some(0),
+                minimum: None,
+                still: false,
+            };
+            let moved = Rect::new(tile.x + 60, tile.y - 20, tile.width, tile.height);
+            let restored = opening.own_place(moved).unwrap();
+            assert_eq!((restored.width, restored.height), (from.width, from.height));
+            assert_eq!(middle(restored), middle(moved));
+        }
     }
 }
