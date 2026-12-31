@@ -953,6 +953,26 @@ impl KeyboardHookGuard {
         }
     }
 
+    /// Enables or disables desktop EasyMotion jump-label key capture in the keyboard hook.
+    pub(crate) fn set_jump_mode(on: bool) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.router.set_jump_mode(on);
+            wake(state.hook_thread);
+        }
+    }
+
+    /// Synchronizes live App Switcher capture state in the keyboard hook.
+    pub(crate) fn set_switcher_active(hold: Option<crate::input::SwitcherHold>) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.router.set_switcher_active(hold);
+            wake(state.hook_thread);
+        }
+    }
+
     /// Whether a key has ended the overview, because the next ones belong to another app.
     pub(crate) fn has_left_overview() -> bool {
         KEYBOARD_STATE.lock().is_ok_and(|state| {

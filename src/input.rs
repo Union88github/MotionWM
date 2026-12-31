@@ -1,4 +1,5 @@
 mod bindings;
+pub mod labels;
 mod sequence;
 mod wheel;
 use crate::commands::ManagerCommand;
@@ -66,6 +67,7 @@ pub mod vk {
     pub const KEY_V: u16 = 0x56;
     pub const KEY_W: u16 = 0x57;
     pub const KEY_X: u16 = 0x58;
+    pub const OEM_3: u16 = 0xC0; // ` / ~
     pub const OEM_4: u16 = 0xDB; // [
     pub const OEM_6: u16 = 0xDD; // ]
     pub const OEM_PLUS: u16 = 0xBB;
@@ -154,6 +156,25 @@ pub enum InputAction {
     ToggleOverview,
     /// Go back to one, if they are still there (Escape or Enter).
     LeaveOverview,
+    /// Start desktop EasyMotion jump-label mode (Alt + J).
+    JumpWindow,
+    /// One alphanumeric label key pressed while Jump Mode or Overview jump labels are active.
+    JumpKey(char),
+    /// Backspace pressed while Jump Mode or Overview jump labels are active.
+    JumpBackspace,
+    /// Escape pressed while desktop Jump Mode is active.
+    CancelJump,
+    /// Open or step the live App Switcher (Alt + W / Alt + Shift + W / optional Alt + Tab).
+    SwitcherStep {
+        reverse: bool,
+        scope: Option<crate::config::SwitcherScope>,
+    },
+    /// Cycle instances inside the currently selected grouped App Switcher card.
+    SwitcherInstance { reverse: bool },
+    /// Commit the currently selected App Switcher target (modifier release / Enter / Space).
+    SwitcherCommit,
+    /// Cancel the App Switcher without changing focus (Escape).
+    SwitcherCancel,
     /// Show or hide the Windows taskbar (Alt + Shift + B).
     ToggleTaskbar,
     /// Reload TOML configuration (Alt + Shift + O).
@@ -230,6 +251,15 @@ struct Modifiers {
     ctrl: bool,
 }
 
+/// Which modifier is holding an interactive App Switcher session open.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SwitcherHold {
+    Alt,
+    Win,
+    /// Opened without a held modifier (e.g. IPC or bare key); commits on Enter/click.
+    Free,
+}
+
 /// Remember which side owned each key down until its matching release.
 #[derive(Clone, Debug)]
 pub struct HotkeyRouter {
@@ -257,6 +287,14 @@ pub struct HotkeyRouter {
     bare_win_enabled: bool,
     /// The displays show all of their workspaces. Some keys and the wheel work without Win then.
     in_overview: bool,
+    /// Whether letter/digit keys inside Overview emit `JumpKey` for EasyMotion labels.
+    overview_jump_labels: bool,
+    /// Desktop EasyMotion jump-label capture mode (`Alt+J`).
+    jump_mode: bool,
+    /// Active live App Switcher session and the modifier whose release commits it.
+    switcher_hold: Option<SwitcherHold>,
+    /// Opt-in: capture `Alt+Tab` / `Alt+Shift+Tab` for MotionWM's App Switcher.
+    replace_alt_tab: bool,
 }
 
 impl Default for HotkeyRouter {
@@ -284,6 +322,10 @@ impl HotkeyRouter {
             wheel_stepped: None,
             bare_win_enabled: true,
             in_overview: false,
+            overview_jump_labels: true,
+            jump_mode: false,
+            switcher_hold: None,
+            replace_alt_tab: false,
         }
     }
 
@@ -301,6 +343,30 @@ impl HotkeyRouter {
 
     pub fn in_overview(&self) -> bool {
         self.in_overview
+    }
+
+    pub fn set_jump_mode(&mut self, on: bool) {
+        self.jump_mode = on;
+    }
+
+    pub fn in_jump_mode(&self) -> bool {
+        self.jump_mode
+    }
+
+    pub fn set_switcher_active(&mut self, hold: Option<SwitcherHold>) {
+        self.switcher_hold = hold;
+    }
+
+    pub fn switcher_hold(&self) -> Option<SwitcherHold> {
+        self.switcher_hold
+    }
+
+    pub fn set_overview_jump_labels(&mut self, on: bool) {
+        self.overview_jump_labels = on;
+    }
+
+    pub fn set_replace_alt_tab(&mut self, on: bool) {
+        self.replace_alt_tab = on;
     }
 
     pub fn set_grabs_windows(&mut self, on: bool) {
@@ -385,6 +451,8 @@ impl HotkeyRouter {
         let niri_style = self.niri_style;
         let bare_win_enabled = self.bare_win_enabled;
         let in_overview = self.in_overview;
+        let overview_jump_labels = self.overview_jump_labels;
+        let replace_alt_tab = self.replace_alt_tab;
         *self = Self::new(self.resize_step_percent);
         self.mode_epoch = epoch.wrapping_add(1);
         self.bindings = bindings;
@@ -392,6 +460,8 @@ impl HotkeyRouter {
         self.niri_style = niri_style;
         self.bare_win_enabled = bare_win_enabled;
         self.in_overview = in_overview;
+        self.overview_jump_labels = overview_jump_labels;
+        self.replace_alt_tab = replace_alt_tab;
     }
 
     pub fn win_down(&self) -> bool {
@@ -515,13 +585,16 @@ impl HotkeyRouter {
     fn would_consume(&self, key: u16) -> bool {
         let held = self.modifiers();
         let Modifiers { shift, alt, ctrl } = held;
-        if (alt && key == vk::TAB)
+        if (alt && key == vk::TAB && !self.replace_alt_tab && self.switcher_hold.is_none())
             || self.is_held(vk::RWIN)
             || vk::is_modifier(key)
             || vk::is_button(key)
             || vk::is_wheel(key)
         {
             return false;
+        }
+        if self.jump_mode || self.switcher_hold.is_some() {
+            return true;
         }
         if let Some(bound) = self.is_bound(key, held) {
             return bound;
@@ -540,6 +613,9 @@ impl HotkeyRouter {
             return true;
         }
         if alt {
+            if key == vk::TAB && self.replace_alt_tab {
+                return true;
+            }
             return if shift {
                 matches!(
                     key,
@@ -547,6 +623,7 @@ impl HotkeyRouter {
                         | vk::KEY_T
                         | vk::KEY_S
                         | vk::KEY_M
+                        | vk::KEY_W
                         | vk::OEM_PLUS
                         | vk::OEM_MINUS
                         | vk::KEY_E
@@ -558,12 +635,18 @@ impl HotkeyRouter {
             } else {
                 matches!(
                     key,
-                    vk::KEY_T | vk::KEY_X | vk::KEY_P | vk::OEM_PLUS | vk::OEM_MINUS
+                    vk::KEY_T
+                        | vk::KEY_X
+                        | vk::KEY_P
+                        | vk::KEY_J
+                        | vk::KEY_W
+                        | vk::OEM_PLUS
+                        | vk::OEM_MINUS
                 )
             };
         }
         if self.in_overview {
-            return overview_key(key, shift) != InputAction::PassThrough;
+            return overview_key(key, shift, self.overview_jump_labels) != InputAction::PassThrough;
         }
         false
     }
@@ -581,8 +664,7 @@ impl HotkeyRouter {
     pub fn route_input(&mut self, ev: KeyEvent) -> (KeyDecision, Option<KeyboardInput>) {
         let decision = self.route(ev);
         let input = match decision.action {
-            InputAction::PassThrough => None,
-            InputAction::Consume => self.pending_binding.take(),
+            InputAction::PassThrough | InputAction::Consume => self.pending_binding.take(),
             action => Some(KeyboardInput::single(action)),
         };
         (decision, input)
@@ -629,10 +711,23 @@ impl HotkeyRouter {
                 }
                 return pass;
             }
-            return match std::mem::replace(&mut self.win, WinGesture::Up) {
+            let prev_win = std::mem::replace(&mut self.win, WinGesture::Up);
+            if self.switcher_hold == Some(SwitcherHold::Win) {
+                self.switcher_hold = None;
+                self.pending_binding = Some(KeyboardInput::single(InputAction::SwitcherCommit));
+                return match prev_win {
+                    WinGesture::MaskPending => KeyDecision {
+                        action: InputAction::PassThrough,
+                        mask: StartMask::Release,
+                    },
+                    _ => pass,
+                };
+            }
+            return match prev_win {
                 WinGesture::Bare => {
                     // Start or the launcher gets the next keys, even before it is there.
                     self.in_overview = false;
+                    self.jump_mode = false;
                     if self.bare_win_enabled {
                         KeyDecision {
                             action: InputAction::ToggleWincast,
@@ -661,6 +756,13 @@ impl HotkeyRouter {
         };
         if !ev.is_key_down {
             self.keys[index] = KeyState::Up;
+            if matches!(ev.vk, vk::ALT | vk::LALT | vk::RALT)
+                && self.switcher_hold == Some(SwitcherHold::Alt)
+                && !self.is_alt_held()
+            {
+                self.switcher_hold = None;
+                self.pending_binding = Some(KeyboardInput::single(InputAction::SwitcherCommit));
+            }
             return match state {
                 KeyState::Resize => KeyDecision::plain(InputAction::Release),
                 KeyState::Grab => KeyDecision::plain(InputAction::LetGo),
@@ -710,12 +812,23 @@ impl HotkeyRouter {
         }
 
         let action = self.binding(ev.vk);
+        if matches!(action, InputAction::SwitcherStep { .. }) && self.switcher_hold.is_none() {
+            self.switcher_hold = Some(if self.is_alt_held() {
+                SwitcherHold::Alt
+            } else if self.win_down() {
+                SwitcherHold::Win
+            } else {
+                SwitcherHold::Free
+            });
+        }
         self.held_direction = match action {
             InputAction::Command(
                 ManagerCommand::MoveDirection { .. }
                 | ManagerCommand::SwapDirection { .. }
                 | ManagerCommand::FocusDirection { .. },
-            ) => Some((ev.vk, action, now)),
+            )
+            | InputAction::SwitcherStep { .. }
+            | InputAction::SwitcherInstance { .. } => Some((ev.vk, action, now)),
             _ => None,
         };
         self.keys[index] = match action {
@@ -782,7 +895,15 @@ impl HotkeyRouter {
         let held = self.modifiers();
         let Modifiers { shift, alt, ctrl } = held;
         if alt && key == vk::TAB {
+            if self.replace_alt_tab || self.switcher_hold.is_some() {
+                self.jump_mode = false;
+                return InputAction::SwitcherStep {
+                    reverse: shift,
+                    scope: None,
+                };
+            }
             self.change_mode(bindings::Mode::Custom(None));
+            self.jump_mode = false;
             return InputAction::PassThrough;
         }
         if self.is_held(vk::RWIN) || vk::is_modifier(key) {
@@ -796,6 +917,66 @@ impl HotkeyRouter {
                 Some(grab) if is_plain_win && self.grabs_windows => InputAction::Grab(grab),
                 _ => InputAction::PassThrough,
             };
+        }
+
+        // Interactive live App Switcher capture takes priority over normal chords.
+        if self.switcher_hold.is_some() {
+            if alt && shift && !ctrl && !self.win_down() && key == vk::KEY_Q {
+                self.switcher_hold = None;
+                return InputAction::ExitManager;
+            }
+            if let Some(a) = self.configured_switcher_step(key, held) {
+                return a;
+            }
+            return match key {
+                vk::ESCAPE => {
+                    self.switcher_hold = None;
+                    InputAction::SwitcherCancel
+                }
+                vk::RETURN | vk::SPACE => {
+                    self.switcher_hold = None;
+                    InputAction::SwitcherCommit
+                }
+                vk::TAB | vk::KEY_W => InputAction::SwitcherStep {
+                    reverse: shift,
+                    scope: None,
+                },
+                vk::RIGHT | vk::KEY_L => InputAction::SwitcherStep {
+                    reverse: false,
+                    scope: None,
+                },
+                vk::LEFT | vk::KEY_H => InputAction::SwitcherStep {
+                    reverse: true,
+                    scope: None,
+                },
+                vk::DOWN | vk::KEY_J => InputAction::SwitcherInstance { reverse: false },
+                vk::UP | vk::KEY_K => InputAction::SwitcherInstance { reverse: true },
+                vk::OEM_3 => InputAction::SwitcherInstance { reverse: shift },
+                _ => InputAction::Consume,
+            };
+        }
+
+        // Desktop EasyMotion Jump Mode capture takes priority over normal typing.
+        if self.jump_mode {
+            if alt && shift && !ctrl && !self.win_down() && key == vk::KEY_Q {
+                self.jump_mode = false;
+                return InputAction::ExitManager;
+            }
+            if key == vk::ESCAPE {
+                self.jump_mode = false;
+                return InputAction::CancelJump;
+            }
+            if key == 0x08 {
+                return InputAction::JumpBackspace;
+            }
+            if !alt
+                && !ctrl
+                && !self.win_down()
+                && let Some(ch) = vk_to_label_char(key)
+            {
+                return InputAction::JumpKey(ch);
+            }
+            return InputAction::Consume;
         }
 
         if let Some(a) = self.configured(key, held) {
@@ -849,6 +1030,10 @@ impl HotkeyRouter {
                         InputAction::Command(ManagerCommand::ToggleScratchpad { slot: None })
                     }
                     vk::KEY_M => InputAction::Command(ManagerCommand::MoveToScratchpad),
+                    vk::KEY_W => InputAction::SwitcherStep {
+                        reverse: true,
+                        scope: None,
+                    },
                     vk::OEM_PLUS => InputAction::Command(ManagerCommand::ResizeStep {
                         axis: ResizeAxis::Height,
                         grow: true,
@@ -872,6 +1057,11 @@ impl HotkeyRouter {
                 vk::KEY_T => InputAction::Command(ManagerCommand::ToggleFloating),
                 vk::KEY_X => InputAction::Command(ManagerCommand::ToggleSplitAxis),
                 vk::KEY_P => InputAction::Command(ManagerCommand::TogglePause),
+                vk::KEY_J => InputAction::JumpWindow,
+                vk::KEY_W => InputAction::SwitcherStep {
+                    reverse: false,
+                    scope: None,
+                },
                 vk::OEM_PLUS => InputAction::Command(ManagerCommand::ResizeStep {
                     axis: ResizeAxis::Width,
                     grow: true,
@@ -885,7 +1075,7 @@ impl HotkeyRouter {
         }
 
         if self.in_overview {
-            let action = overview_key(key, shift);
+            let action = overview_key(key, shift, self.overview_jump_labels);
             // The next keys are for the app again, even before the overview is gone.
             self.in_overview = action != InputAction::LeaveOverview;
             return action;
@@ -1032,7 +1222,7 @@ impl HotkeyRouter {
 }
 
 /// What the keys do alone while the displays show all of their workspaces.
-fn overview_key(key: u16, shift: bool) -> InputAction {
+fn overview_key(key: u16, shift: bool, jump_labels: bool) -> InputAction {
     if let Some(direction) = vk_arrow_direction(key).filter(|_| !shift) {
         return InputAction::Command(ManagerCommand::FocusDirection { direction });
     }
@@ -1045,8 +1235,26 @@ fn overview_key(key: u16, shift: bool) -> InputAction {
                 takes_window: false,
             })
         }
+        0x08 if jump_labels => InputAction::JumpBackspace,
+        _ if jump_labels && !shift => vk_to_label_char(key)
+            .map(InputAction::JumpKey)
+            .unwrap_or_else(|| {
+                if vk::types(key) {
+                    InputAction::Consume
+                } else {
+                    InputAction::PassThrough
+                }
+            }),
         _ if vk::types(key) => InputAction::Consume,
         _ => InputAction::PassThrough,
+    }
+}
+
+fn vk_to_label_char(key: u16) -> Option<char> {
+    match key {
+        0x30..=0x39 => Some((b'0' + (key - 0x30) as u8) as char),
+        0x41..=0x5A => Some((b'a' + (key - 0x41) as u8) as char),
+        _ => None,
     }
 }
 
@@ -1261,14 +1469,18 @@ mod tests {
             (vk::DOWN, focus(Direction::Down)),
             (vk::PAGE_UP, step(false)),
             (vk::PAGE_DOWN, step(true)),
-            (A, InputAction::Consume),
-            (vk::KEY_5, InputAction::Consume),
+            (A, InputAction::JumpKey('a')),
+            (vk::KEY_5, InputAction::JumpKey('5')),
             (vk::OEM_PLUS, InputAction::Consume),
             (PRINT_SCREEN, InputAction::PassThrough),
             (VOLUME_UP, InputAction::PassThrough),
         ] {
             assert_eq!(tap(&mut router, vk), action, "{vk:#x}");
         }
+        router.set_overview_jump_labels(false);
+        assert_eq!(tap(&mut router, A), InputAction::Consume);
+        assert_eq!(tap(&mut router, vk::KEY_5), InputAction::Consume);
+        router.set_overview_jump_labels(true);
         // The next keys are for the app again, even before the overview is gone. A second
         // Escape must not open it again.
         for vk in [vk::ESCAPE, vk::RETURN] {

@@ -42,6 +42,8 @@ pub(crate) struct Session {
     special_monitor_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_from_tiling: Vec<WindowId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    focus_mru: Vec<WindowId>,
 }
 
 #[derive(Default)]
@@ -132,6 +134,7 @@ impl Session {
             named_scratchpad_names,
             special_monitor_key,
             pinned_from_tiling: model.pinned_from_tiling.clone(),
+            focus_mru: model.focus_mru.clone(),
         }
     }
 
@@ -682,6 +685,13 @@ impl Session {
             .filter_map(|old| ids.get(&old).copied())
             .filter(|&id| next.has_pinned_state(id))
             .collect();
+        next.focus_mru = self
+            .focus_mru
+            .into_iter()
+            .filter_map(|old| ids.get(&old).copied())
+            .filter(|id| next.windows.contains_key(id))
+            .collect();
+        next.sync_focus_mru();
         true
     }
 }
@@ -783,6 +793,13 @@ impl Disconnected {
             &fallback_named,
             &old.pinned_from_tiling,
         );
+        next.focus_mru = old
+            .focus_mru
+            .iter()
+            .copied()
+            .filter(|id| next.windows.contains_key(id))
+            .collect();
+        next.sync_focus_mru();
         if let Some(focused) = old.focused_window()
             && let Some(win) = next.window(focused).copied()
             && !matches!(win.mode, WindowMode::Minimized { .. })

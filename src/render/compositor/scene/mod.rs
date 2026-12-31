@@ -26,6 +26,7 @@ mod prepare;
 mod presentation;
 mod stage;
 mod stand_by;
+mod switcher;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -514,6 +515,10 @@ pub struct HybridCompositor {
     /// All workspaces of each display, while the user looks at them.
     views: Vec<overview::View>,
     unseen_views: Option<overview::Unseen>,
+    /// Native GPU-composited jump badges mounted inside the open Overview views.
+    overview_badges: HashMap<WindowId, overview::OverviewBadgeSpec>,
+    /// Live DComp App Switcher popup overlay, while open.
+    switcher: Option<switcher::SwitcherScene>,
     pool: GpuTexturePool,
     edge_fills: EdgeFills,
     app_colors: app_color::AppColors,
@@ -583,6 +588,8 @@ impl HybridCompositor {
             carriers: Vec::new(),
             views: Vec::new(),
             unseen_views: None,
+            overview_badges: HashMap::new(),
+            switcher: None,
             pool,
             edge_fills: EdgeFills::default(),
             app_colors: app_color::AppColors::default(),

@@ -907,6 +907,8 @@ impl LiveSession {
                 }
                 match action {
                     InputAction::ToggleWincast => {
+                        self.cancel_jump();
+                        self.cancel_switcher();
                         let Some(message_name) = self
                             .config
                             .input
@@ -1055,6 +1057,18 @@ impl LiveSession {
                     }
                     InputAction::ToggleOverview => self.toggle_overview(now_ns),
                     InputAction::LeaveOverview => self.leave_overview(),
+                    InputAction::JumpWindow => self.start_jump_window(),
+                    InputAction::JumpKey(ch) => self.handle_jump_key(ch, now_ns),
+                    InputAction::JumpBackspace => self.handle_jump_backspace(),
+                    InputAction::CancelJump => self.cancel_jump(),
+                    InputAction::SwitcherStep { reverse, scope } => {
+                        self.switcher_step(reverse, scope, false);
+                    }
+                    InputAction::SwitcherInstance { reverse } => {
+                        self.switcher_step_instance(reverse);
+                    }
+                    InputAction::SwitcherCommit => self.switcher_commit(now_ns),
+                    InputAction::SwitcherCancel => self.cancel_switcher(),
                     InputAction::ToggleTaskbar => {
                         if let Err(err) = self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns)
                         {
@@ -1219,6 +1233,14 @@ impl LiveSession {
                 }
                 CompatCommand::ToggleOverview => {
                     self.toggle_overview(now_ns);
+                    continue;
+                }
+                CompatCommand::JumpWindow => {
+                    self.start_jump_window();
+                    continue;
+                }
+                CompatCommand::Switcher { reverse, scope } => {
+                    self.switcher_step(reverse, scope, true);
                     continue;
                 }
                 CompatCommand::ToggleTaskbar => {
