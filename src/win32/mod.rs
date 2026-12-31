@@ -116,6 +116,17 @@ pub struct RaisedWindow {
     pub above: Vec<isize>,
 }
 
+/// How the backend hides a managed window that should not be visible on screen.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum HideMode {
+    /// Explorer shell cloak (`DWM_CLOAKED_SHELL`): invisible on screen, stays in taskbar & Alt+Tab.
+    #[default]
+    Cloak,
+    /// Explorer shell cloak (for non-minimized windows) plus taskbar & Alt+Tab hiding,
+    /// keeping `WS_VISIBLE` and live DWM thumbnails intact for Overview and animations.
+    Hide,
+}
+
 /// Platform abstraction over native Win32 window placement, cloaking, bounds queries,
 /// decorations, and handle identity verification.
 pub trait PlatformBackend {
@@ -133,6 +144,10 @@ pub trait PlatformBackend {
         self.cloak_state(hwnd).is_some_and(CloakState::is_uncloaked)
     }
     fn owns_shell_cloak(&self, _fp: HandleFingerprint) -> bool {
+        false
+    }
+    /// Whether this manager currently hides `fp` from the Windows taskbar and Alt+Tab.
+    fn is_hidden_from_switcher(&self, _fp: HandleFingerprint) -> bool {
         false
     }
     fn is_window_maximized(&self, hwnd: isize) -> bool;
@@ -159,6 +174,15 @@ pub trait PlatformBackend {
         self.set_bounds(fp, target)
     }
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError>;
+    /// Hides `fp` using `mode` (`Cloak` keeps taskbar & Alt+Tab; `Hide` removes from both).
+    fn set_hidden_with_mode(
+        &mut self,
+        fp: HandleFingerprint,
+        mode: HideMode,
+    ) -> Result<(), PlatformError> {
+        let _ = mode;
+        self.set_cloaked(fp, true)
+    }
     fn restore_visibility(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
         self.set_cloaked(fp, false)
     }
@@ -233,6 +257,10 @@ pub struct Win32Backend {
     border_overlays: border_overlay::BorderOverlays,
     /// Windows that have not answered yet, whether they were asked to show up, and when.
     unanswered: std::collections::HashMap<HandleFingerprint, (bool, std::time::Instant)>,
+    /// In-flight off-thread `SetWindowLongW(GWL_EXSTYLE)` writes so a hung app never stalls
+    /// the controller thread or spawns duplicate blocked workers.
+    switcher_writes:
+        std::collections::HashMap<HandleFingerprint, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// When the current command began to wait for apps, and how long it has waited.
     waited: Option<(std::time::Instant, std::time::Duration)>,
     /// How small some windows can get, for those that were asked before.
@@ -464,6 +492,263 @@ impl Win32Backend {
         }
         self.waited = Some((since, spent + begun.elapsed()));
         answered
+    }
+
+    #[cfg(windows)]
+    fn set_swp_visibility(
+        &mut self,
+        fp: HandleFingerprint,
+        hide: bool,
+        changed_mind: bool,
+    ) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+        };
+
+        let hwnd = HWND(fp.hwnd as *mut _);
+        let visibility = if hide { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_ASYNCWINDOWPOS
+                    | SWP_NOACTIVATE
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | visibility,
+            )
+        }
+        .map_err(|e| PlatformError::ApiFailed {
+            api: "SetWindowPos(visibility)",
+            code: e.code().0,
+        })?;
+        // A busy app must not hold up the command and every other window.
+        let answered = self.wait_for(|| unsafe { IsWindowVisible(hwnd) }.as_bool() != hide);
+        if !answered || changed_mind {
+            self.unanswered
+                .retain(|&fp, _| Self::current_pid(fp.hwnd) == Some(fp.pid));
+            let asked = (!hide, std::time::Instant::now());
+            self.unanswered.insert(fp, asked);
+        }
+        if !answered {
+            return Err(PlatformError::NoAnswer(fp.hwnd));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn apply_visibility(
+        &mut self,
+        fp: HandleFingerprint,
+        cloaked: bool,
+        mode: HideMode,
+    ) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DWM_CLOAKED_APP, DWM_CLOAKED_SHELL, DWMWA_CLOAK, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        let hwnd = HWND(fp.hwnd as *mut _);
+        let state = shell::cloak_state(hwnd)?;
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let local = fp.pid == std::process::id();
+        let owns_cloak = shell::owns_cloak(fp);
+        // An earlier request for the opposite can still be on its way.
+        let asked = self.unanswered.remove(&fp);
+        let changed_mind = asked.is_some_and(|(show, _)| show == cloaked);
+        if let Some((show, at)) = asked
+            && !changed_mind
+            && visible == cloaked
+            && at.elapsed() < ASK_AGAIN
+        {
+            self.unanswered.insert(fp, (show, at));
+            return Err(PlatformError::NoAnswer(fp.hwnd));
+        }
+
+        if cloaked && mode == HideMode::Hide {
+            if !visible {
+                if changed_mind {
+                    self.set_swp_visibility(fp, true, true)?;
+                }
+                return Ok(());
+            }
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                if owns_cloak && (state & DWM_CLOAKED_SHELL) != 0 {
+                    let had_switcher_hide = shell::owns_switcher_hide(fp);
+                    if had_switcher_hide {
+                        self.set_switcher_hidden(fp, false)?;
+                    }
+                    if self.set_shell_cloak(fp, false, had_switcher_hide).is_ok()
+                        && (shell::cloak_state(hwnd).unwrap_or(state) & DWM_CLOAKED_SHELL) == 0
+                    {
+                        shell::clear_marker(hwnd);
+                    }
+                }
+                return self.set_switcher_hidden(fp, true);
+            }
+            if !owns_cloak && state != 0 && !(local && (state & DWM_CLOAKED_APP) != 0) {
+                // Already cloaked by another owner (such as a foreign virtual desktop).
+                return Ok(());
+            }
+            if local {
+                if (state & DWM_CLOAKED_APP) == 0 {
+                    let val = 1u32;
+                    unsafe {
+                        DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_CLOAK,
+                            (&val as *const u32).cast(),
+                            std::mem::size_of::<u32>() as u32,
+                        )
+                    }
+                    .map_err(|e| PlatformError::ApiFailed {
+                        api: "DwmSetWindowAttribute(DWMWA_CLOAK)",
+                        code: e.code().0,
+                    })?;
+                }
+            } else if (state & DWM_CLOAKED_SHELL) == 0 {
+                // If Explorer restarted while our switcher hide was active, temporarily restore
+                // the original style so Explorer registers an IApplicationView we can cloak.
+                let had_switcher_hide = shell::owns_switcher_hide(fp);
+                if had_switcher_hide {
+                    self.set_switcher_hidden(fp, false)?;
+                }
+                if self.set_shell_cloak(fp, true, had_switcher_hide).is_err() {
+                    shell::clear_marker(hwnd);
+                    // Fallback for shell-less legacy apps: SWP_HIDEWINDOW hides from switchers too.
+                    self.set_swp_visibility(fp, true, changed_mind)?;
+                    return Ok(());
+                }
+            }
+            if let Err(
+                err @ (PlatformError::HandleInvalidOrReused(_) | PlatformError::NoAnswer(_)),
+            ) = self.set_switcher_hidden(fp, true)
+            {
+                return Err(err);
+            }
+            return Ok(());
+        }
+
+        let had_switcher_hide = shell::owns_switcher_hide(fp);
+        let switcher_err = if had_switcher_hide {
+            self.set_switcher_hidden(fp, false).err()
+        } else {
+            None
+        };
+        if let Some(err @ PlatformError::HandleInvalidOrReused(_)) = switcher_err {
+            return Err(err);
+        }
+        let wait_for_view = had_switcher_hide && switcher_err.is_none();
+
+        if cloaked {
+            if state != 0 && !changed_mind {
+                return match switcher_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
+            }
+            // SWP_HIDEWINDOW can replace a live Chromium thumbnail with an app icon.
+            if !local && self.set_shell_cloak(fp, true, wait_for_view).is_ok() {
+                return match switcher_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
+            }
+            // A window that was hidden through an earlier Explorer still has it.
+            shell::clear_marker(hwnd);
+        } else if owns_cloak {
+            if (state & DWM_CLOAKED_SHELL) != 0 {
+                match self.set_shell_cloak(fp, false, wait_for_view) {
+                    Ok(()) => {
+                        if (shell::cloak_state(hwnd)? & DWM_CLOAKED_SHELL) != 0 {
+                            return Err(PlatformError::AccessDenied(fp.hwnd));
+                        }
+                    }
+                    Err(err) => return Err(switcher_err.unwrap_or(err)),
+                }
+            }
+            if !self.preserve_cloak_marker {
+                shell::clear_marker(hwnd);
+            }
+            return match switcher_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        } else if visible
+            && state == DWM_CLOAKED_SHELL
+            && Self::process_name_from_toolhelp(fp.pid).is_some_and(|name| {
+                [
+                    "SearchHost",
+                    "ShellExperienceHost",
+                    "ShellHost",
+                    "StartMenuExperienceHost",
+                ]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n))
+            })
+        {
+            // Earlier versions could journal an open Search or Start surface.
+            // Windows owns this cloak and the HWND has no MotionWM marker.
+            // Retire the obsolete record without showing a shell flyout.
+            return match switcher_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        } else if state != 0 && !(local && state == DWM_CLOAKED_APP) {
+            // For example, the user moved the app to a different virtual desktop.
+            return Err(switcher_err.unwrap_or(PlatformError::AccessDenied(fp.hwnd)));
+        } else if state == 0 && visible && !changed_mind {
+            return match switcher_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        }
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        if local {
+            if cloaked || (state & DWM_CLOAKED_APP) != 0 {
+                let val = u32::from(cloaked);
+                unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_CLOAK,
+                        (&val as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    )
+                }
+                .map_err(|e| PlatformError::ApiFailed {
+                    api: "DwmSetWindowAttribute(DWMWA_CLOAK)",
+                    code: e.code().0,
+                })?;
+            }
+            if !cloaked && (!visible || changed_mind) {
+                self.set_swp_visibility(fp, false, changed_mind)?;
+            }
+        } else if visible == cloaked || changed_mind {
+            // Shell-less apps and windows hidden via SWP_HIDEWINDOW.
+            self.set_swp_visibility(fp, cloaked, changed_mind)?;
+        }
+        let hidden = !unsafe { IsWindowVisible(hwnd) }.as_bool() || shell::cloak_state(hwnd)? != 0;
+        if hidden != cloaked {
+            return Err(switcher_err.unwrap_or(PlatformError::AccessDenied(fp.hwnd)));
+        }
+        match switcher_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn is_revealed(&self, fp: HandleFingerprint) -> bool {
@@ -862,7 +1147,10 @@ impl Win32Backend {
         };
         let h = HWND(hwnd as *mut _);
         let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
-        let ex_style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        let raw_ex_style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        let ex_style = Self::current_pid(hwnd)
+            .map(|pid| shell::effective_ex_style(HandleFingerprint { hwnd, pid }, raw_ex_style))
+            .unwrap_or(raw_ex_style);
         style & WS_CHILD.0 == 0
             && (style & WS_THICKFRAME.0 != 0 || style & WS_CAPTION.0 == WS_CAPTION.0)
             && ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
@@ -986,7 +1274,8 @@ impl Win32Backend {
             return None;
         }
 
-        let ex_style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        let raw_ex_style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        let ex_style = shell::effective_ex_style(HandleFingerprint { hwnd, pid }, raw_ex_style);
         let is_tool_window = (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0;
         let is_popup = (style & WS_POPUP.0) != 0;
         let is_resizable = (style & WS_THICKFRAME.0) != 0;
@@ -1221,6 +1510,10 @@ impl PlatformBackend for Win32Backend {
         shell::owns_cloak(fp)
     }
 
+    fn is_hidden_from_switcher(&self, fp: HandleFingerprint) -> bool {
+        shell::is_switcher_hidden(fp)
+    }
+
     fn is_window_hidden(&self, hwnd: isize) -> bool {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
@@ -1324,6 +1617,7 @@ impl PlatformBackend for Win32Backend {
             && self.is_window_valid(fp)
             && !self.is_window_hidden(fp.hwnd)
             && self.is_uncloaked(fp.hwnd)
+            && !shell::owns_switcher_hide(fp)
         {
             let asked = (false, std::time::Instant::now());
             self.unanswered.insert(fp, asked);
@@ -1341,142 +1635,15 @@ impl PlatformBackend for Win32Backend {
     }
 
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError> {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::Graphics::Dwm::{
-            DWM_CLOAKED_APP, DWM_CLOAKED_SHELL, DWMWA_CLOAK, DwmSetWindowAttribute,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IsWindowVisible, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
-        };
+        self.apply_visibility(fp, cloaked, HideMode::Cloak)
+    }
 
-        if !self.is_window_valid(fp) {
-            return Err(PlatformError::HandleInvalidOrReused(fp));
-        }
-        let hwnd = HWND(fp.hwnd as *mut _);
-        let state = shell::cloak_state(hwnd)?;
-        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-        let local = fp.pid == std::process::id();
-        let reveal_shell = !cloaked && shell::owns_cloak(fp);
-        // An earlier request for the opposite can still be on its way.
-        let asked = self.unanswered.remove(&fp);
-        let changed_mind = asked.is_some_and(|(show, _)| show == cloaked);
-        if let Some((show, at)) = asked
-            && !changed_mind
-            && visible == cloaked
-            && at.elapsed() < ASK_AGAIN
-        {
-            self.unanswered.insert(fp, (show, at));
-            return Err(PlatformError::NoAnswer(fp.hwnd));
-        }
-        if cloaked {
-            if (!visible || state != 0) && !changed_mind {
-                return Ok(());
-            }
-            // SWP_HIDEWINDOW can replace a live Chromium thumbnail with an app icon.
-            if !local {
-                if self.set_shell_cloak(fp, true).is_ok() {
-                    return Ok(());
-                }
-                // A window that was hidden through an earlier Explorer still has it.
-                shell::clear_marker(hwnd);
-            }
-        } else if reveal_shell {
-            if (state & DWM_CLOAKED_SHELL) != 0 {
-                self.set_shell_cloak(fp, false)?;
-                if (shell::cloak_state(hwnd)? & DWM_CLOAKED_SHELL) != 0 {
-                    return Err(PlatformError::AccessDenied(fp.hwnd));
-                }
-            }
-            if !self.preserve_cloak_marker {
-                shell::clear_marker(hwnd);
-            }
-            return Ok(());
-        } else if visible
-            && state == DWM_CLOAKED_SHELL
-            && Self::process_name_from_toolhelp(fp.pid).is_some_and(|name| {
-                [
-                    "SearchHost",
-                    "ShellExperienceHost",
-                    "ShellHost",
-                    "StartMenuExperienceHost",
-                ]
-                .iter()
-                .any(|n| name.eq_ignore_ascii_case(n))
-            })
-        {
-            // Earlier versions could journal an open Search or Start surface.
-            // Windows owns this cloak and the HWND has no MotionWM marker.
-            // Retire the obsolete record without showing a shell flyout.
-            return Ok(());
-        } else if state != 0 && !(local && state == DWM_CLOAKED_APP) {
-            // For example, the user moved the app to a different virtual desktop.
-            return Err(PlatformError::AccessDenied(fp.hwnd));
-        } else if state == 0 && visible && !changed_mind {
-            return Ok(());
-        }
-
-        if !self.is_window_valid(fp) {
-            return Err(PlatformError::HandleInvalidOrReused(fp));
-        }
-        if local {
-            let val = u32::from(cloaked);
-            unsafe {
-                DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_CLOAK,
-                    (&val as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                )
-            }
-            .map_err(|e| PlatformError::ApiFailed {
-                api: "DwmSetWindowAttribute(DWMWA_CLOAK)",
-                code: e.code().0,
-            })?;
-        } else if visible == cloaked || changed_mind {
-            // Shell-less apps and windows hidden by older MotionWM builds.
-            let visibility = if cloaked {
-                SWP_HIDEWINDOW
-            } else {
-                SWP_SHOWWINDOW
-            };
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_ASYNCWINDOWPOS
-                        | SWP_NOACTIVATE
-                        | SWP_NOMOVE
-                        | SWP_NOSIZE
-                        | SWP_NOZORDER
-                        | visibility,
-                )
-            }
-            .map_err(|e| PlatformError::ApiFailed {
-                api: "SetWindowPos(visibility)",
-                code: e.code().0,
-            })?;
-            // A busy app must not hold up the command and every other window.
-            let answered = self.wait_for(|| unsafe { IsWindowVisible(hwnd) }.as_bool() != cloaked);
-            if !answered || changed_mind {
-                self.unanswered
-                    .retain(|&fp, _| Self::current_pid(fp.hwnd) == Some(fp.pid));
-                let asked = (!cloaked, std::time::Instant::now());
-                self.unanswered.insert(fp, asked);
-            }
-            if !answered {
-                return Err(PlatformError::NoAnswer(fp.hwnd));
-            }
-        }
-        let hidden = !unsafe { IsWindowVisible(hwnd) }.as_bool() || shell::cloak_state(hwnd)? != 0;
-        if hidden != cloaked {
-            return Err(PlatformError::AccessDenied(fp.hwnd));
-        }
-        Ok(())
+    fn set_hidden_with_mode(
+        &mut self,
+        fp: HandleFingerprint,
+        mode: HideMode,
+    ) -> Result<(), PlatformError> {
+        self.apply_visibility(fp, true, mode)
     }
 
     fn raise_hidden(&mut self, windows: &[HandleFingerprint]) -> Vec<RaisedWindow> {
@@ -1739,5 +1906,146 @@ mod tests {
         pump();
         assert!(!backend.is_window_maximized(visible_fp.hwnd));
         let _ = unsafe { DestroyWindow(visible) };
+    }
+
+    #[test]
+    fn hide_mode_hides_and_restores_normal_and_minimized_windows_without_unminimizing() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongW, MSG, PM_REMOVE,
+            PeekMessageW, TranslateMessage, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                let _ = windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+            }
+        };
+
+        let pid = std::process::id();
+        let mut backend = Win32Backend::new();
+
+        let normal = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("motionwm-hide-normal"),
+                WS_VISIBLE | WS_OVERLAPPEDWINDOW,
+                30_000,
+                30_000,
+                260,
+                180,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let minimized = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("motionwm-hide-min"),
+                WS_VISIBLE | WS_OVERLAPPEDWINDOW | WS_MINIMIZE,
+                30_000,
+                30_000,
+                260,
+                180,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        pump();
+        let normal_fp = HandleFingerprint {
+            hwnd: normal.0 as isize,
+            pid,
+        };
+        let min_fp = HandleFingerprint {
+            hwnd: minimized.0 as isize,
+            pid,
+        };
+        let orig_normal_ex = unsafe { GetWindowLongW(normal, GWL_EXSTYLE) } as u32;
+        let orig_min_ex = unsafe { GetWindowLongW(minimized, GWL_EXSTYLE) } as u32;
+
+        assert!(!backend.is_window_hidden(normal_fp.hwnd));
+        assert!(!backend.is_window_hidden(min_fp.hwnd));
+        assert!(backend.is_window_minimized(min_fp.hwnd));
+        assert!(!backend.is_hidden_from_switcher(normal_fp));
+        assert!(!backend.is_hidden_from_switcher(min_fp));
+
+        backend
+            .set_hidden_with_mode(normal_fp, HideMode::Hide)
+            .unwrap();
+        backend
+            .set_hidden_with_mode(min_fp, HideMode::Hide)
+            .unwrap();
+        pump();
+        assert!(
+            !backend.is_window_hidden(normal_fp.hwnd),
+            "HideMode::Hide must keep WS_VISIBLE so Overview DWM thumbnails stay live"
+        );
+        assert!(!backend.is_uncloaked(normal_fp.hwnd));
+        assert!(backend.is_hidden_from_switcher(normal_fp));
+        let hidden_normal_ex = unsafe { GetWindowLongW(normal, GWL_EXSTYLE) } as u32;
+        assert_ne!(hidden_normal_ex & WS_EX_TOOLWINDOW.0, 0);
+        assert_eq!(hidden_normal_ex & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(
+            shell::effective_ex_style(normal_fp, hidden_normal_ex),
+            orig_normal_ex
+        );
+
+        assert!(!backend.is_window_hidden(min_fp.hwnd));
+        assert!(backend.is_hidden_from_switcher(min_fp));
+        assert!(
+            backend.is_window_minimized(min_fp.hwnd),
+            "hiding a minimized window preserves WS_MINIMIZE"
+        );
+
+        // Switching Hide -> Cloak restores switcher visibility while keeping the window cloaked.
+        backend
+            .set_hidden_with_mode(normal_fp, HideMode::Cloak)
+            .unwrap();
+        pump();
+        assert!(!backend.is_uncloaked(normal_fp.hwnd));
+        assert!(!backend.is_hidden_from_switcher(normal_fp));
+        assert_eq!(
+            unsafe { GetWindowLongW(normal, GWL_EXSTYLE) } as u32,
+            orig_normal_ex
+        );
+
+        // Re-hide then reveal both windows cleanly.
+        backend
+            .set_hidden_with_mode(normal_fp, HideMode::Hide)
+            .unwrap();
+        backend.set_cloaked(normal_fp, false).unwrap();
+        backend.set_cloaked(min_fp, false).unwrap();
+        pump();
+        assert!(!backend.is_window_hidden(normal_fp.hwnd));
+        assert!(backend.is_uncloaked(normal_fp.hwnd));
+        assert!(!backend.is_hidden_from_switcher(normal_fp));
+        assert_eq!(
+            unsafe { GetWindowLongW(normal, GWL_EXSTYLE) } as u32,
+            orig_normal_ex
+        );
+        assert!(!backend.is_window_hidden(min_fp.hwnd));
+        assert!(!backend.is_hidden_from_switcher(min_fp));
+        assert_eq!(
+            unsafe { GetWindowLongW(minimized, GWL_EXSTYLE) } as u32,
+            orig_min_ex
+        );
+        assert!(
+            backend.is_window_minimized(min_fp.hwnd),
+            "restoring visibility of a minimized window does not unminimize it"
+        );
+
+        let _ = unsafe { DestroyWindow(normal) };
+        let _ = unsafe { DestroyWindow(minimized) };
     }
 }
