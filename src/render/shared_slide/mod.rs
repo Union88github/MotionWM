@@ -26,8 +26,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, SM_CXBORDER};
+use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
 use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
 use super::d3d11::D3d11Context;
@@ -1509,12 +1508,8 @@ impl SlideDevice {
                     size_of::<i32>() as u32,
                 )
             }
-            .is_err()
-            {
-                let dpi = unsafe { GetDpiForWindow(hwnd) };
-                thickness = unsafe { GetSystemMetricsForDpi(SM_CXBORDER, dpi.max(96)) };
-            }
-            if let Some((axis, crop)) = divider_border_crop(frame, end.rect, thickness)
+            .is_ok()
+                && let Some((axis, crop)) = divider_border_crop(frame, end.rect, thickness)
                 && let Ok((visual, image)) = self.thumbnail(
                     scene.destination,
                     hwnd,

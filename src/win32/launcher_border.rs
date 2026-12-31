@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 
+use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute,
@@ -13,13 +14,14 @@ use windows::Win32::Graphics::Gdi::{
     SetDCBrushColor, SetWindowRgn, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST,
-    LWA_ALPHA, RegisterClassW, SM_CXBORDER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    IsWindow, LWA_ALPHA, RegisterClassW, SM_CXBORDER, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -47,6 +49,17 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     LRESULT(0)
 }
 
+fn is_pre_win11() -> bool {
+    static PRE_WIN11: OnceLock<bool> = OnceLock::new();
+    *PRE_WIN11.get_or_init(|| {
+        let mut version = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        unsafe { RtlGetVersion(&mut version) }.is_ok() && version.dwBuildNumber < 22000
+    })
+}
+
 impl LauncherBorder {
     pub(crate) fn show(
         owner: isize,
@@ -67,6 +80,9 @@ impl LauncherBorder {
         }
         .is_err()
         {
+            if !is_pre_win11() || !unsafe { IsWindow(Some(target)) }.as_bool() {
+                return None;
+            }
             thickness = unsafe { GetSystemMetricsForDpi(SM_CXBORDER, dpi.max(96)) };
         }
         let t = thickness.clamp(1, 3);
