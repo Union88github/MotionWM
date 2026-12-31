@@ -169,7 +169,10 @@ pub(crate) mod win_sched {
                 .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
                 .ok()?;
             let proc = GetProcAddress(module, s!("DCompositionGetFrameId"))?;
-            Some(std::mem::transmute::<_, GetFrameIdFn>(proc))
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetFrameIdFn,
+            >(proc))
         }))?;
         let mut id = 0u64;
         unsafe { func(kind, &mut id) }.is_ok().then_some(id)
@@ -183,7 +186,10 @@ pub(crate) mod win_sched {
                 .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
                 .ok()?;
             let proc = GetProcAddress(module, s!("DCompositionGetStatistics"))?;
-            Some(std::mem::transmute::<_, GetStatisticsFn>(proc))
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetStatisticsFn,
+            >(proc))
         }) else {
             return false;
         };

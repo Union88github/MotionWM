@@ -31,7 +31,10 @@ pub fn wait_for_compositor_clock(timeout_ms: u32) -> ClockWaitResult {
             .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
             .ok()?;
         let proc = GetProcAddress(module, s!("DCompositionWaitForCompositorClock"))?;
-        Some(std::mem::transmute::<_, WaitFn>(proc))
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            WaitFn,
+        >(proc))
     });
 
     if let Some(wait) = func {
@@ -72,7 +75,10 @@ pub fn set_compositor_clock_boost(enable: bool) -> bool {
             .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
             .ok()?;
         let proc = GetProcAddress(module, s!("DCompositionBoostCompositorClock"))?;
-        Some(std::mem::transmute::<_, BoostFn>(proc))
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            BoostFn,
+        >(proc))
     });
 
     if let Some(boost) = func {
