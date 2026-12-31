@@ -600,3 +600,281 @@ fn switcher_preserves_window_aspect_ratios_and_wraps_balanced_multi_row_grid() {
         "pixel-width-balanced rows should not leave huge empty wings: {widths:?}"
     );
 }
+
+#[test]
+fn review_regressions_input_capture_jump_toggle_manual_overview_and_epoch_guard() {
+    // 1. Shortcut sequence containing `switcher --next` establishes hold, stamps epoch, and
+    //    commits cleanly on Alt release.
+    let cfg = MotionConfig::from_toml_str(
+        r#"
+        [bindings]
+        "Alt+W" = "switcher --next ; mode default"
+        "Win+J" = "jump-window ; mode default"
+        "#,
+    )
+    .unwrap();
+    let mut router = HotkeyRouter::default();
+    router.configure(&cfg).unwrap();
+
+    let _ = router.route_input(down(vk::LALT));
+    let (d_seq, i_seq) = router.route_input(down(vk::KEY_W));
+    assert!(d_seq.consume(false));
+    let seq_input = i_seq.expect("sequence binding must queue switcher actions");
+    let epoch1 = seq_input
+        .switcher_epoch()
+        .expect("switcher sequence must carry a session epoch");
+    assert_eq!(router.switcher_hold(), Some(SwitcherHold::Alt));
+    let seq_actions: Vec<_> = seq_input.into_actions().collect();
+    assert!(matches!(
+        seq_actions.first(),
+        Some(InputAction::SwitcherStep {
+            reverse: false,
+            scope: None
+        })
+    ));
+    let _ = router.route_input(up(vk::KEY_W));
+
+    // Repeated press of the sequence chord while switcher is open steps without re-running sequence.
+    let (_, i_step2) = router.route_input(down(vk::KEY_W));
+    assert_eq!(
+        i_step2.unwrap().into_actions().collect::<Vec<_>>(),
+        vec![InputAction::SwitcherStep {
+            reverse: false,
+            scope: None
+        }]
+    );
+    let _ = router.route_input(up(vk::KEY_W));
+
+    // Releasing Alt commits session 1 and stamps epoch 1.
+    let (d_up, i_commit1) = router.route_input(up(vk::LALT));
+    assert!(!d_up.consume(false));
+    let commit1 = i_commit1.expect("releasing Alt must commit sequence-opened switcher");
+    assert_eq!(commit1.switcher_epoch(), Some(epoch1));
+    assert_eq!(
+        commit1.into_actions().collect::<Vec<_>>(),
+        vec![InputAction::SwitcherCommit]
+    );
+    assert_eq!(router.switcher_hold(), None);
+
+    // 2. Stale commit from session 1 must NOT clear the hold of a newer session 2.
+    let _ = router.route_input(down(vk::LALT));
+    let (_, i_s2) = router.route_input(down(vk::KEY_W));
+    let epoch2 = i_s2.unwrap().switcher_epoch().unwrap();
+    assert_ne!(epoch1, epoch2);
+    assert_eq!(router.switcher_hold(), Some(SwitcherHold::Alt));
+    assert!(!router.clear_switcher_active_if(Some(epoch1)));
+    assert_eq!(
+        router.switcher_hold(),
+        Some(SwitcherHold::Alt),
+        "stale session 1 clear must preserve session 2 hold"
+    );
+    assert!(router.clear_switcher_active_if(Some(epoch2)));
+    assert_eq!(router.switcher_hold(), None);
+    let _ = router.route_input(up(vk::KEY_W));
+    let _ = router.route_input(up(vk::LALT));
+
+    // 3. Native Alt+Tab pass-through (`replace_alt_tab = false`) cancels active desktop Jump Mode
+    //    via pending action while letting physical Tab pass through.
+    router.set_jump_mode(true);
+    let _ = router.route_input(down(vk::LALT));
+    let (d_tab, i_tab) = router.route_input(down(vk::TAB));
+    assert!(!d_tab.consume(false), "native Alt+Tab must pass through");
+    assert!(!router.in_jump_mode());
+    assert_eq!(
+        i_tab.unwrap().into_actions().collect::<Vec<_>>(),
+        vec![InputAction::CancelJump]
+    );
+    let _ = router.route_input(up(vk::TAB));
+    let _ = router.route_input(up(vk::LALT));
+
+    // 4. Jump toggle shortcut toggles off active desktop Jump Mode while unmodified label keys
+    //    and Escape still work normally.
+    router.set_jump_mode(true);
+    assert_eq!(router.on_key(down(vk::KEY_J)), InputAction::JumpKey('j'));
+    assert_eq!(router.on_key(up(vk::KEY_J)), InputAction::Consume);
+    // Custom Win+J jump binding toggles off Jump Mode.
+    let _ = router.route_input(down(vk::LWIN));
+    let (_, i_toggle) = router.route_input(down(vk::KEY_J));
+    assert_eq!(
+        i_toggle.unwrap().into_actions().collect::<Vec<_>>(),
+        vec![InputAction::JumpWindow]
+    );
+    assert!(!router.in_jump_mode());
+    let _ = router.route_input(up(vk::KEY_J));
+    let _ = router.route_input(up(vk::LWIN));
+
+    // Default Alt+J toggle also works when not rebound.
+    let mut default_router = HotkeyRouter::default();
+    default_router.set_jump_mode(true);
+    let _ = default_router.route_input(down(vk::LALT));
+    assert_eq!(
+        default_router.on_key(down(vk::KEY_J)),
+        InputAction::JumpWindow
+    );
+    assert!(!default_router.in_jump_mode());
+    let _ = default_router.route_input(up(vk::KEY_J));
+    let _ = default_router.route_input(up(vk::LALT));
+
+    // 5. Manual Overview jump session captures labels even when `overview_jump_labels = false`.
+    default_router.set_overview_jump_labels(false);
+    default_router.set_in_overview(true);
+    assert_eq!(default_router.on_key(down(0x41)), InputAction::Consume);
+    assert_eq!(default_router.on_key(up(0x41)), InputAction::Consume);
+    default_router.set_overview_jump_active(true);
+    assert_eq!(default_router.on_key(down(0x41)), InputAction::JumpKey('a'));
+    assert_eq!(default_router.on_key(up(0x41)), InputAction::Consume);
+    assert_eq!(
+        default_router.on_key(down(0x08)),
+        InputAction::JumpBackspace
+    );
+    assert_eq!(default_router.on_key(up(0x08)), InputAction::Consume);
+    assert_eq!(
+        default_router.on_key(down(vk::ESCAPE)),
+        InputAction::LeaveOverview
+    );
+    assert!(!default_router.overview_jump_active());
+}
+
+#[test]
+fn review_regressions_switcher_retention_narrow_bounds_tabs_and_high_dpi_fit() {
+    // 1. `retain_windows` preserves selected group identity when an earlier group closes, and
+    //    reports changes when a grouped instance is removed while group count stays identical.
+    let mut model = WorkspaceModel::new(vec![monitor("m0", 0, 1920, 1080, 96)], 0).unwrap();
+    for id in 1..=5 {
+        model
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+    }
+    let meta = |id: WindowId| {
+        let (proc_name, title) = match id.0 {
+            1..=3 => ("code", format!("File {}", id.0)),
+            4 => ("firefox", "Docs".into()),
+            _ => ("wt", "Shell".into()),
+        };
+        Some((0x3000 + id.0 as isize, proc_name.into(), title))
+    };
+
+    // Flat scope: groups [5, 4, 3, 2, 1] -> select index 1 (window 4), close window 5 -> window 4
+    // must remain selected at index 0!
+    let mut flat = SwitcherModel::build(&model, SwitcherScope::All, true, 8, meta);
+    let target_win = flat.groups[1].current().window;
+    let removed_first = flat.groups[0].current().window;
+    flat.select_group(1);
+    assert!(flat.retain_windows(|id| id != removed_first));
+    assert_eq!(flat.selected_entry().unwrap().window, target_win);
+    assert_eq!(flat.selected, 0);
+    assert!(!flat.retain_windows(|_| true));
+
+    // Grouped scope: "code" has 3 instances [3, 2, 1]. Closing one instance keeps group count
+    // unchanged, yet `retain_windows` MUST return true so thumbnails/tabs/count repaint.
+    let mut grouped = SwitcherModel::build(&model, SwitcherScope::Grouped, true, 8, meta);
+    let code_idx = grouped.groups.iter().position(|g| g.key == "code").unwrap();
+    grouped.select_group(code_idx);
+    grouped.select_instance(2); // select last instance of "code"
+    let kept_inst = grouped.selected_entry().unwrap().window;
+    let middle_inst = grouped.groups[code_idx].instances[1].window;
+    let groups_before = grouped.len();
+    assert!(grouped.retain_windows(|id| id != middle_inst));
+    assert_eq!(grouped.len(), groups_before);
+    assert_eq!(grouped.selected_entry().unwrap().window, kept_inst);
+    assert_eq!(grouped.groups[code_idx].instances.len(), 2);
+
+    // 2. Narrow work area (200px wide at 96 DPI) must NOT panic in thumbnail or compact mode.
+    let narrow_work = Rect::new(0, 0, 200, 200);
+    for thumbs in [true, false] {
+        let layout = SwitcherLayout::compute(narrow_work, 96, &flat, thumbs);
+        assert!(layout.panel.width <= narrow_work.width);
+        assert!(layout.panel.height <= narrow_work.height);
+        for card in &layout.cards {
+            assert!(card.outer.left() >= 0 && card.outer.right() <= layout.panel.width);
+            assert!(card.outer.top() >= 0 && card.outer.bottom() <= layout.panel.height);
+        }
+    }
+
+    // 3. Compact mode with 1 grouped app having 6 instances: every tab must stay strictly inside
+    //    `panel` and hit-test cleanly at both normal and narrow widths.
+    let mut one_app = WorkspaceModel::new(vec![monitor("m0", 0, 1920, 1080, 96)], 0).unwrap();
+    for id in 1..=6 {
+        one_app
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+    }
+    let grouped_six = SwitcherModel::build(&one_app, SwitcherScope::Grouped, true, 8, |id| {
+        Some((
+            0x4000 + id.0 as isize,
+            "code".into(),
+            format!("Tab {}", id.0),
+        ))
+    });
+    assert_eq!(grouped_six.len(), 1);
+    assert_eq!(grouped_six.groups[0].instances.len(), 6);
+    for work in [Rect::new(0, 0, 1920, 1040), Rect::new(0, 0, 300, 300)] {
+        let layout = SwitcherLayout::compute(work, 96, &grouped_six, false);
+        assert!(!layout.instances.is_empty());
+        assert!(layout.panel.width <= work.width);
+        assert!(layout.panel.height <= work.height);
+        for tab in &layout.instances {
+            assert!(
+                tab.rect.left() >= 0 && tab.rect.right() <= layout.panel.width,
+                "instance tab {tab:?} overflows panel width {} (work={work:?})",
+                layout.panel.width
+            );
+            assert!(
+                tab.rect.top() >= 0 && tab.rect.bottom() <= layout.panel.height,
+                "instance tab {tab:?} overflows panel height {} (work={work:?})",
+                layout.panel.height
+            );
+            let center = (
+                layout.panel.x + tab.rect.x + tab.rect.width / 2,
+                layout.panel.y + tab.rect.y + tab.rect.height / 2,
+            );
+            assert_eq!(
+                layout.hit_test(center),
+                SwitcherHit::Instance(tab.instance_index)
+            );
+        }
+    }
+
+    // 4. 7 cards on 1280x720 at 192 DPI (unknown window sizes): every selectable card must be
+    //    reachable inside `layout.cards` and fit completely inside `panel` in BOTH modes.
+    let mut seven_model = WorkspaceModel::new(vec![monitor("m0", 0, 1280, 760, 192)], 0).unwrap();
+    for id in 1..=7 {
+        seven_model
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+    }
+    let mut sw_seven = SwitcherModel::build(&seven_model, SwitcherScope::All, true, 8, |id| {
+        Some((
+            0x5000 + id.0 as isize,
+            format!("app{}", id.0),
+            format!("Win {}", id.0),
+        ))
+    });
+    let tight_work = Rect::new(0, 0, 1280, 720);
+    for thumbs in [true, false] {
+        for sel in 0..7 {
+            sw_seven.select_group(sel);
+            let layout = SwitcherLayout::compute(tight_work, 192, &sw_seven, thumbs);
+            assert!(layout.panel.width <= tight_work.width);
+            assert!(layout.panel.height <= tight_work.height);
+            assert!(
+                layout.cards.iter().any(|c| c.group_index == sel),
+                "selected card {sel} must be visible in layout (thumbs={thumbs})"
+            );
+            for card in &layout.cards {
+                assert!(
+                    card.outer.left() >= 0 && card.outer.right() <= layout.panel.width,
+                    "card {:?} overflows width {} (thumbs={thumbs})",
+                    card.outer,
+                    layout.panel.width
+                );
+                assert!(
+                    card.outer.top() >= 0 && card.outer.bottom() <= layout.panel.height,
+                    "card {:?} overflows height {} (thumbs={thumbs})",
+                    card.outer,
+                    layout.panel.height
+                );
+            }
+        }
+    }
+}

@@ -96,13 +96,43 @@ impl SelectionWay {
 }
 
 #[derive(Clone, Eq, PartialEq)]
+struct CardChromeKey {
+    outer: Rect,
+    header: Rect,
+    thumb: Rect,
+    footer: Rect,
+    hwnd: isize,
+    app_name: String,
+    title: String,
+    process_name: String,
+    workspace: u8,
+    instance_count: usize,
+    is_minimized: bool,
+    is_special: bool,
+    is_pinned: bool,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct InstanceTabKey {
+    rect: Rect,
+    instance_index: usize,
+    hwnd: isize,
+    title: String,
+    is_active: bool,
+}
+
+#[derive(Clone, Eq, PartialEq)]
 struct ChromeCacheKey {
     panel_size: (i32, i32),
     dpi: u32,
     dark_theme: bool,
     show_thumbnails: bool,
-    cards: Vec<(isize, Rect)>,
-    instances_active: Option<(usize, usize)>,
+    has_acrylic: bool,
+    scope: crate::config::SwitcherScope,
+    accent_rgb: Rgb,
+    icon_revision: u64,
+    cards: Vec<CardChromeKey>,
+    instances: Vec<InstanceTabKey>,
 }
 
 struct LiveThumb {
@@ -311,23 +341,58 @@ impl SwitcherScene {
 
         // Layer 2: Static Retina icons + steady uniform-weight titles (skip CPU repaint entirely
         // when stepping between cards on the same page!).
+        let _ = icons.poll_ready();
         let next_chrome_key = ChromeCacheKey {
             panel_size: (pw, ph),
             dpi,
             dark_theme,
             show_thumbnails,
+            has_acrylic,
+            scope: model.scope,
+            accent_rgb,
+            icon_revision: icons.revision(),
             cards: layout
                 .cards
                 .iter()
                 .filter_map(|c| {
-                    let entry = model.groups.get(c.group_index)?.current();
-                    Some((entry.hwnd, c.outer))
+                    let group = model.groups.get(c.group_index)?;
+                    let entry = group.current();
+                    Some(CardChromeKey {
+                        outer: c.outer,
+                        header: c.header,
+                        thumb: c.thumb,
+                        footer: c.footer,
+                        hwnd: entry.hwnd,
+                        app_name: group.app_name.clone(),
+                        title: entry.title.clone(),
+                        process_name: entry.process_name.clone(),
+                        workspace: entry.workspace,
+                        instance_count: group.instances.len(),
+                        is_minimized: entry.is_minimized,
+                        is_special: entry.is_special,
+                        is_pinned: entry.is_pinned,
+                    })
                 })
                 .collect(),
-            instances_active: (!layout.instances.is_empty()).then(|| {
-                let active = model.selected_group().map_or(0, |g| g.active_instance);
-                (model.selected, active)
-            }),
+            instances: model
+                .selected_group()
+                .map(|group| {
+                    layout
+                        .instances
+                        .iter()
+                        .filter_map(|tab| {
+                            let inst = group.instances.get(tab.instance_index)?;
+                            Some(InstanceTabKey {
+                                rect: tab.rect,
+                                instance_index: tab.instance_index,
+                                hwnd: inst.hwnd,
+                                title: inst.title.clone(),
+                                is_active: tab.instance_index == group.active_instance,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         };
         if self.chrome_key.as_ref() != Some(&next_chrome_key) {
             let pixels = paint_switcher_surface(
@@ -495,9 +560,7 @@ impl Drop for SwitcherScene {
         self.thumbs.clear();
         let _ = unsafe { self.thumbs_layer.RemoveAllVisuals() };
         let _ = unsafe { self.root.RemoveAllVisuals() };
-        if let Some(sign) = &self.preview_sign {
-            sign.show(false);
-        }
+        // Let `PreviewSign::drop` hide the sign so Chromium gets its 50 ms grace period.
     }
 }
 

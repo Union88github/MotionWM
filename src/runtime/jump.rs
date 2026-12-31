@@ -9,6 +9,8 @@ use crate::win32::jump_overlay::JumpOverlays;
 pub(super) struct JumpRuntime {
     session: Option<JumpSession>,
     overlays: JumpOverlays,
+    /// Explicitly triggered Overview jump session (`Alt+J` while `overview_jump_labels = false`).
+    overview_manual: bool,
 }
 
 impl JumpRuntime {
@@ -72,7 +74,11 @@ impl LiveSession {
         }
         self.cancel_switcher();
         if self.overview.is_open() {
-            self.sync_overview_jump(true);
+            if self.jump.overview_manual {
+                self.cancel_jump();
+            } else {
+                self.sync_overview_jump(true);
+            }
             return;
         }
         // Toggle off if already in desktop Jump Mode.
@@ -97,12 +103,18 @@ impl LiveSession {
 
     /// Creates or updates Overview jump labels over the currently visible Overview panes.
     pub(super) fn sync_overview_jump(&mut self, force: bool) {
-        if !self.overview.is_open() || (!force && !self.config.input.overview_jump_labels) {
+        if force && self.overview.is_open() {
+            self.jump.overview_manual = true;
+        }
+        let enabled = self.overview.is_open()
+            && (self.config.input.overview_jump_labels || self.jump.overview_manual);
+        if !enabled {
             if self
                 .jump
                 .session
                 .as_ref()
                 .is_some_and(JumpSession::from_overview)
+                || self.jump.overview_manual
             {
                 self.cancel_jump();
             }
@@ -132,12 +144,15 @@ impl LiveSession {
                 .session
                 .as_ref()
                 .is_some_and(JumpSession::from_overview)
+                || self.jump.overview_manual
             {
-                self.jump.session = None;
-                self.jump.overlays.hide_all();
-                self.renderer.clear_overview_jump_badges();
+                self.cancel_jump();
             }
             return;
+        }
+
+        if self.jump.overview_manual {
+            KeyboardHookGuard::set_overview_jump_active(true);
         }
 
         // Preserve assigned labels and typed prefix when the set of visible panes is unchanged.
@@ -206,9 +221,57 @@ impl LiveSession {
 
     pub(super) fn cancel_jump(&mut self) {
         self.jump.session = None;
+        self.jump.overview_manual = false;
         self.jump.overlays.hide_all();
         self.renderer.clear_overview_jump_badges();
         KeyboardHookGuard::set_jump_mode(false);
+        KeyboardHookGuard::set_overview_jump_active(false);
+    }
+
+    fn sync_desktop_jump(&mut self) {
+        let inputs = collect_jump_targets(
+            self.controller.model(),
+            self.config.input.jump_active_monitor_only,
+        );
+        if inputs.is_empty() {
+            self.cancel_jump();
+            return;
+        }
+
+        // If no new windows appeared (only geometry reflow and/or background closures), update
+        // surviving rects in-place and drop closed windows while keeping surviving labels intact.
+        let no_new_windows = self.jump.session.as_ref().is_some_and(|s| {
+            !s.from_overview()
+                && inputs
+                    .iter()
+                    .all(|r| s.targets().iter().any(|t| t.window == r.window))
+        });
+        if no_new_windows {
+            let live_rects: Vec<(WindowId, usize, Rect)> = inputs
+                .iter()
+                .map(|r| (r.window, r.monitor, r.rect))
+                .collect();
+            let changed = self
+                .jump
+                .session
+                .as_mut()
+                .is_some_and(|s| s.update_rects(&live_rects));
+            if self.jump.session.as_ref().is_none_or(JumpSession::is_empty) {
+                self.cancel_jump();
+            } else if changed {
+                self.sync_jump_overlays();
+            }
+            return;
+        }
+
+        // A new window appeared on the desktop: rebuild targets cleanly so every tile is labeled.
+        let session = JumpSession::new(&self.config.input.normalized_jump_labels(), inputs, false);
+        if session.is_empty() {
+            self.cancel_jump();
+            return;
+        }
+        self.jump.session = Some(session);
+        self.sync_jump_overlays();
     }
 
     pub(super) fn run_jump(&mut self) {
@@ -219,8 +282,12 @@ impl LiveSession {
             self.cancel_jump();
             return;
         }
-        if self.jump.is_desktop_active() && mouse_pressed() {
-            self.cancel_jump();
+        if self.jump.is_desktop_active() {
+            if mouse_pressed() {
+                self.cancel_jump();
+                return;
+            }
+            self.sync_desktop_jump();
         }
     }
 }

@@ -16,20 +16,67 @@ enum Batch {
 
 /// Only trusted, local hotkeys can produce a batch containing a launch.
 #[derive(Clone, Debug)]
-pub struct KeyboardInput(Batch, Option<super::ModeChange>);
+pub struct KeyboardInput(Batch, Option<super::ModeChange>, Option<u64>);
 
 impl KeyboardInput {
     pub(super) fn single(action: InputAction) -> Self {
-        Self(Batch::Single(action), None)
+        Self(Batch::Single(action), None, None)
     }
 
     pub(super) fn sequence(steps: Vec<Step>) -> Self {
-        Self(Batch::Sequence(steps.into()), None)
+        Self(Batch::Sequence(steps.into()), None, None)
     }
 
     pub(super) fn with_end_mode(mut self, mode: Option<super::ModeChange>) -> Self {
         self.1 = mode;
         self
+    }
+
+    pub(super) fn with_switcher_epoch(mut self, epoch: Option<u64>) -> Self {
+        self.2 = epoch;
+        self
+    }
+
+    pub fn switcher_epoch(&self) -> Option<u64> {
+        self.2
+    }
+
+    pub(super) fn switcher_step_action(&self) -> Option<InputAction> {
+        match &self.0 {
+            Batch::Single(a @ InputAction::SwitcherStep { .. }) => Some(*a),
+            Batch::Sequence(steps) => steps.iter().find_map(|step| match step {
+                Step::Dispatch(a @ InputAction::SwitcherStep { .. }) => Some(*a),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn contains_switcher_lifecycle(&self) -> bool {
+        let is_lifecycle = |a: &InputAction| {
+            matches!(
+                a,
+                InputAction::SwitcherStep { .. }
+                    | InputAction::SwitcherCommit
+                    | InputAction::SwitcherCancel
+            )
+        };
+        match &self.0 {
+            Batch::Single(a) => is_lifecycle(a),
+            Batch::Sequence(steps) => steps
+                .iter()
+                .any(|step| matches!(step, Step::Dispatch(a) if is_lifecycle(a))),
+        }
+    }
+
+    pub(super) fn contains_jump_window(&self) -> bool {
+        match &self.0 {
+            Batch::Single(InputAction::JumpWindow) => true,
+            Batch::Sequence(steps) => steps
+                .iter()
+                .any(|step| matches!(step, Step::Dispatch(InputAction::JumpWindow))),
+            _ => false,
+        }
     }
 
     /// Peeking must never run a launch or look through a sequence boundary.

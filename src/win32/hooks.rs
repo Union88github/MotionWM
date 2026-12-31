@@ -953,6 +953,16 @@ impl KeyboardHookGuard {
         }
     }
 
+    /// Enables or disables explicitly requested Overview jump-label capture in the keyboard hook.
+    pub(crate) fn set_overview_jump_active(on: bool) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.router.set_overview_jump_active(on);
+            wake(state.hook_thread);
+        }
+    }
+
     /// Enables or disables desktop EasyMotion jump-label key capture in the keyboard hook.
     pub(crate) fn set_jump_mode(on: bool) {
         if let Ok(mut guard) = KEYBOARD_STATE.lock()
@@ -964,11 +974,23 @@ impl KeyboardHookGuard {
     }
 
     /// Synchronizes live App Switcher capture state in the keyboard hook.
-    pub(crate) fn set_switcher_active(hold: Option<crate::input::SwitcherHold>) {
+    pub(crate) fn set_switcher_active(hold: Option<crate::input::SwitcherHold>) -> Option<u64> {
         if let Ok(mut guard) = KEYBOARD_STATE.lock()
             && let Some(state) = guard.as_mut()
         {
-            state.router.set_switcher_active(hold);
+            let epoch = state.router.set_switcher_active(hold);
+            wake(state.hook_thread);
+            return Some(epoch);
+        }
+        None
+    }
+
+    /// Clears App Switcher capture state only when the active session matches `expected_epoch`.
+    pub(crate) fn clear_switcher_active_if(expected_epoch: Option<u64>) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+            && state.router.clear_switcher_active_if(expected_epoch)
+        {
             wake(state.hook_thread);
         }
     }

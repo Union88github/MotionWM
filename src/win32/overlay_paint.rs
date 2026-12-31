@@ -22,6 +22,21 @@ pub struct JumpBadgeSprite {
     pub bgra: Vec<u8>,
 }
 
+/// Chooses the label shown under a compact App Switcher card: app name in `Grouped` scope,
+/// or the window's individual title in flat scopes (`All`, `Monitor`, `Workspace`) so multiple
+/// windows of the same application stay distinguishable.
+pub(crate) fn compact_card_label<'a>(
+    scope: crate::config::SwitcherScope,
+    group: &'a crate::switcher::SwitcherGroup,
+    entry: &'a crate::switcher::SwitcherEntry,
+) -> &'a str {
+    if scope == crate::config::SwitcherScope::Grouped && !group.app_name.trim().is_empty() {
+        group.app_name.as_str()
+    } else {
+        entry.display_title()
+    }
+}
+
 /// Linearly blends two RGB colors by `t` (`0.0` = `a`, `1.0` = `b`).
 pub fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let t = t.clamp(0.0, 1.0);
@@ -436,11 +451,29 @@ pub struct CachedIcon {
     pub bgra: Vec<u8>,
 }
 
-/// Per-process + size cache of extracted native app icons so App Switcher opens instantaneously.
+/// Per-process + size cache of extracted native app icons loaded asynchronously on a dedicated
+/// background worker thread so opening the App Switcher never stalls the WM animation/input loop.
 #[derive(Default)]
 pub struct IconCache {
     #[cfg(windows)]
     by_key: std::collections::HashMap<(String, i32), Option<CachedIcon>>,
+    #[cfg(windows)]
+    in_flight: std::collections::HashSet<(String, i32)>,
+    #[cfg(windows)]
+    worker: Option<win_paint::IconWorker>,
+    revision: u64,
+}
+
+impl IconCache {
+    /// Monotonic counter incremented each time one or more background icon loads complete.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[cfg(not(windows))]
+    pub fn poll_ready(&mut self) -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -449,15 +482,16 @@ mod win_paint {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::sync::OnceLock;
+    use std::sync::mpsc::{self, Receiver, Sender};
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
         DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
         DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EnumFontFamiliesExW,
-        FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, GetDC, GetObjectW, HBITMAP, HDC,
-        HFONT, HGDIOBJ, LOGFONTW, OUT_TT_ONLY_PRECIS, ReleaseDC, SelectObject, SetBkMode,
-        SetTextColor, TEXTMETRICW, TRANSPARENT,
+        FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, GdiFlush, GetDC, GetObjectW,
+        HBITMAP, HDC, HFONT, HGDIOBJ, LOGFONTW, OUT_TT_ONLY_PRECIS, ReleaseDC, SelectObject,
+        SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
     };
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -718,6 +752,7 @@ mod win_paint {
             flags |= DT_END_ELLIPSIS;
         }
         let _ = unsafe { DrawTextW(hi.dc, &mut wide, &mut rc, flags) };
+        let _ = unsafe { GdiFlush() };
         unsafe {
             let _ = SelectObject(hi.dc, old_font);
             let _ = DeleteObject(font.into());
@@ -851,6 +886,7 @@ mod win_paint {
                 DI_NORMAL,
             )
         };
+        let _ = unsafe { GdiFlush() };
         if ok_b.is_err() || ok_w.is_err() {
             return None;
         }
@@ -1005,7 +1041,75 @@ mod win_paint {
         None
     }
 
+    struct IconJob {
+        key: String,
+        hwnd: isize,
+        size: i32,
+    }
+
+    struct IconResult {
+        key: String,
+        size: i32,
+        icon: Option<CachedIcon>,
+    }
+
+    pub(super) struct IconWorker {
+        tx: Sender<IconJob>,
+        rx: Receiver<IconResult>,
+    }
+
+    impl IconWorker {
+        fn spawn() -> Option<Self> {
+            let (job_tx, job_rx) = mpsc::channel::<IconJob>();
+            let (res_tx, res_rx) = mpsc::channel::<IconResult>();
+            std::thread::Builder::new()
+                .name("motionwm-icon-loader".into())
+                .spawn(move || {
+                    while let Ok(job) = job_rx.recv() {
+                        let icon = extract_icon_for_hwnd(job.hwnd, job.size);
+                        if res_tx
+                            .send(IconResult {
+                                key: job.key,
+                                size: job.size,
+                                icon,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(Self {
+                tx: job_tx,
+                rx: res_rx,
+            })
+        }
+    }
+
     impl IconCache {
+        /// Drains any icons finished by the background loader without blocking. Returns `true`
+        /// if one or more cache entries were populated so callers can repaint switcher chrome.
+        pub fn poll_ready(&mut self) -> bool {
+            let Some(worker) = self.worker.as_ref() else {
+                return false;
+            };
+            let mut updated = false;
+            while let Ok(res) = worker.rx.try_recv() {
+                let cache_key = (res.key, res.size);
+                self.in_flight.remove(&cache_key);
+                self.by_key.insert(cache_key, res.icon);
+                updated = true;
+            }
+            if updated {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            updated
+        }
+
+        /// Non-blocking icon lookup: returns the cached icon if ready, otherwise enqueues a
+        /// background extraction on the worker thread and returns `None` immediately so the WM
+        /// animation and input loop never stalls on disk or shell I/O.
         pub fn get_or_load(
             &mut self,
             hwnd: isize,
@@ -1018,10 +1122,100 @@ mod win_paint {
             } else {
                 process_name.trim().to_ascii_lowercase()
             };
-            self.by_key
-                .entry((key, sz))
-                .or_insert_with(|| extract_icon_for_hwnd(hwnd, sz))
-                .as_ref()
+            let cache_key = (key.clone(), sz);
+            if self.by_key.contains_key(&cache_key) {
+                return self.by_key.get(&cache_key).and_then(Option::as_ref);
+            }
+            if self.in_flight.insert(cache_key.clone()) {
+                if self.worker.is_none() {
+                    self.worker = IconWorker::spawn();
+                }
+                if let Some(worker) = self.worker.as_ref() {
+                    if worker
+                        .tx
+                        .send(IconJob {
+                            key,
+                            hwnd,
+                            size: sz,
+                        })
+                        .is_err()
+                    {
+                        self.in_flight.remove(&cache_key);
+                        self.worker = None;
+                    }
+                } else {
+                    self.in_flight.remove(&cache_key);
+                }
+            }
+            None
+        }
+    }
+
+    fn draw_icon_placeholder(
+        dst: &mut [u8],
+        dims: (i32, i32),
+        rect: Rect,
+        label: &str,
+        dark_theme: bool,
+    ) {
+        if rect.is_empty() {
+            return;
+        }
+        let (fill_rgb, fill_alpha, border_rgb, border_alpha, fg_rgb) = if dark_theme {
+            (
+                [0xFF, 0xFF, 0xFF],
+                0.08,
+                [0xFF, 0xFF, 0xFF],
+                0.14,
+                [0xDC, 0xE2, 0xEE],
+            )
+        } else {
+            (
+                [0x0F, 0x17, 0x2A],
+                0.06,
+                [0x0F, 0x17, 0x2A],
+                0.14,
+                [0x33, 0x3C, 0x4E],
+            )
+        };
+        let radius = ((rect.width.min(rect.height) as f32) * 0.24).max(3.0);
+        draw_rounded_surface(
+            dst,
+            dims,
+            rect,
+            &RoundedSurfaceStyle {
+                top_rgb: fill_rgb,
+                bottom_rgb: fill_rgb,
+                fill_alpha,
+                radius,
+                border_width: 1.0,
+                border_rgb: Some(border_rgb),
+                border_alpha,
+                top_sheen_alpha: 0.0,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = label
+            .chars()
+            .find(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+        {
+            let mut buf = [0u8; 4];
+            let glyph = ch.encode_utf8(&mut buf);
+            let font_px = ((rect.height as f32) * 0.56).round().max(10.0) as i32;
+            draw_text_aa(
+                dst,
+                dims,
+                rect,
+                glyph,
+                font_px,
+                FW_SEMIBOLD.0 as i32,
+                FontFamily::Display,
+                fg_rgb,
+                0.86,
+                true,
+                false,
+            );
         }
     }
 
@@ -1411,20 +1605,33 @@ mod win_paint {
             };
 
             if !card.thumb.is_empty() {
-                let mut text_left = card.header.x;
+                let placeholder_name = if !entry.process_name.trim().is_empty() {
+                    entry.process_name.as_str()
+                } else {
+                    entry.display_title()
+                };
+                let iy = card.header.y + (card.header.height - icon_header_sz) / 2;
                 if let Some(icon) =
                     icons.get_or_load(entry.hwnd, &entry.process_name, icon_header_sz)
                 {
-                    let iy = card.header.y + (card.header.height - icon.size) / 2;
+                    let icon_y = card.header.y + (card.header.height - icon.size) / 2;
                     blit_premul(
                         &mut panel_px,
                         (pw, ph),
-                        (card.header.x, iy),
+                        (card.header.x, icon_y),
                         &icon.bgra,
                         (icon.size, icon.size),
                     );
-                    text_left = card.header.x + icon.size + pad_sm;
+                } else {
+                    draw_icon_placeholder(
+                        &mut panel_px,
+                        (pw, ph),
+                        Rect::new(card.header.x, iy, icon_header_sz, icon_header_sz),
+                        placeholder_name,
+                        dark_theme,
+                    );
                 }
+                let text_left = card.header.x + icon_header_sz + pad_sm;
 
                 let mut title_right = card.header.right();
                 if let Some(ref tag) = right_tag {
@@ -1500,23 +1707,31 @@ mod win_paint {
                     );
                     let center_x = card.thumb.x + card.thumb.width / 2;
                     let center_y = card.thumb.y + card.thumb.height / 2;
-                    let mut caption_y = card.thumb.y;
-                    let mut caption_h = card.thumb.height;
+                    let ix = center_x - icon_large_sz / 2;
+                    let iy = center_y - icon_large_sz / 2 - scale(10);
                     if let Some(icon) =
                         icons.get_or_load(entry.hwnd, &entry.process_name, icon_large_sz)
                     {
-                        let ix = center_x - icon.size / 2;
-                        let iy = center_y - icon.size / 2 - scale(10);
+                        let bx = center_x - icon.size / 2;
+                        let by = center_y - icon.size / 2 - scale(10);
                         blit_premul(
                             &mut panel_px,
                             (pw, ph),
-                            (ix, iy),
+                            (bx, by),
                             &icon.bgra,
                             (icon.size, icon.size),
                         );
-                        caption_y = iy + icon.size + scale(6);
-                        caption_h = (card.thumb.bottom() - caption_y).max(scale(16));
+                    } else {
+                        draw_icon_placeholder(
+                            &mut panel_px,
+                            (pw, ph),
+                            Rect::new(ix, iy, icon_large_sz, icon_large_sz),
+                            placeholder_name,
+                            dark_theme,
+                        );
                     }
+                    let caption_y = iy + icon_large_sz + scale(6);
+                    let caption_h = (card.thumb.bottom() - caption_y).max(scale(16));
                     let caption = if entry.is_minimized {
                         "Minimized"
                     } else if !entry.process_name.is_empty() {
@@ -1545,6 +1760,11 @@ mod win_paint {
                 }
             } else {
                 let icon_y = card.outer.y + scale(16);
+                let placeholder_name = if !entry.process_name.trim().is_empty() {
+                    entry.process_name.as_str()
+                } else {
+                    entry.display_title()
+                };
                 if let Some(icon) =
                     icons.get_or_load(entry.hwnd, &entry.process_name, icon_large_sz)
                 {
@@ -1555,6 +1775,15 @@ mod win_paint {
                         (ix, icon_y),
                         &icon.bgra,
                         (icon.size, icon.size),
+                    );
+                } else {
+                    let ix = card.outer.x + (card.outer.width - icon_large_sz) / 2;
+                    draw_icon_placeholder(
+                        &mut panel_px,
+                        (pw, ph),
+                        Rect::new(ix, icon_y, icon_large_sz, icon_large_sz),
+                        placeholder_name,
+                        dark_theme,
                     );
                 }
                 if let Some(ref tag) = right_tag {
@@ -1583,11 +1812,7 @@ mod win_paint {
                         false,
                     );
                 }
-                let label = if !group.app_name.trim().is_empty() {
-                    group.app_name.as_str()
-                } else {
-                    entry.display_title()
-                };
+                let label = compact_card_label(model.scope, group, entry);
                 draw_text_aa(
                     &mut panel_px,
                     (pw, ph),
@@ -1741,5 +1966,64 @@ mod tests {
         assert!((127..=129).contains(&one[0]));
         assert!((127..=129).contains(&one[1]));
         assert!((127..=129).contains(&one[2]));
+    }
+
+    #[test]
+    fn compact_card_label_uses_window_title_for_flat_scopes_and_app_name_for_grouped() {
+        use crate::config::SwitcherScope;
+        use crate::layout::WindowId;
+        use crate::switcher::{SwitcherEntry, SwitcherGroup};
+
+        let entry = SwitcherEntry {
+            window: WindowId(1),
+            hwnd: 0x1001,
+            monitor: 0,
+            workspace: 1,
+            title: "main.rs - MotionWM".into(),
+            process_name: "Code".into(),
+            size: (1200, 800),
+            is_minimized: false,
+            is_special: false,
+            is_pinned: false,
+        };
+        let group = SwitcherGroup {
+            key: "code".into(),
+            app_name: "Code".into(),
+            instances: vec![entry.clone()],
+            active_instance: 0,
+        };
+
+        for scope in [
+            SwitcherScope::All,
+            SwitcherScope::Monitor,
+            SwitcherScope::Workspace,
+        ] {
+            assert_eq!(
+                compact_card_label(scope, &group, &entry),
+                "main.rs - MotionWM"
+            );
+        }
+        assert_eq!(
+            compact_card_label(SwitcherScope::Grouped, &group, &entry),
+            "Code"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn icon_cache_get_or_load_returns_immediately_on_cold_miss_and_loads_in_background() {
+        let mut cache = IconCache::default();
+        assert_eq!(cache.revision(), 0);
+        // Cold miss for an invalid HWND must not block; returns None immediately and completes
+        // asynchronously on the worker thread.
+        assert!(cache.get_or_load(0, "nonexistent-test-app", 24).is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !cache.poll_ready() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            cache.revision() >= 1,
+            "background icon worker should finish and bump cache revision"
+        );
     }
 }

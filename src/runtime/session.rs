@@ -254,6 +254,7 @@ impl LiveSession {
 
             let foreground = self.sync_foreground(now_ns);
             self.cover_for_switcher(now_ns);
+            let _ = self.process_switcher_clicks(now_ns);
             let keyboard_reload = self.keyboard(&inbox.input, foreground, now_ns);
             let bar_reload = self.bar_commands(&inbox.bar, now_ns);
             self.system_events(&inbox.system, now_ns);

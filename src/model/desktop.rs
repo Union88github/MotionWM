@@ -799,7 +799,6 @@ impl Disconnected {
             .copied()
             .filter(|id| next.windows.contains_key(id))
             .collect();
-        next.sync_focus_mru();
         if let Some(focused) = old.focused_window()
             && let Some(win) = next.window(focused).copied()
             && !matches!(win.mode, WindowMode::Minimized { .. })
@@ -814,6 +813,7 @@ impl Disconnected {
                 ws.set_focus(shown.or(ws.fullscreen));
             }
         }
+        next.sync_focus_mru();
         next.paused = old.paused;
         next.generation = old.generation + 1;
         for index in 0..next.monitor_count() {
@@ -1446,6 +1446,34 @@ mod tests {
         assert_eq!(reconciled.focused_window(), Some(WindowId(10)));
         reconciled.toggle_focus_floating().unwrap();
         assert_eq!(reconciled.focused_window(), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn disconnect_reconcile_keeps_restored_focused_window_at_focus_mru_head() {
+        let mut old = screens();
+        // Surviving main monitor (index 1): window B.
+        open(&mut old, 2, 1, 1, None);
+        // Disconnecting monitor (index 0): window A.
+        open(&mut old, 1, 0, 1, None);
+
+        // Focus B then A so A is focused on the monitor that disconnects and MRU is [A, B].
+        old.focus_window(WindowId(2)).unwrap();
+        old.focus_window(WindowId(1)).unwrap();
+        assert_eq!(old.focused_window(), Some(WindowId(1)));
+        assert_eq!(old.focus_mru(), &[WindowId(1), WindowId(2)]);
+
+        let next = WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        let mut dis = Disconnected::default();
+        let reconciled = dis
+            .reconcile(&old, &keys(), next, &["main".into()])
+            .unwrap();
+
+        assert_eq!(reconciled.focused_window(), Some(WindowId(1)));
+        assert_eq!(
+            reconciled.focus_mru(),
+            &[WindowId(1), WindowId(2)],
+            "focus_mru must stay synced with restored focus A so first Alt-Tab step picks B"
+        );
     }
 
     #[test]

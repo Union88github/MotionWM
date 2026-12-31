@@ -439,6 +439,9 @@ impl LiveSession {
 
     fn rebuild_renderer(&mut self) {
         self.renderer.rebuild(&self.desktop.displays, &self.config);
+        if self.switcher.is_open() {
+            self.render_switcher();
+        }
         if self.renderer.mode() == self.config.motion.effective_renderer() {
             // If it stops again, it gets all of its tries.
             self.desktop.next_renderer_try(true);

@@ -289,20 +289,41 @@ impl SwitcherModel {
 
     /// Removes closed windows while keeping the current selection valid.
     pub fn retain_windows(&mut self, mut is_alive: impl FnMut(WindowId) -> bool) -> bool {
-        let before = self.groups.len();
+        let selected_key = self.groups.get(self.selected).map(|g| g.key.clone());
+        let mut changed = false;
         for group in &mut self.groups {
+            let before_len = group.instances.len();
+            let before_active = group.active_instance;
             let active_win = group.instances.get(group.active_instance).map(|e| e.window);
             group.instances.retain(|e| is_alive(e.window));
-            group.active_instance = active_win
+            let next_active = active_win
                 .and_then(|id| group.instances.iter().position(|e| e.window == id))
                 .unwrap_or(0);
+            if group.instances.len() != before_len || next_active != before_active {
+                changed = true;
+            }
+            group.active_instance = next_active;
         }
+        let before_groups = self.groups.len();
         self.groups.retain(|g| !g.instances.is_empty());
-        if self.selected >= self.groups.len() {
-            self.selected = self.groups.len().saturating_sub(1);
+        if self.groups.len() != before_groups {
+            changed = true;
+        }
+        let prev_selected = self.selected;
+        if let Some(key) = selected_key {
+            if let Some(pos) = self.groups.iter().position(|g| g.key == key) {
+                self.selected = pos;
+            } else if self.selected >= self.groups.len() {
+                self.selected = self.groups.len().saturating_sub(1);
+            }
+        } else {
+            self.selected = 0;
+        }
+        if self.selected != prev_selected {
+            changed = true;
         }
         self.ensure_selected_visible();
-        self.groups.len() != before
+        changed
     }
 
     pub fn visible_range(&self) -> std::ops::Range<usize> {
@@ -507,6 +528,26 @@ fn pack_balanced_rows(card_widths: &[i32], gap_x: i32, max_row_w: i32) -> Vec<Ve
     pack_greedy_rows(card_widths, gap_x, max_row_w)
 }
 
+fn window_containing(
+    total: usize,
+    selected: usize,
+    preferred_start: usize,
+    cap: usize,
+) -> std::ops::Range<usize> {
+    let vis = total.min(cap.max(1));
+    if vis == 0 {
+        return 0..0;
+    }
+    let sel = selected.min(total - 1);
+    let mut start = preferred_start.min(total - vis);
+    if sel < start {
+        start = sel;
+    } else if sel >= start + vis {
+        start = sel + 1 - vis;
+    }
+    start..start + vis
+}
+
 impl SwitcherLayout {
     pub fn compute(
         monitor_work: Rect,
@@ -515,121 +556,176 @@ impl SwitcherLayout {
         show_thumbnails: bool,
     ) -> Self {
         let scale = |logical: i32| ((logical as f32) * (dpi.max(96) as f32) / 96.0).round() as i32;
-        let range = model.visible_range();
-        let vis_groups: Vec<usize> = range.collect();
-        let count = vis_groups.len().max(1);
+        let work_w = monitor_work.width.max(1);
+        let work_h = monitor_work.height.max(1);
 
         // Screen-proportional bounds inspired by MangoWM (`0.80` screen) & AltTab macOS (`.large`).
-        let pad_x = scale(20);
-        let pad_y = scale(18);
-        let gap_x = scale(12);
-        let gap_y = scale(14);
-        let max_panel_w = ((monitor_work.width as f32 * 0.84).round() as i32)
-            .min((monitor_work.width - scale(48)).max(scale(320)))
-            .max(scale(320).min(monitor_work.width.max(1)));
-        let max_panel_h = ((monitor_work.height as f32 * 0.82).round() as i32)
-            .min((monitor_work.height - scale(48)).max(scale(260)))
-            .max(scale(260).min(monitor_work.height.max(1)));
-        let max_row_w = (max_panel_w - pad_x * 2).max(scale(160));
+        let max_panel_w = ((work_w as f32 * 0.84).round() as i32)
+            .min((work_w - scale(48)).max(scale(320).min(work_w)))
+            .clamp(1, work_w);
+        let max_panel_h = ((work_h as f32 * 0.82).round() as i32)
+            .min((work_h - scale(48)).max(scale(260).min(work_h)))
+            .clamp(1, work_h);
+        let pad_x = scale(20).min((max_panel_w / 6).max(0));
+        let pad_y = scale(18).min((max_panel_h / 6).max(0));
+        let gap_x = scale(12).min((max_panel_w / 12).max(1));
+        let gap_y = scale(14).min((max_panel_h / 12).max(1));
+        let max_row_w = (max_panel_w - pad_x * 2).max(1);
 
-        let instance_count = model
+        let total_instances = model
             .selected_group()
             .filter(|g| g.instances.len() > 1)
-            .map_or(0, |g| g.instances.len().min(6));
-        let sub_gap = scale(10);
-        let sub_h = if instance_count > 0 { scale(28) } else { 0 };
+            .map_or(0, |g| g.instances.len());
+        let sub_gap = scale(10).min((max_panel_h / 16).max(1));
+        let sub_h = if total_instances > 0 {
+            scale(28).min((max_panel_h / 5).max(1))
+        } else {
+            0
+        };
         let fixed_chrome_h = pad_y * 2 + if sub_h > 0 { sub_gap + sub_h } else { 0 };
-        let max_grid_h = (max_panel_h - fixed_chrome_h).max(scale(120));
+        let max_grid_h = (max_panel_h - fixed_chrome_h).max(1);
 
-        let card_pad = scale(10);
-        let header_h = scale(26);
-        let header_gap = scale(8);
+        let card_pad = scale(10).min((max_row_w / 10).max(1));
+        let header_h = scale(26).min((max_grid_h / 4).max(1));
+        let header_gap = scale(8).min((max_grid_h / 16).max(1));
         let card_chrome_h = card_pad + header_h + header_gap + card_pad;
 
-        let (card_widths, card_h, rows) = if show_thumbnails {
-            // Preserve each window's natural aspect ratio inside a calm, harmonious band so
-            // portrait splits and landscape windows sit together without looking lopsided.
-            let aspects: Vec<f32> = vis_groups
-                .iter()
-                .map(|&gi| {
-                    model
-                        .groups
-                        .get(gi)
-                        .map(SwitcherGroup::current)
-                        .filter(|e| !e.is_minimized && e.size.0 > 0 && e.size.1 > 0)
-                        .map_or(1.50, |e| {
-                            (e.size.0 as f32 / e.size.1 as f32).clamp(0.78, 1.72)
-                        })
-                })
-                .collect();
+        let base_range = model.visible_range();
+        let initial_cap = base_range.len();
 
-            // Target clean ~22% screen-height thumbnails; keep 1..=5 windows on ONE sleek row
-            // whenever readable (>= 132px tall) so 4-5 windows never create awkward 2-row voids.
-            let ideal_thumb_h =
-                ((monitor_work.height as f32 * 0.22).round() as i32).clamp(scale(165), scale(250));
+        let (vis_groups, card_widths, card_h, rows) = if model.groups.is_empty() {
+            (Vec::new(), Vec::new(), 1, Vec::new())
+        } else if show_thumbnails {
+            let ideal_thumb_h = ((work_h as f32 * 0.22).round() as i32)
+                .clamp(scale(165), scale(250))
+                .min((max_grid_h - card_chrome_h).max(1));
             let min_single_row_h = scale(132).min(ideal_thumb_h);
             let min_thumb_h = scale(96).min(ideal_thumb_h);
-            let min_card_w = scale(164);
+            let floor_thumb_h = scale(48).min(ideal_thumb_h).max(1);
+            let min_card_w_normal = scale(164).min(max_row_w).max(1);
+            let min_card_w_tight = scale(108).min(max_row_w).max(1);
 
-            let widths_for = |th: i32| -> Vec<i32> {
-                aspects
+            let fit_slice = |groups: &[usize]| -> Option<(Vec<i32>, i32, Vec<Vec<usize>>)> {
+                let aspects: Vec<f32> = groups
                     .iter()
-                    .map(|&a| {
-                        let tw = (th as f32 * a).round() as i32;
-                        (tw + card_pad * 2).clamp(min_card_w, max_row_w)
+                    .map(|&gi| {
+                        model
+                            .groups
+                            .get(gi)
+                            .map(SwitcherGroup::current)
+                            .filter(|e| !e.is_minimized && e.size.0 > 0 && e.size.1 > 0)
+                            .map_or(1.50, |e| {
+                                (e.size.0 as f32 / e.size.1 as f32).clamp(0.78, 1.72)
+                            })
                     })
-                    .collect()
-            };
+                    .collect();
 
-            let try_target_rows = |target_rows: usize,
-                                   min_h: i32|
-             -> Option<(Vec<i32>, i32, Vec<Vec<usize>>)> {
-                let fits = |th: i32| -> Option<(Vec<i32>, Vec<Vec<usize>>)> {
-                    let ws = widths_for(th);
-                    let packed = partition_pixel_balanced_rows(&ws, gap_x, max_row_w, target_rows)?;
-                    let nrows = packed.len().max(1) as i32;
-                    let total_h = nrows * (th + card_chrome_h) + (nrows - 1) * gap_y;
-                    (total_h <= max_grid_h).then_some((ws, packed))
+                let try_target_rows = |target_rows: usize,
+                                       min_h: i32,
+                                       min_cw: i32|
+                 -> Option<(Vec<i32>, i32, Vec<Vec<usize>>)> {
+                    let widths_for = |th: i32| -> Vec<i32> {
+                        aspects
+                            .iter()
+                            .map(|&a| {
+                                let tw = (th as f32 * a).round() as i32;
+                                (tw + card_pad * 2).clamp(min_cw, max_row_w)
+                            })
+                            .collect()
+                    };
+                    let fits = |th: i32| -> Option<(Vec<i32>, Vec<Vec<usize>>)> {
+                        let ws = widths_for(th);
+                        let packed =
+                            partition_pixel_balanced_rows(&ws, gap_x, max_row_w, target_rows)?;
+                        let nrows = packed.len().max(1) as i32;
+                        let total_h = nrows * (th + card_chrome_h) + (nrows - 1) * gap_y;
+                        (total_h <= max_grid_h).then_some((ws, packed))
+                    };
+                    let mut lo = min_h;
+                    let mut hi = ideal_thumb_h;
+                    let mut best: Option<(Vec<i32>, i32, Vec<Vec<usize>>)> = None;
+                    while lo <= hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if let Some((ws, packed)) = fits(mid) {
+                            best = Some((ws, mid + card_chrome_h, packed));
+                            lo = mid + 1;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    best
                 };
-                let mut lo = min_h;
-                let mut hi = ideal_thumb_h;
-                let mut best: Option<(Vec<i32>, i32, Vec<Vec<usize>>)> = None;
-                while lo <= hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if let Some((ws, packed)) = fits(mid) {
-                        best = Some((ws, mid + card_chrome_h, packed));
-                        lo = mid + 1;
-                    } else {
-                        hi = mid - 1;
+
+                // Prefer 1 sleek row for 1..=5 cards whenever readable, then balanced 2..=3 rows.
+                let primary = if groups.len() <= 5 {
+                    try_target_rows(1, min_single_row_h, min_card_w_normal)
+                        .or_else(|| try_target_rows(2, min_thumb_h, min_card_w_normal))
+                        .or_else(|| try_target_rows(3, min_thumb_h, min_card_w_normal))
+                } else if groups.len() <= 10 {
+                    try_target_rows(2, min_thumb_h, min_card_w_normal)
+                        .or_else(|| try_target_rows(3, min_thumb_h, min_card_w_normal))
+                } else {
+                    try_target_rows(3, min_thumb_h, min_card_w_normal)
+                        .or_else(|| try_target_rows(2, min_thumb_h, min_card_w_normal))
+                };
+                if primary.is_some() {
+                    return primary;
+                }
+                // Tight fallback for compact/high-DPI work areas before trimming visible count.
+                let max_try = groups.len().min(4);
+                for rows in 1..=max_try {
+                    if let Some(res) = try_target_rows(rows, floor_thumb_h, min_card_w_tight) {
+                        return Some(res);
                     }
                 }
-                best
+                None
             };
 
-            let chosen = if vis_groups.len() <= 5 {
-                try_target_rows(1, min_single_row_h)
-                    .or_else(|| try_target_rows(2, min_thumb_h))
-                    .or_else(|| try_target_rows(3, min_thumb_h))
-            } else if vis_groups.len() <= 10 {
-                try_target_rows(2, min_thumb_h).or_else(|| try_target_rows(3, min_thumb_h))
-            } else {
-                try_target_rows(3, min_thumb_h).or_else(|| try_target_rows(2, min_thumb_h))
-            };
-
-            if let Some(res) = chosen {
-                res
-            } else {
-                let ws = widths_for(min_thumb_h);
-                let packed = pack_balanced_rows(&ws, gap_x, max_row_w);
-                (ws, min_thumb_h + card_chrome_h, packed)
+            let mut chosen = None;
+            for cap in (1..=initial_cap.max(1)).rev() {
+                let slice: Vec<usize> =
+                    window_containing(model.groups.len(), model.selected, model.scroll_offset, cap)
+                        .collect();
+                if let Some((ws, ch, packed)) = fit_slice(&slice) {
+                    chosen = Some((slice, ws, ch, packed));
+                    break;
+                }
             }
+            chosen.unwrap_or_else(|| {
+                let slice: Vec<usize> =
+                    window_containing(model.groups.len(), model.selected, model.scroll_offset, 1)
+                        .collect();
+                let ch = (floor_thumb_h + card_chrome_h).min(max_grid_h).max(1);
+                (slice, vec![max_row_w], ch, vec![vec![0]])
+            })
         } else {
             // Compact macOS/GNOME large-icon dock cards (AltTab `.appIcons` style).
-            let card_w = scale(126).min(max_row_w);
-            let card_h = scale(114);
-            let ws = vec![card_w; vis_groups.len()];
-            let packed = pack_balanced_rows(&ws, gap_x, max_row_w);
-            (ws, card_h, packed)
+            let card_w = scale(126).min(max_row_w).max(1);
+            let card_h = scale(114).min(max_grid_h).max(1);
+            let max_rows = ((max_grid_h + gap_y) / (card_h + gap_y)).max(1) as usize;
+            let per_row = ((max_row_w + gap_x) / (card_w + gap_x)).max(1) as usize;
+            let max_fit = initial_cap.min(max_rows.saturating_mul(per_row)).max(1);
+
+            let mut chosen = None;
+            for cap in (1..=max_fit).rev() {
+                let slice: Vec<usize> =
+                    window_containing(model.groups.len(), model.selected, model.scroll_offset, cap)
+                        .collect();
+                let ws = vec![card_w; slice.len()];
+                let packed = pack_balanced_rows(&ws, gap_x, max_row_w);
+                let nrows = packed.len().max(1) as i32;
+                let total_h = nrows * card_h + (nrows - 1) * gap_y;
+                if total_h <= max_grid_h {
+                    chosen = Some((slice, ws, card_h, packed));
+                    break;
+                }
+            }
+            chosen.unwrap_or_else(|| {
+                let slice: Vec<usize> =
+                    window_containing(model.groups.len(), model.selected, model.scroll_offset, 1)
+                        .collect();
+                (slice, vec![card_w], card_h, vec![vec![0]])
+            })
         };
 
         let mut max_actual_row_w = 0i32;
@@ -647,18 +743,26 @@ impl SwitcherLayout {
             row_widths.push(rw);
         }
 
+        let pill_gap = scale(8).min((max_row_w / 12).max(1));
+        let desired_sub_w = if total_instances > 0 {
+            let target_tabs = total_instances.min(6) as i32;
+            (target_tabs * scale(120) + (target_tabs - 1) * pill_gap).min(max_row_w)
+        } else {
+            0
+        };
+        let content_w = max_actual_row_w.max(desired_sub_w);
         let nrows = rows.len().max(1) as i32;
         let grid_h = nrows * card_h + (nrows - 1) * gap_y;
-        let panel_w = (max_actual_row_w + pad_x * 2).min(monitor_work.width.max(1));
-        let panel_h = (pad_y * 2 + grid_h + if sub_h > 0 { sub_gap + sub_h } else { 0 })
-            .min(monitor_work.height.max(1));
-        let panel_x = monitor_work.x + (monitor_work.width - panel_w) / 2;
-        let panel_y = monitor_work.y + (monitor_work.height - panel_h) / 2;
+        let panel_w = (content_w + pad_x * 2).clamp(1, work_w);
+        let panel_h =
+            (pad_y * 2 + grid_h + if sub_h > 0 { sub_gap + sub_h } else { 0 }).clamp(1, work_h);
+        let panel_x = monitor_work.x + (work_w - panel_w) / 2;
+        let panel_y = monitor_work.y + (work_h - panel_h) / 2;
         let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
-        let mut cards = Vec::with_capacity(count);
+        let mut cards = Vec::with_capacity(vis_groups.len());
         for (row_idx, row) in rows.iter().enumerate() {
-            let mut cursor_x = (panel_w - row_widths[row_idx]) / 2;
+            let mut cursor_x = ((panel_w - row_widths[row_idx]) / 2).max(pad_x);
             let row_y = pad_y + row_idx as i32 * (card_h + gap_y);
             for &slot in row {
                 let group_index = vis_groups[slot];
@@ -666,22 +770,24 @@ impl SwitcherLayout {
                 let outer = Rect::new(cursor_x, row_y, cw, card_h);
                 let (header, thumb, footer) = if show_thumbnails {
                     let inner_w = (outer.width - card_pad * 2).max(1);
-                    let header =
-                        Rect::new(outer.x + card_pad, outer.y + card_pad, inner_w, header_h);
-                    let thumb_y = header.bottom() + header_gap;
-                    let thumb = Rect::new(
+                    let eff_header_h = header_h.min((outer.height - card_pad * 2).max(1));
+                    let header = Rect::new(
                         outer.x + card_pad,
-                        thumb_y,
+                        outer.y + card_pad,
                         inner_w,
-                        (outer.bottom() - card_pad - thumb_y).max(1),
+                        eff_header_h,
                     );
+                    let thumb_y = (header.bottom() + header_gap).min(outer.bottom());
+                    let thumb_h = (outer.bottom() - card_pad - thumb_y).max(1);
+                    let thumb = Rect::new(outer.x + card_pad, thumb_y, inner_w, thumb_h);
                     (header, thumb, Rect::new(0, 0, 0, 0))
                 } else {
-                    let label_h = scale(22);
+                    let label_h = scale(22).min(outer.height.max(1));
+                    let foot_pad = scale(10).min((outer.height - label_h).max(0));
                     let footer = Rect::new(
-                        outer.x + scale(8),
-                        outer.bottom() - label_h - scale(10),
-                        (outer.width - scale(16)).max(1),
+                        outer.x + scale(8).min(outer.width / 4),
+                        (outer.bottom() - label_h - foot_pad).max(outer.y),
+                        (outer.width - scale(16).min(outer.width / 2)).max(1),
                         label_h,
                     );
                     (Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0), footer)
@@ -697,22 +803,26 @@ impl SwitcherLayout {
             }
         }
 
-        let mut instances = Vec::with_capacity(instance_count);
+        let mut instances = Vec::new();
         let sub_y = pad_y + grid_h + sub_gap;
-        if instance_count > 0 {
-            let pill_gap = scale(8);
+        if total_instances > 0 && sub_h > 0 {
             let max_sub_w = (panel_w - pad_x * 2).max(1);
-            let pill_w = ((max_sub_w - pill_gap * (instance_count as i32 - 1))
-                / instance_count as i32)
-                .clamp(scale(110), scale(260));
-            let total_sub_w =
-                pill_w * instance_count as i32 + pill_gap * (instance_count as i32 - 1);
-            let sub_x = (panel_w - total_sub_w) / 2;
-            for idx in 0..instance_count {
+            let min_tab_w = scale(64).min(max_sub_w).max(1);
+            let max_tabs_fit = ((max_sub_w + pill_gap) / (min_tab_w + pill_gap)).max(1) as usize;
+            let vis_tabs = total_instances.min(6).min(max_tabs_fit).max(1);
+            let active_inst = model.selected_group().map_or(0, |g| g.active_instance);
+            let tab_range = window_containing(total_instances, active_inst, 0, vis_tabs);
+            let shown_n = tab_range.len().max(1) as i32;
+            let avail_each = ((max_sub_w - pill_gap * (shown_n - 1)).max(1) / shown_n).max(1);
+            let pill_w = avail_each.min(scale(260));
+            let total_sub_w = pill_w * shown_n + pill_gap * (shown_n - 1);
+            let sub_x = ((panel_w - total_sub_w) / 2).max(pad_x);
+            instances.reserve(tab_range.len());
+            for (slot, idx) in tab_range.enumerate() {
                 instances.push(InstancePillLayout {
                     instance_index: idx,
                     rect: Rect::new(
-                        sub_x + idx as i32 * (pill_w + pill_gap),
+                        sub_x + slot as i32 * (pill_w + pill_gap),
                         sub_y,
                         pill_w,
                         sub_h,

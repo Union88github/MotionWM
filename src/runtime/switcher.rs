@@ -11,6 +11,8 @@ use crate::win32::switcher_overlay::{SwitcherLayeredOverlay, take_switcher_click
 pub(super) struct SwitcherRuntime {
     model: Option<SwitcherModel>,
     layout: Option<SwitcherLayout>,
+    epoch: Option<u64>,
+    rendered_icon_revision: u64,
     monitor_work: Rect,
     dpi: u32,
     layered: SwitcherLayeredOverlay,
@@ -39,11 +41,14 @@ impl LiveSession {
         reverse: bool,
         scope_override: Option<SwitcherScope>,
         from_ipc: bool,
+        epoch: Option<u64>,
     ) {
         if self.controller.model().is_paused()
             || self.controller.model().dragging_window().is_some()
         {
-            KeyboardHookGuard::set_switcher_active(None);
+            if !self.switcher.is_open() {
+                KeyboardHookGuard::clear_switcher_active_if(epoch);
+            }
             return;
         }
         self.cancel_jump();
@@ -52,6 +57,9 @@ impl LiveSession {
         }
 
         if let Some(model) = self.switcher.model.as_mut() {
+            if epoch.is_some() {
+                self.switcher.epoch = epoch;
+            }
             model.step(reverse);
             self.render_switcher();
             return;
@@ -61,7 +69,7 @@ impl LiveSession {
         let wm = self.controller.model();
         let focused_mon = wm.focused_monitor();
         let Some(spec) = wm.monitor_spec(focused_mon) else {
-            KeyboardHookGuard::set_switcher_active(None);
+            KeyboardHookGuard::clear_switcher_active_if(epoch);
             return;
         };
         let mut switcher_model = SwitcherModel::build(
@@ -79,7 +87,7 @@ impl LiveSession {
             },
         );
         if switcher_model.is_empty() {
-            KeyboardHookGuard::set_switcher_active(None);
+            KeyboardHookGuard::clear_switcher_active_if(epoch);
             return;
         }
         let backend = self.controller.backend();
@@ -95,9 +103,11 @@ impl LiveSession {
         self.switcher.monitor_work = spec.work_rect;
         self.switcher.dpi = spec.dpi;
         self.switcher.model = Some(switcher_model);
-        if from_ipc {
-            KeyboardHookGuard::set_switcher_active(Some(SwitcherHold::Free));
-        }
+        self.switcher.epoch = if from_ipc {
+            KeyboardHookGuard::set_switcher_active(Some(SwitcherHold::Free))
+        } else {
+            epoch
+        };
         let _ = take_switcher_clicks();
         self.render_switcher();
     }
@@ -111,14 +121,18 @@ impl LiveSession {
         }
     }
 
-    pub(super) fn switcher_commit(&mut self, now_ns: u64) {
+    pub(super) fn switcher_commit(&mut self, now_ns: u64, epoch: Option<u64>) {
+        if epoch.is_some() && self.switcher.epoch.is_some() && epoch != self.switcher.epoch {
+            KeyboardHookGuard::clear_switcher_active_if(epoch);
+            return;
+        }
         let target = self
             .switcher
             .model
             .as_ref()
             .and_then(SwitcherModel::selected_entry)
             .map(|e| (e.window, e.hwnd, e.is_minimized));
-        self.cancel_switcher();
+        self.cancel_switcher_for(epoch.or(self.switcher.epoch));
         let Some((window, hwnd, is_minimized)) = target else {
             return;
         };
@@ -130,20 +144,31 @@ impl LiveSession {
     }
 
     pub(super) fn cancel_switcher(&mut self) {
+        self.cancel_switcher_for(self.switcher.epoch);
+    }
+
+    pub(super) fn cancel_switcher_for(&mut self, epoch: Option<u64>) {
+        if epoch.is_some() && self.switcher.epoch.is_some() && epoch != self.switcher.epoch {
+            KeyboardHookGuard::clear_switcher_active_if(epoch);
+            return;
+        }
         self.switcher.model = None;
         self.switcher.layout = None;
+        let clear_epoch = self.switcher.epoch.take().or(epoch);
         self.renderer.hide_switcher();
         self.switcher.layered.hide();
-        KeyboardHookGuard::set_switcher_active(None);
+        KeyboardHookGuard::clear_switcher_active_if(clear_epoch);
         let _ = take_switcher_clicks();
     }
 
-    fn render_switcher(&mut self) {
+    pub(super) fn render_switcher(&mut self) {
         let Some(model) = self.switcher.model.clone() else {
             self.renderer.hide_switcher();
             self.switcher.layered.hide();
             return;
         };
+        let _ = self.switcher.icons.poll_ready();
+        let icon_rev = self.switcher.icons.revision();
         let want_thumbs = self.config.switcher.show_thumbnails;
         let accent = self.switcher_accent_rgb();
         let dark = !self.config.appearance.windows_light_theme;
@@ -163,6 +188,7 @@ impl LiveSession {
         if used_dcomp {
             self.switcher.layered.hide();
             self.switcher.layout = Some(dcomp_layout);
+            self.switcher.rendered_icon_revision = icon_rev;
         } else {
             // Native fallback: compact card layout (no DWM live thumbnails).
             let native_layout = SwitcherLayout::compute(work, dpi, &model, false);
@@ -177,9 +203,55 @@ impl LiveSession {
                 true,
                 &mut self.switcher.icons,
             );
-            let _ = self.switcher.layered.present(native_layout.panel, &pixels);
-            self.switcher.layout = Some(native_layout);
+            if self.switcher.layered.present(native_layout.panel, &pixels) {
+                self.switcher.layout = Some(native_layout);
+                self.switcher.rendered_icon_revision = icon_rev;
+            } else {
+                self.cancel_switcher();
+            }
         }
+    }
+
+    /// Processes any queued clicks on the visible App Switcher window before keyboard commit
+    /// actions run so clicking a card and immediately releasing Alt always selects the clicked
+    /// card rather than committing the previous selection.
+    pub(super) fn process_switcher_clicks(&mut self, now_ns: u64) -> bool {
+        if !self.switcher.is_open() {
+            return false;
+        }
+        let mut handled_click = false;
+        for click in take_switcher_clicks() {
+            handled_click = true;
+            if click.cancel {
+                self.cancel_switcher();
+                return true;
+            }
+            let Some(layout) = self.switcher.layout.clone() else {
+                continue;
+            };
+            match layout.hit_test(click.at) {
+                SwitcherHit::Card(idx) => {
+                    if let Some(m) = self.switcher.model.as_mut() {
+                        m.select_group(idx);
+                    }
+                    self.switcher_commit(now_ns, self.switcher.epoch);
+                    return true;
+                }
+                SwitcherHit::Instance(idx) => {
+                    if let Some(m) = self.switcher.model.as_mut() {
+                        m.select_instance(idx);
+                    }
+                    self.switcher_commit(now_ns, self.switcher.epoch);
+                    return true;
+                }
+                SwitcherHit::Outside => {
+                    self.cancel_switcher();
+                    return true;
+                }
+                SwitcherHit::PanelBackground => {}
+            }
+        }
+        handled_click
     }
 
     pub(super) fn run_switcher(&mut self, now_ns: u64) {
@@ -194,6 +266,8 @@ impl LiveSession {
             self.switcher.model.as_mut().is_some_and(|m| {
                 m.retain_windows(|id| self.controller.model().window(id).is_some())
             });
+        let _ = self.switcher.icons.poll_ready();
+        let icons_updated = self.switcher.icons.revision() != self.switcher.rendered_icon_revision;
         if self
             .switcher
             .model
@@ -203,42 +277,12 @@ impl LiveSession {
             self.cancel_switcher();
             return;
         }
-        if changed {
+        if changed || icons_updated {
             self.render_switcher();
         }
-        let mut handled_click = false;
-        for click in take_switcher_clicks() {
-            handled_click = true;
-            if click.cancel {
-                self.cancel_switcher();
-                return;
-            }
-            let Some(layout) = self.switcher.layout.clone() else {
-                continue;
-            };
-            match layout.hit_test(click.at) {
-                SwitcherHit::Card(idx) => {
-                    if let Some(m) = self.switcher.model.as_mut() {
-                        m.select_group(idx);
-                    }
-                    self.switcher_commit(now_ns);
-                    return;
-                }
-                SwitcherHit::Instance(idx) => {
-                    if let Some(m) = self.switcher.model.as_mut() {
-                        m.select_instance(idx);
-                    }
-                    self.switcher_commit(now_ns);
-                    return;
-                }
-                SwitcherHit::Outside => {
-                    self.cancel_switcher();
-                    return;
-                }
-                SwitcherHit::PanelBackground => {}
-            }
-        }
+        let handled_click = self.process_switcher_clicks(now_ns);
         if !handled_click
+            && self.switcher.is_open()
             && mouse_pressed()
             && let Some(pt) = cursor_position()
             && self

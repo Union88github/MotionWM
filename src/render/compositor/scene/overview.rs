@@ -57,6 +57,40 @@ struct OverviewBadge {
     _surface: IDCompositionSurface,
 }
 
+/// Computes the smart 1D inset along one axis from a pane's start edge so a jump keycap stays
+/// completely inside the pane's visible intersection with `area`.
+fn smart_axis_inset(
+    pane_start: i32,
+    pane_len: i32,
+    area_start: i32,
+    area_len: i32,
+    pill_len: i32,
+    inset: i32,
+) -> i32 {
+    let max_pos = (pane_len - pill_len).max(0);
+    let pane_end = pane_start + pane_len;
+    let area_end = area_start + area_len;
+
+    let vis_lo = (area_start - pane_start).clamp(0, pane_len);
+    let vis_hi = (area_end - pane_start).clamp(0, pane_len);
+    let vis_len = (vis_hi - vis_lo).max(0);
+    let pad = inset.min((vis_len - pill_len).max(0) / 2);
+
+    let min_vis_pos = vis_lo;
+    let max_vis_pos = (vis_hi - pill_len).max(vis_lo);
+
+    let preferred = if pane_start < area_start && pane_end <= area_end {
+        // Peeking from the leading edge (left or top): anchor inside the visible trailing edge.
+        vis_hi - pad - pill_len
+    } else {
+        // Fully inside, peeking from right/bottom, or spanning both edges: anchor inside the
+        // visible leading edge with inset shrunk to fit the visible strip.
+        vis_lo + pad
+    };
+
+    preferred.clamp(min_vis_pos, max_vis_pos).clamp(0, max_pos)
+}
+
 /// Computes the smart screen-space inset `(inset_x, inset_y)` from a pane's top-left corner so
 /// jump keycaps stay inside the visible viewport even when an adjacent workspace peeks in from
 /// the top, bottom, left, or right edge of Overview.
@@ -66,27 +100,22 @@ fn smart_overview_badge_inset(
     (pw, ph): (i32, i32),
     inset: i32,
 ) -> (i32, i32) {
-    let max_x = (pane_screen.width - pw).max(0);
-    let max_y = (pane_screen.height - ph).max(0);
-    let pad_x = inset.min(max_x / 2);
-    let pad_y = inset.min(max_y / 2);
-
-    let x = if pane_screen.left() >= area.left() {
-        pad_x
-    } else if pane_screen.right() <= area.right() {
-        (pane_screen.width - pad_x - pw).clamp(0, max_x)
-    } else {
-        (area.left() - pane_screen.left() + pad_x).clamp(0, max_x)
-    };
-
-    let y = if pane_screen.top() >= area.top() {
-        pad_y
-    } else if pane_screen.bottom() <= area.bottom() {
-        (pane_screen.height - pad_y - ph).clamp(0, max_y)
-    } else {
-        (area.top() - pane_screen.top() + pad_y).clamp(0, max_y)
-    };
-
+    let x = smart_axis_inset(
+        pane_screen.x,
+        pane_screen.width,
+        area.x,
+        area.width,
+        pw,
+        inset,
+    );
+    let y = smart_axis_inset(
+        pane_screen.y,
+        pane_screen.height,
+        area.y,
+        area.height,
+        ph,
+        inset,
+    );
     (x, y)
 }
 
@@ -1833,6 +1862,27 @@ mod tests {
         assert_eq!(
             smart_overview_badge_inset(left_peek, area, pill, inset),
             (900 - 12 - 30, 12)
+        );
+
+        // Narrow right-peeking strip (34px visible for a 28px pill): badge must stay inside area.
+        let full_area = Rect::new(0, 0, 1920, 1080);
+        let narrow_right = Rect::new(1886, 270, 250, 540);
+        let (rx, ry) = smart_overview_badge_inset(narrow_right, full_area, (28, 28), inset);
+        assert!(
+            narrow_right.x + rx >= full_area.left()
+                && narrow_right.x + rx + 28 <= full_area.right(),
+            "right-peeking badge must stay inside visible intersection: rx={rx}"
+        );
+        assert_eq!(ry, 12);
+
+        // Narrow bottom-peeking strip (34px visible for a 28px pill): badge must stay inside area.
+        let narrow_bottom = Rect::new(500, 1046, 900, 540);
+        let (bx, by) = smart_overview_badge_inset(narrow_bottom, full_area, (28, 28), inset);
+        assert_eq!(bx, 12);
+        assert!(
+            narrow_bottom.y + by >= full_area.top()
+                && narrow_bottom.y + by + 28 <= full_area.bottom(),
+            "bottom-peeking badge must stay inside visible intersection: by={by}"
         );
     }
 }

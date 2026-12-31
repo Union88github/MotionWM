@@ -895,6 +895,7 @@ impl LiveSession {
         let mut inputs = input_rx.try_iter().peekable();
         while let Some(input) = inputs.next() {
             let single = input.single_command().is_some();
+            let switcher_epoch = input.switcher_epoch();
             for action in input.into_actions() {
                 if !matches!(action, InputAction::PassThrough) {
                     self.activity.last_input = last_input_tick_ms();
@@ -1062,13 +1063,13 @@ impl LiveSession {
                     InputAction::JumpBackspace => self.handle_jump_backspace(),
                     InputAction::CancelJump => self.cancel_jump(),
                     InputAction::SwitcherStep { reverse, scope } => {
-                        self.switcher_step(reverse, scope, false);
+                        self.switcher_step(reverse, scope, false, switcher_epoch);
                     }
                     InputAction::SwitcherInstance { reverse } => {
                         self.switcher_step_instance(reverse);
                     }
-                    InputAction::SwitcherCommit => self.switcher_commit(now_ns),
-                    InputAction::SwitcherCancel => self.cancel_switcher(),
+                    InputAction::SwitcherCommit => self.switcher_commit(now_ns, switcher_epoch),
+                    InputAction::SwitcherCancel => self.cancel_switcher_for(switcher_epoch),
                     InputAction::ToggleTaskbar => {
                         if let Err(err) = self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns)
                         {
@@ -1240,7 +1241,7 @@ impl LiveSession {
                     continue;
                 }
                 CompatCommand::Switcher { reverse, scope } => {
-                    self.switcher_step(reverse, scope, true);
+                    self.switcher_step(reverse, scope, true, None);
                     continue;
                 }
                 CompatCommand::ToggleTaskbar => {

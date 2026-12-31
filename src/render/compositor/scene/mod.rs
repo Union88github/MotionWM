@@ -1076,6 +1076,7 @@ impl HybridCompositor {
         self.edge_fills.clear();
         self.frame_skins.clear();
         self.last_warm_attempt.clear();
+        self.switcher = None;
         self.dev = SharedCompositorDevice::new()?;
         self.renew_stages(displays)
     }

@@ -301,6 +301,8 @@ impl HotkeyRouter {
         self.niri_style = cfg.layout.style == LayoutStyle::Niri;
         self.change_mode(Mode::Custom(None));
         self.jump_mode = false;
+        self.overview_jump_active = false;
+        self.switcher_epoch = self.switcher_epoch.wrapping_add(1);
         self.switcher_hold = None;
         self.held_direction = None;
     }
@@ -366,10 +368,21 @@ impl HotkeyRouter {
         held: Modifiers,
     ) -> Option<InputAction> {
         let binding = self.bindings.find(self.custom_mode, self.mods(held), key)?;
-        match binding.action {
-            Action::Send(a @ InputAction::SwitcherStep { .. }) => Some(a),
+        match &binding.action {
+            Action::Send(a @ InputAction::SwitcherStep { .. }) => Some(*a),
+            Action::Sequence(steps) => steps.switcher_step_action(),
             _ => None,
         }
+    }
+
+    /// Read-only lookup for whether a configured binding toggles Jump Mode.
+    pub(super) fn configured_jump_toggle(&self, key: u16, held: Modifiers) -> Option<bool> {
+        let binding = self.bindings.find(self.custom_mode, self.mods(held), key)?;
+        Some(match &binding.action {
+            Action::Send(InputAction::JumpWindow) => true,
+            Action::Sequence(steps) => steps.contains_jump_window(),
+            _ => false,
+        })
     }
 
     pub(super) fn configured(&mut self, key: u16, held: Modifiers) -> Option<InputAction> {

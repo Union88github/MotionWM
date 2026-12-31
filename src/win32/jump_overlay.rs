@@ -197,6 +197,95 @@ pub struct JumpOverlays {
     surfaces: HashMap<usize, JumpSurface>,
 }
 
+/// Finds a bounded non-overlapping position inside `bounds` for a jump badge pill anchored near
+/// `anchor`, scanning right across the current row and wrapping down (then above if needed) based
+/// on the available monitor dimensions and already-placed pills.
+fn place_non_overlapping_pill(
+    anchor: (i32, i32),
+    pill_size: (i32, i32),
+    bounds: (i32, i32),
+    gap: i32,
+    nudge_step: i32,
+    placed: &[Rect],
+) -> Rect {
+    let max_x = (bounds.0 - pill_size.0).max(0);
+    let max_y = (bounds.1 - pill_size.1).max(0);
+    let start_x = anchor.0.clamp(0, max_x);
+    let start_y = anchor.1.clamp(0, max_y);
+    let step_x = (pill_size.0 + nudge_step).max(1);
+    let step_y = (pill_size.1 + nudge_step).max(1);
+
+    let overlaps = |cand: Rect| {
+        placed.iter().any(|p| {
+            cand.left() < p.right() + gap
+                && cand.right() + gap > p.left()
+                && cand.top() < p.bottom() + gap
+                && cand.bottom() + gap > p.top()
+        })
+    };
+
+    let initial = Rect::new(start_x, start_y, pill_size.0, pill_size.1);
+    if !overlaps(initial) {
+        return initial;
+    }
+
+    let cols = ((max_x / step_x) + 2).clamp(1, 64);
+    let rows = ((max_y / step_y) + 2).clamp(1, 64);
+    let mut checks = 0usize;
+    let max_checks = ((placed.len() + 1) * 4).clamp(32, 512);
+
+    // Search rows at/below anchor first, then wrap above anchor if the lower area is full.
+    let mut row_ys = Vec::with_capacity(rows as usize);
+    let mut y = start_y;
+    while y <= max_y && row_ys.len() < rows as usize {
+        row_ys.push(y);
+        if y == max_y {
+            break;
+        }
+        y = (y + step_y).min(max_y);
+    }
+    let mut up_y = start_y - step_y;
+    while up_y >= 0 && row_ys.len() < rows as usize {
+        row_ys.push(up_y);
+        up_y -= step_y;
+    }
+
+    for &ry in &row_ys {
+        // Scan right from start_x, then left from 0..start_x on the same row.
+        let mut x = start_x;
+        for _ in 0..cols {
+            let cand = Rect::new(x, ry, pill_size.0, pill_size.1);
+            if !overlaps(cand) {
+                return cand;
+            }
+            checks += 1;
+            if checks >= max_checks {
+                return initial;
+            }
+            let next_x = x + step_x;
+            if next_x <= max_x {
+                x = next_x;
+            } else {
+                break;
+            }
+        }
+        let mut lx = 0;
+        while lx < start_x {
+            let cand = Rect::new(lx, ry, pill_size.0, pill_size.1);
+            if !overlaps(cand) {
+                return cand;
+            }
+            checks += 1;
+            if checks >= max_checks {
+                return initial;
+            }
+            lx += step_x;
+        }
+    }
+
+    initial
+}
+
 impl JumpOverlays {
     pub fn sync(
         &mut self,
@@ -245,38 +334,17 @@ impl JumpOverlays {
                 let local_y = badge.rect.y - mon_rect.y;
                 let inset_x = inset.min(((badge.rect.width - sprite.pill.width) / 2).max(0));
                 let inset_y = inset.min(((badge.rect.height - sprite.pill.height) / 2).max(0));
-                let max_pill_x = (mon_rect.width - sprite.pill.width).max(0);
-                let max_pill_y = (mon_rect.height - sprite.pill.height).max(0);
-                let mut pill_x = (local_x + inset_x).clamp(0, max_pill_x);
-                let mut pill_y = (local_y + inset_y).clamp(0, max_pill_y);
-
-                // Gently nudge right/down if two stacked/floating windows share a top-left corner.
-                for _ in 0..8 {
-                    let candidate =
-                        Rect::new(pill_x, pill_y, sprite.pill.width, sprite.pill.height);
-                    let overlaps = placed_pills.iter().any(|p| {
-                        candidate.left() < p.right() + scale(4)
-                            && candidate.right() + scale(4) > p.left()
-                            && candidate.top() < p.bottom() + scale(4)
-                            && candidate.bottom() + scale(4) > p.top()
-                    });
-                    if !overlaps {
-                        break;
-                    }
-                    let next_x = pill_x + sprite.pill.width + nudge_step;
-                    if next_x <= max_pill_x {
-                        pill_x = next_x;
-                    } else {
-                        pill_x = (local_x + inset_x).clamp(0, max_pill_x);
-                        pill_y = (pill_y + sprite.pill.height + nudge_step).min(max_pill_y);
-                    }
-                }
-                placed_pills.push(Rect::new(
-                    pill_x,
-                    pill_y,
-                    sprite.pill.width,
-                    sprite.pill.height,
-                ));
+                let placed_rect = place_non_overlapping_pill(
+                    (local_x + inset_x, local_y + inset_y),
+                    (sprite.pill.width, sprite.pill.height),
+                    (mon_rect.width, mon_rect.height),
+                    scale(4),
+                    nudge_step,
+                    &placed_pills,
+                );
+                let pill_x = placed_rect.x;
+                let pill_y = placed_rect.y;
+                placed_pills.push(placed_rect);
 
                 // Position full sprite so the inner pill lands exactly at (pill_x, pill_y) while
                 // soft drop shadows bleed cleanly into surrounding pixels.
@@ -349,5 +417,26 @@ mod tests {
         overlays.hide_all();
         drop(overlays);
         assert!(!is_border_overlay_hwnd(hwnd));
+    }
+
+    #[test]
+    fn stacked_badges_beyond_eight_find_distinct_non_overlapping_slots() {
+        let mut placed = Vec::new();
+        for _ in 0..12 {
+            let rect = place_non_overlapping_pill((18, 18), (32, 32), (1920, 1080), 4, 8, &placed);
+            assert!(rect.left() >= 0 && rect.right() <= 1920);
+            assert!(rect.top() >= 0 && rect.bottom() <= 1080);
+            for existing in &placed {
+                let overlaps = rect.left() < existing.right() + 4
+                    && rect.right() + 4 > existing.left()
+                    && rect.top() < existing.bottom() + 4
+                    && rect.bottom() + 4 > existing.top();
+                assert!(
+                    !overlaps,
+                    "badge {rect:?} must not overlap existing badge {existing:?}"
+                );
+            }
+            placed.push(rect);
+        }
     }
 }

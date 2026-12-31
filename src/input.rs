@@ -289,8 +289,12 @@ pub struct HotkeyRouter {
     in_overview: bool,
     /// Whether letter/digit keys inside Overview emit `JumpKey` for EasyMotion labels.
     overview_jump_labels: bool,
+    /// Explicitly triggered Overview jump session (e.g. `Alt+J` while `overview_jump_labels = false`).
+    overview_jump_active: bool,
     /// Desktop EasyMotion jump-label capture mode (`Alt+J`).
     jump_mode: bool,
+    /// Monotonic session counter guarding `switcher_hold` against stale runtime commits/cancels.
+    switcher_epoch: u64,
     /// Active live App Switcher session and the modifier whose release commits it.
     switcher_hold: Option<SwitcherHold>,
     /// Opt-in: capture `Alt+Tab` / `Alt+Shift+Tab` for MotionWM's App Switcher.
@@ -323,7 +327,9 @@ impl HotkeyRouter {
             bare_win_enabled: true,
             in_overview: false,
             overview_jump_labels: true,
+            overview_jump_active: false,
             jump_mode: false,
+            switcher_epoch: 0,
             switcher_hold: None,
             replace_alt_tab: false,
         }
@@ -339,10 +345,21 @@ impl HotkeyRouter {
 
     pub fn set_in_overview(&mut self, on: bool) {
         self.in_overview = on;
+        if !on {
+            self.overview_jump_active = false;
+        }
     }
 
     pub fn in_overview(&self) -> bool {
         self.in_overview
+    }
+
+    pub fn set_overview_jump_active(&mut self, on: bool) {
+        self.overview_jump_active = on;
+    }
+
+    pub fn overview_jump_active(&self) -> bool {
+        self.overview_jump_active
     }
 
     pub fn set_jump_mode(&mut self, on: bool) {
@@ -353,8 +370,27 @@ impl HotkeyRouter {
         self.jump_mode
     }
 
-    pub fn set_switcher_active(&mut self, hold: Option<SwitcherHold>) {
+    pub fn set_switcher_active(&mut self, hold: Option<SwitcherHold>) -> u64 {
+        if hold.is_some() {
+            self.switcher_epoch = self.switcher_epoch.wrapping_add(1);
+        }
         self.switcher_hold = hold;
+        self.switcher_epoch
+    }
+
+    /// Clears `switcher_hold` only when `expected_epoch` matches the active session (or is `None`),
+    /// preventing a stale commit/cancel from dropping a newer session's hold.
+    pub fn clear_switcher_active_if(&mut self, expected_epoch: Option<u64>) -> bool {
+        if expected_epoch.is_none_or(|e| e == self.switcher_epoch) {
+            self.switcher_hold = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn switcher_epoch(&self) -> u64 {
+        self.switcher_epoch
     }
 
     pub fn switcher_hold(&self) -> Option<SwitcherHold> {
@@ -447,20 +483,24 @@ impl HotkeyRouter {
     pub fn reset_modifiers(&mut self) {
         let bindings = std::mem::take(&mut self.bindings);
         let epoch = self.mode_epoch;
+        let switcher_epoch = self.switcher_epoch;
         let grabs_windows = self.grabs_windows;
         let niri_style = self.niri_style;
         let bare_win_enabled = self.bare_win_enabled;
         let in_overview = self.in_overview;
         let overview_jump_labels = self.overview_jump_labels;
+        let overview_jump_active = self.overview_jump_active;
         let replace_alt_tab = self.replace_alt_tab;
         *self = Self::new(self.resize_step_percent);
         self.mode_epoch = epoch.wrapping_add(1);
+        self.switcher_epoch = switcher_epoch.wrapping_add(1);
         self.bindings = bindings;
         self.grabs_windows = grabs_windows;
         self.niri_style = niri_style;
         self.bare_win_enabled = bare_win_enabled;
         self.in_overview = in_overview;
         self.overview_jump_labels = overview_jump_labels;
+        self.overview_jump_active = overview_jump_active;
         self.replace_alt_tab = replace_alt_tab;
     }
 
@@ -646,7 +686,11 @@ impl HotkeyRouter {
             };
         }
         if self.in_overview {
-            return overview_key(key, shift, self.overview_jump_labels) != InputAction::PassThrough;
+            return overview_key(
+                key,
+                shift,
+                self.overview_jump_labels || self.overview_jump_active,
+            ) != InputAction::PassThrough;
         }
         false
     }
@@ -664,8 +708,23 @@ impl HotkeyRouter {
     pub fn route_input(&mut self, ev: KeyEvent) -> (KeyDecision, Option<KeyboardInput>) {
         let decision = self.route(ev);
         let input = match decision.action {
-            InputAction::PassThrough | InputAction::Consume => self.pending_binding.take(),
-            action => Some(KeyboardInput::single(action)),
+            InputAction::PassThrough | InputAction::Consume => {
+                self.pending_binding.take().map(|p| {
+                    if p.contains_switcher_lifecycle() {
+                        p.with_switcher_epoch(Some(self.switcher_epoch))
+                    } else {
+                        p
+                    }
+                })
+            }
+            action => {
+                let single = KeyboardInput::single(action);
+                Some(if single.contains_switcher_lifecycle() {
+                    single.with_switcher_epoch(Some(self.switcher_epoch))
+                } else {
+                    single
+                })
+            }
         };
         (decision, input)
     }
@@ -727,13 +786,18 @@ impl HotkeyRouter {
                 WinGesture::Bare => {
                     // Start or the launcher gets the next keys, even before it is there.
                     self.in_overview = false;
-                    self.jump_mode = false;
+                    self.overview_jump_active = false;
+                    let was_jump = std::mem::take(&mut self.jump_mode);
                     if self.bare_win_enabled {
                         KeyDecision {
                             action: InputAction::ToggleWincast,
                             mask: StartMask::Release,
                         }
                     } else {
+                        if was_jump {
+                            self.pending_binding =
+                                Some(KeyboardInput::single(InputAction::CancelJump));
+                        }
                         pass
                     }
                 }
@@ -812,7 +876,13 @@ impl HotkeyRouter {
         }
 
         let action = self.binding(ev.vk);
-        if matches!(action, InputAction::SwitcherStep { .. }) && self.switcher_hold.is_none() {
+        let starts_switcher = matches!(action, InputAction::SwitcherStep { .. })
+            || self
+                .pending_binding
+                .as_ref()
+                .is_some_and(|p| p.switcher_step_action().is_some());
+        if starts_switcher && self.switcher_hold.is_none() {
+            self.switcher_epoch = self.switcher_epoch.wrapping_add(1);
             self.switcher_hold = Some(if self.is_alt_held() {
                 SwitcherHold::Alt
             } else if self.win_down() {
@@ -903,7 +973,10 @@ impl HotkeyRouter {
                 };
             }
             self.change_mode(bindings::Mode::Custom(None));
-            self.jump_mode = false;
+            if self.jump_mode {
+                self.jump_mode = false;
+                self.pending_binding = Some(KeyboardInput::single(InputAction::CancelJump));
+            }
             return InputAction::PassThrough;
         }
         if self.is_held(vk::RWIN) || vk::is_modifier(key) {
@@ -975,6 +1048,10 @@ impl HotkeyRouter {
                 && let Some(ch) = vk_to_label_char(key)
             {
                 return InputAction::JumpKey(ch);
+            }
+            if self.is_jump_toggle(key, held) {
+                self.jump_mode = false;
+                return InputAction::JumpWindow;
             }
             return InputAction::Consume;
         }
@@ -1075,13 +1152,27 @@ impl HotkeyRouter {
         }
 
         if self.in_overview {
-            let action = overview_key(key, shift, self.overview_jump_labels);
+            let action = overview_key(
+                key,
+                shift,
+                self.overview_jump_labels || self.overview_jump_active,
+            );
             // The next keys are for the app again, even before the overview is gone.
-            self.in_overview = action != InputAction::LeaveOverview;
+            if action == InputAction::LeaveOverview {
+                self.in_overview = false;
+                self.overview_jump_active = false;
+            }
             return action;
         }
 
         InputAction::PassThrough
+    }
+
+    fn is_jump_toggle(&self, key: u16, held: Modifiers) -> bool {
+        if let Some(is_toggle) = self.configured_jump_toggle(key, held) {
+            return is_toggle;
+        }
+        held.alt && !held.shift && !held.ctrl && !self.win_down() && key == vk::KEY_J
     }
 
     fn default_win_binding(&self, key: u16, held: Modifiers) -> InputAction {
