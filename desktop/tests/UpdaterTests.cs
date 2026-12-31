@@ -414,6 +414,34 @@ static class UpdaterTests
         Check(AutoUpdater.ReadCheckOnStartup(path), "read top-level inline table updates = { check_on_startup = true }");
         path = ConfigFile(root, "inline-in-section.toml", "[layout]\nupdates = { check_on_startup = false }\n");
         Check(AutoUpdater.ReadCheckOnStartup(path), "ignore inline updates table inside another section");
+
+        Check(AutoUpdater.ReadAutoInstall(Path.Combine(root, "missing.toml")), "missing config defaults auto_install to true");
+        Check(AutoUpdater.ReadAutoInstall(null) && AutoUpdater.ReadAutoInstall(""), "empty config path defaults auto_install to true");
+        path = ConfigFile(root, "auto-install-false.toml", "[updates]\ncheck_on_startup = true\nauto_install = false\n");
+        Check(!AutoUpdater.ReadAutoInstall(path) && AutoUpdater.ReadCheckOnStartup(path), "read auto_install = false without affecting check_on_startup");
+        path = ConfigFile(root, "auto-install-true.toml", "[updates]\nauto_install = true\n");
+        Check(AutoUpdater.ReadAutoInstall(path), "read auto_install = true");
+        path = ConfigFile(root, "auto-install-dotted.toml", "updates.auto_install = false\n");
+        Check(!AutoUpdater.ReadAutoInstall(path), "read top-level dotted updates.auto_install = false");
+        path = ConfigFile(root, "auto-install-inline.toml", "updates = { check_on_startup = true, auto_install = false }\n");
+        Check(!AutoUpdater.ReadAutoInstall(path), "read inline table updates.auto_install = false");
+        path = ConfigFile(root, "auto-install-other-section.toml", "[app]\nauto_install = false\n");
+        Check(AutoUpdater.ReadAutoInstall(path), "ignore auto_install in another section");
+        path = ConfigFile(root, "auto-install-escaped.toml", "[updates]\n\"\\u0061uto_install\" = false\n");
+        Check(!AutoUpdater.ReadAutoInstall(path), "decode escaped TOML basic-string key for auto_install");
+        path = ConfigFile(root, "auto-install-escaped-dotted.toml", "\"\\u0075pdates\".\"auto_\\u0069nstall\" = false\n");
+        Check(!AutoUpdater.ReadAutoInstall(path), "decode escaped TOML dotted key for auto_install");
+        path = ConfigFile(root, "auto-install-escaped-inline.toml", "updates = { \"auto_\\u0069nstall\" = false }\n");
+        Check(!AutoUpdater.ReadAutoInstall(path), "decode escaped TOML inline-table key for auto_install");
+        path = ConfigFile(root, "auto-install-multiline-basic.toml", "note = \"\"\"\n[updates]\nauto_install = false\ncheck_on_startup = false\n\"\"\"\n");
+        Check(AutoUpdater.ReadAutoInstall(path) && AutoUpdater.ReadCheckOnStartup(path),
+            "ignore fake updates section and keys inside multiline basic string");
+        path = ConfigFile(root, "auto-install-multiline-literal.toml", "note = '''\n[updates]\nauto_install = false\n'''\n[updates]\nauto_install = true\n");
+        Check(AutoUpdater.ReadAutoInstall(path),
+            "ignore fake updates section inside multiline literal string");
+        path = ConfigFile(root, "auto-install-after-multiline.toml", "note = \"\"\"\n[updates]\nauto_install = true\n\"\"\"\n[updates]\nauto_install = false\n");
+        Check(!AutoUpdater.ReadAutoInstall(path),
+            "read real auto_install = false following a multiline string");
     }
 
     static void InstallCopyTests(string root)
@@ -480,11 +508,17 @@ static class UpdaterTests
 
     static void CanAutoInstallTests(string root)
     {
-        string installed = Path.Combine(root, "auto-installed");
-        string portable = Path.Combine(root, "auto-portable");
+        string userLocal = Path.Combine(root, "UserA", "AppData", "Local");
+        string otherLocal = Path.Combine(root, "UserB", "AppData", "Local");
+        string siblingPrefixLocal = Path.Combine(root, "UserA", "AppData", "LocalOther");
+        string installed = Path.Combine(userLocal, "Programs", "MotionWM");
+        string siblingPrefixInstall = Path.Combine(siblingPrefixLocal, "Programs", "MotionWM");
+        string portable = Path.Combine(userLocal, "portable");
         Directory.CreateDirectory(installed);
+        Directory.CreateDirectory(siblingPrefixInstall);
         Directory.CreateDirectory(portable);
         File.WriteAllText(Path.Combine(installed, "unins000.exe"), "");
+        File.WriteAllText(Path.Combine(siblingPrefixInstall, "unins000.exe"), "");
 
         UpdateInfo withInstaller = new UpdateInfo();
         withInstaller.Version = new Version(0, 2, 3);
@@ -506,8 +540,36 @@ static class UpdaterTests
         Check(!AutoUpdater.CanAutoInstall(null, withInstaller), "cannot auto-install null startup dir");
         Check(!AutoUpdater.CanAutoInstall("", withInstaller), "cannot auto-install empty startup dir");
         Check(!AutoUpdater.CanAutoInstall(installed, null), "cannot auto-install missing update info");
-        Check(AutoUpdater.CanAutoInstall(installed, withInstaller) == !AutoUpdater.IsElevated(),
-            "auto-install depends on elevation");
+        Check(AutoUpdater.CanAutoInstall(installed, withInstaller, false, userLocal),
+            "unelevated installed copy can auto-install");
+        Check(AutoUpdater.CanAutoInstall(installed, withInstaller, true, userLocal),
+            "elevated installed copy under same user LocalAppData can auto-install");
+        Check(!AutoUpdater.CanAutoInstall(installed, withInstaller, true, otherLocal),
+            "elevated copy under a different user LocalAppData cannot auto-install");
+        Check(!AutoUpdater.CanAutoInstall(siblingPrefixInstall, withInstaller, true, userLocal),
+            "elevated prefix-collision directory cannot auto-install");
+        Check(!AutoUpdater.CanAutoInstall(installed, withInstaller, true, null),
+            "elevated copy with missing LocalAppData cannot auto-install");
+        Check(!AutoUpdater.CanAutoInstall(installed, withInstaller, true, ""),
+            "elevated copy with empty LocalAppData cannot auto-install");
+        bool underCurrentLocal = AutoUpdater.IsUnderDirectory(
+            installed, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+        Check(AutoUpdater.CanAutoInstall(installed, withInstaller) == (!AutoUpdater.IsElevated() || underCurrentLocal),
+            "default CanAutoInstall allows installed copy unless elevated outside current user LocalAppData");
+
+        string testMutexName = @"Local\MotionWM_UpdaterTest_" + Guid.NewGuid().ToString("N");
+        Check(!AutoUpdater.IsNamedMutexHeld(null) && !AutoUpdater.IsNamedMutexHeld(""),
+            "IsNamedMutexHeld returns false for empty name");
+        Check(!AutoUpdater.IsNamedMutexHeld(testMutexName),
+            "IsNamedMutexHeld returns false when mutex does not exist");
+        bool created;
+        using (new Mutex(true, testMutexName, out created))
+        {
+            Check(created && AutoUpdater.IsNamedMutexHeld(testMutexName),
+                "IsNamedMutexHeld returns true while Settings mutex is held");
+        }
+        Check(!AutoUpdater.IsNamedMutexHeld(testMutexName),
+            "IsNamedMutexHeld returns false after mutex is released");
     }
 
     static void ApiAndAsyncTests()

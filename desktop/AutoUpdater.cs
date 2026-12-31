@@ -407,7 +407,62 @@ static class AutoUpdater
 
     public static bool CanAutoInstall(string startupDir, UpdateInfo update)
     {
-        return update != null && update.HasInstaller && IsInstalledCopy(startupDir) && !IsElevated();
+        string localAppData = null;
+        try { localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); }
+        catch (Exception) { }
+        return CanAutoInstall(startupDir, update, IsElevated(), localAppData);
+    }
+
+    internal static bool CanAutoInstall(string startupDir, UpdateInfo update, bool elevated, string localAppData)
+    {
+        if (update == null || !update.HasInstaller || !IsInstalledCopy(startupDir)) return false;
+        if (elevated && !IsUnderDirectory(startupDir, localAppData)) return false;
+        return true;
+    }
+
+    internal static bool IsUnderDirectory(string childPath, string parentPath)
+    {
+        if (String.IsNullOrEmpty(childPath) || String.IsNullOrEmpty(parentPath)) return false;
+        try
+        {
+            string child = Path.GetFullPath(childPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string parent = Path.GetFullPath(parentPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (child.Length == 0 || parent.Length == 0) return false;
+            if (String.Equals(child, parent, StringComparison.OrdinalIgnoreCase)) return true;
+            return child.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static bool IsSettingsWindowOpen()
+    {
+        return IsNamedMutexHeld(@"Local\MotionWM_Settings");
+    }
+
+    internal static bool IsNamedMutexHeld(string mutexName)
+    {
+        if (String.IsNullOrEmpty(mutexName)) return false;
+        Mutex mutex;
+        try
+        {
+            if (Mutex.TryOpenExisting(mutexName, out mutex))
+            {
+                mutex.Dispose();
+                return true;
+            }
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     public static void CleanupOldDownloads()
@@ -452,16 +507,27 @@ static class AutoUpdater
 
     public static bool ReadCheckOnStartup(string configPath)
     {
-        if (String.IsNullOrEmpty(configPath)) return true;
-        bool result = true;
+        return ReadUpdatesBool(configPath, "check_on_startup", true);
+    }
+
+    public static bool ReadAutoInstall(string configPath)
+    {
+        return ReadUpdatesBool(configPath, "auto_install", true);
+    }
+
+    static bool ReadUpdatesBool(string configPath, string targetKey, bool defaultValue)
+    {
+        if (String.IsNullOrEmpty(configPath)) return defaultValue;
+        bool result = defaultValue;
         bool topLevel = true;
         bool inUpdates = false;
+        char multilineQuote = '\0';
         try
         {
-            if (!File.Exists(configPath)) return true;
+            if (!File.Exists(configPath)) return defaultValue;
             foreach (string rawLine in File.ReadLines(configPath))
             {
-                string line = StripComment(rawLine).Trim();
+                string line = StripLineAndTrackMultiline(rawLine, ref multilineQuote).Trim();
                 if (line.Length == 0) continue;
                 if (line[0] == '[')
                 {
@@ -483,7 +549,7 @@ static class AutoUpdater
                 if (inUpdates)
                 {
                     string key = Unquote(rawKey);
-                    if (String.Equals(key, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                    if (String.Equals(key, targetKey, StringComparison.OrdinalIgnoreCase))
                         TryParseTomlBool(value, ref result);
                 }
                 else if (topLevel)
@@ -494,20 +560,20 @@ static class AutoUpdater
                         string prefix = Unquote(rawKey.Substring(0, dot).Trim());
                         string suffix = Unquote(rawKey.Substring(dot + 1).Trim());
                         if (String.Equals(prefix, "updates", StringComparison.OrdinalIgnoreCase) &&
-                            String.Equals(suffix, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                            String.Equals(suffix, targetKey, StringComparison.OrdinalIgnoreCase))
                             TryParseTomlBool(value, ref result);
                     }
                     else if (String.Equals(Unquote(rawKey), "updates", StringComparison.OrdinalIgnoreCase) &&
                         value.Length >= 2 && value[0] == '{' && value[value.Length - 1] == '}')
                     {
-                        ParseUpdatesInlineTable(value.Substring(1, value.Length - 2), ref result);
+                        ParseUpdatesInlineTable(value.Substring(1, value.Length - 2), targetKey, ref result);
                     }
                 }
             }
         }
         catch (Exception)
         {
-            return true;
+            return defaultValue;
         }
         return result;
     }
@@ -518,7 +584,7 @@ static class AutoUpdater
         else if (String.Equals(value, "true", StringComparison.OrdinalIgnoreCase)) result = true;
     }
 
-    static void ParseUpdatesInlineTable(string body, ref bool result)
+    static void ParseUpdatesInlineTable(string body, string targetKey, ref bool result)
     {
         int start = 0;
         char quote = '\0';
@@ -553,35 +619,77 @@ static class AutoUpdater
                 int eq = FindUnquoted(entry, '=');
                 if (eq < 0) continue;
                 string key = Unquote(entry.Substring(0, eq).Trim());
-                if (String.Equals(key, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                if (String.Equals(key, targetKey, StringComparison.OrdinalIgnoreCase))
                     TryParseTomlBool(entry.Substring(eq + 1).Trim(), ref result);
             }
         }
     }
 
-    static string StripComment(string line)
+    static string StripLineAndTrackMultiline(string line, ref char multilineQuote)
     {
-        if (line == null) return "";
+        if (String.IsNullOrEmpty(line)) return "";
+        var sb = new StringBuilder(line.Length);
         char quote = '\0';
-        for (int i = 0; i < line.Length; ++i)
+        int i = 0;
+        while (i < line.Length)
         {
+            if (multilineQuote != '\0')
+            {
+                if (multilineQuote == '"' && line[i] == '\\')
+                {
+                    i += 2;
+                    continue;
+                }
+                if (line[i] == multilineQuote)
+                {
+                    int run = 0;
+                    while (i + run < line.Length && line[i + run] == multilineQuote) ++run;
+                    if (run >= 3)
+                    {
+                        i += run <= 5 ? run : 3;
+                        multilineQuote = '\0';
+                        continue;
+                    }
+                    i += run;
+                    continue;
+                }
+                ++i;
+                continue;
+            }
             char c = line[i];
             if (quote == '\0')
             {
-                if (c == '#') return line.Substring(0, i);
+                if (c == '#') break;
+                if ((c == '"' || c == '\'') && i + 2 < line.Length && line[i + 1] == c && line[i + 2] == c)
+                {
+                    multilineQuote = c;
+                    i += 3;
+                    continue;
+                }
                 if (c == '"' || c == '\'') quote = c;
+                sb.Append(c);
+                ++i;
             }
             else if (quote == '"')
             {
-                if (c == '\\') { ++i; continue; }
+                sb.Append(c);
+                if (c == '\\' && i + 1 < line.Length)
+                {
+                    sb.Append(line[i + 1]);
+                    i += 2;
+                    continue;
+                }
                 if (c == '"') quote = '\0';
+                ++i;
             }
             else
             {
+                sb.Append(c);
                 if (c == '\'') quote = '\0';
+                ++i;
             }
         }
-        return line;
+        return sb.ToString();
     }
 
     static int FindUnquoted(string line, char target)
@@ -614,10 +722,72 @@ static class AutoUpdater
         {
             char first = text[0];
             char last = text[text.Length - 1];
-            if ((first == '"' && last == '"') || (first == '\'' && last == '\''))
+            if (first == '\'' && last == '\'')
                 return text.Substring(1, text.Length - 2);
+            if (first == '"' && last == '"')
+                return DecodeBasicString(text.Substring(1, text.Length - 2));
         }
         return text;
+    }
+
+    static string DecodeBasicString(string inner)
+    {
+        if (inner.IndexOf('\\') < 0) return inner;
+        var sb = new StringBuilder(inner.Length);
+        for (int i = 0; i < inner.Length; ++i)
+        {
+            char c = inner[i];
+            if (c != '\\' || i + 1 >= inner.Length)
+            {
+                sb.Append(c);
+                continue;
+            }
+            char esc = inner[++i];
+            switch (esc)
+            {
+                case 'b': sb.Append('\b'); break;
+                case 't': sb.Append('\t'); break;
+                case 'n': sb.Append('\n'); break;
+                case 'f': sb.Append('\f'); break;
+                case 'r': sb.Append('\r'); break;
+                case '"': sb.Append('"'); break;
+                case '\\': sb.Append('\\'); break;
+                case 'u':
+                case 'U':
+                    int digits = esc == 'u' ? 4 : 8;
+                    int codePoint;
+                    if (i + digits < inner.Length && TryParseHexCodePoint(inner, i + 1, digits, out codePoint))
+                    {
+                        sb.Append(Char.ConvertFromUtf32(codePoint));
+                        i += digits;
+                    }
+                    else
+                    {
+                        sb.Append('\\').Append(esc);
+                    }
+                    break;
+                default:
+                    sb.Append('\\').Append(esc);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    static bool TryParseHexCodePoint(string text, int start, int length, out int value)
+    {
+        value = 0;
+        for (int i = 0; i < length; ++i)
+        {
+            char c = text[start + i];
+            int digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else return false;
+            value = (value << 4) | digit;
+        }
+        return value >= 0 && value <= 0x10FFFF && (value < 0xD800 || value > 0xDFFF);
     }
 
     public static Task<UpdateCheckResult> CheckAsync(Version currentVersion, CancellationToken ct)
