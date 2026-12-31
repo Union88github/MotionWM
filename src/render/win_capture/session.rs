@@ -153,8 +153,8 @@ impl Capture {
             format,
             startup: Duration::ZERO,
         };
-        // Windows would draw a yellow border around the window. Then rather no capture.
-        capture.session.SetIsBorderRequired(false).ok()?;
+        // Build 20348+ suppresses the yellow capture border; older Windows 10 builds return an error.
+        let _ = capture.session.SetIsBorderRequired(false);
         let _ = capture.session.SetIsCursorCaptureEnabled(false);
         capture.session.StartCapture().ok()?;
         capture.startup = begun.elapsed();
