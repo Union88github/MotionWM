@@ -1,0 +1,18 @@
+{
+  "files": [
+    {
+      "path": "CONTRIBUTING.md",
+      "description": "MotionWM desktop safety invariants, Rust lints, and PR requirements"
+    },
+    {
+      "path": "config.example.toml",
+      "description": "Documented TOML config schema and defaults that must stay synced with src/config.rs and desktop/ui/Settings.cs",
+      "scope": ["src/config.rs", "desktop/ui/Settings.cs"]
+    },
+    {
+      "path": "desktop/ui/shortcuts.txt",
+      "description": "Settings UI shortcut list that must stay synced with default keybindings",
+      "scope": ["src/input.rs", "src/input/**"]
+    }
+  ]
+}

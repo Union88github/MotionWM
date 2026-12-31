@@ -1,0 +1,10 @@
+{
+  "effort": "base",
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "autoReview": ["open"],
+  "triggerOnDrafts": false,
+  "disabledLabels": ["skip-review", "release"],
+  "excludeAuthors": ["dependabot[bot]", "renovate[bot]"],
+  "ignorePatterns": "Cargo.lock\nCHANGELOG.md\nassets/**\nreference/**\ndocs/**"
+}
