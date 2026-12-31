@@ -123,10 +123,13 @@ impl WorkspaceModel {
             return Err(LayoutError::InvalidMonitor(target_mon).into());
         }
         let ws_idx = self.monitors[target_mon].ensure_workspace(workspace)?;
-        self.monitors[target_mon].activate(ws_idx);
+        self.scratchpad.special.focused = false;
+        self.activate_workspace(target_mon, ws_idx);
         self.monitors[target_mon].workspaces[ws_idx].ensure_focus();
         self.collapse_trailing_empty(target_mon);
         self.focused_monitor = target_mon;
+        let next_focus = self.focused_window();
+        self.auto_hide_scratchpads_except(next_focus);
         Ok(())
     }
 
@@ -157,18 +160,39 @@ impl WorkspaceModel {
         if dst_mon >= self.monitors.len() {
             return Err(LayoutError::InvalidMonitor(dst_mon).into());
         }
+        let was_in_special = self.scratchpad.is_in_special(id);
+        let active_pin = !was_in_special && managed.mode.is_active_pin();
+        let workspace = if active_pin && !follow {
+            (self.monitors[dst_mon].active_workspace + 1) as u8
+        } else {
+            workspace
+        };
         let dst_ws_idx = self.monitors[dst_mon].ensure_workspace(workspace)?;
         let src_ws_idx = (managed.workspace - 1) as usize;
 
-        if managed.monitor == dst_mon && src_ws_idx == dst_ws_idx {
+        if !was_in_special && managed.monitor == dst_mon && src_ws_idx == dst_ws_idx {
             if follow {
                 self.focus_window(id)?;
             }
             return Ok(());
         }
 
-        // Remove from source workspace.
-        {
+        // Remove from the owning container (special overlay or normal source workspace).
+        if was_in_special {
+            let ws = &mut self.scratchpad.special.workspace;
+            ws.remove_tiled(id);
+            ws.floating.retain(|&w| w != id);
+            ws.forget_fullscreen(id);
+            ws.recent_focus.retain(|&w| w != id);
+            ws.ensure_focus();
+            self.scratchpad.special.minimized.retain(|&w| w != id);
+            if self.scratchpad.is_special_empty() {
+                self.scratchpad.special.open_on = None;
+                self.scratchpad.special.focused = false;
+            } else if follow || !self.scratchpad.has_visible_special() {
+                self.scratchpad.special.focused = false;
+            }
+        } else {
             let src_ws = &mut self.monitors[managed.monitor].workspaces[src_ws_idx];
             src_ws.remove_tiled(id);
             src_ws.floating.retain(|&w| w != id);
@@ -197,8 +221,8 @@ impl WorkspaceModel {
             WindowMode::Tiling => {
                 dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
             }
-            WindowMode::Floating { .. } => {
-                dst_ws.push_float(id, follow);
+            WindowMode::Floating { pinned, .. } => {
+                dst_ws.push_float(id, follow || pinned);
                 dst_ws.set_focus(Some(id));
             }
             WindowMode::Fullscreen {
@@ -241,7 +265,11 @@ impl WorkspaceModel {
             }
         }
         if follow {
-            self.monitors[dst_mon].activate(dst_ws_idx);
+            self.scratchpad.special.focused = false;
+            self.activate_workspace(dst_mon, dst_ws_idx);
+            // Preserve focus on the moved window even if removing it from the source workspace
+            // temporarily left a carried pinned window focused there.
+            self.monitors[dst_mon].workspaces[dst_ws_idx].set_focus(Some(id));
             self.focused_monitor = dst_mon;
         } else if let Some(full) = dst_ws.fullscreen {
             dst_ws.set_focus(Some(full));
@@ -272,9 +300,93 @@ impl WorkspaceModel {
             .windows
             .get(&window)
             .ok_or(LayoutError::WindowNotFound(window))?;
+        if self.is_in_special_workspace(window) {
+            self.focused_monitor = managed.monitor;
+            if self.scratchpad.special.open_on != Some(managed.monitor) {
+                self.toggle_special_workspace()?;
+            }
+            let returns_floating = matches!(
+                managed.mode,
+                WindowMode::Minimized {
+                    previous_was_floating: true,
+                    ..
+                }
+            );
+            if !returns_floating && !self.scratchpad.special.workspace.shows(window) {
+                let area = self.special_area(managed.monitor);
+                let gap = self.monitors[managed.monitor].inner_gap_px;
+                self.leave_special_fullscreen(area, gap)?;
+            }
+            if matches!(managed.mode, WindowMode::Minimized { .. }) {
+                self.toggle_minimized_window(window)?;
+            }
+            self.scratchpad.special.focused = true;
+            self.scratchpad.special.workspace.select_member(window);
+            self.scratchpad.special.workspace.set_focus(Some(window));
+            if self.scratchpad.special.workspace.mode == LayoutMode::Dwindle {
+                let _ = self.scratchpad.special.workspace.dwindle.set_focus(window);
+            }
+            self.auto_hide_scratchpads_except(Some(window));
+            return Ok(());
+        }
+        if let Some(slot) = self.scratchpad.named_slot_of(window)
+            && self.scratchpad.named.get(&slot).is_some_and(|s| s.hidden)
+        {
+            let _ = self.toggle_scratchpad(Some(slot))?;
+            self.auto_hide_scratchpads_except(Some(window));
+            return Ok(());
+        }
+        if self.scratchpad.unnamed_stash.contains(&window) {
+            self.scratchpad.unnamed_stash.retain(|&w| w != window);
+            self.scratchpad.unnamed_shown.push(window);
+            let target_mon = self.focused_monitor;
+            let (mut rect, centered, topmost) = match managed.mode {
+                WindowMode::Floating {
+                    rect,
+                    centered,
+                    topmost,
+                    ..
+                } => (rect, centered, topmost),
+                _ => match WindowMode::centered_float(self.monitors[target_mon].usable_rect) {
+                    WindowMode::Floating {
+                        rect,
+                        centered,
+                        topmost,
+                        ..
+                    } => (rect, centered, topmost),
+                    _ => (self.monitors[target_mon].usable_rect, true, true),
+                },
+            };
+            if managed.monitor != target_mon {
+                rect = float_destination(
+                    self.monitors[managed.monitor].usable_rect,
+                    self.monitors[target_mon].usable_rect,
+                    rect,
+                    rect,
+                );
+            }
+            let ws_idx = self.monitors[target_mon].active_workspace;
+            self.scratchpad.special.focused = false;
+            let ws = &mut self.monitors[target_mon].workspaces[ws_idx];
+            ws.push_float(window, true);
+            ws.set_focus(Some(window));
+            if let Some(win) = self.windows.get_mut(&window) {
+                win.monitor = target_mon;
+                win.workspace = (ws_idx + 1) as u8;
+                win.mode = WindowMode::Floating {
+                    rect,
+                    centered,
+                    topmost,
+                    pinned: false,
+                };
+            }
+            self.auto_hide_scratchpads_except(Some(window));
+            return Ok(());
+        }
+        self.scratchpad.special.focused = false;
         let ws_idx = (managed.workspace - 1) as usize;
         self.focused_monitor = managed.monitor;
-        self.monitors[managed.monitor].activate(ws_idx);
+        self.activate_workspace(managed.monitor, ws_idx);
         let returns_floating = matches!(
             managed.mode,
             WindowMode::Minimized {
@@ -295,6 +407,7 @@ impl WorkspaceModel {
             let _ = ws.dwindle.set_focus(window);
         }
         self.collapse_trailing_empty(managed.monitor);
+        self.auto_hide_scratchpads_except(Some(window));
         Ok(())
     }
 
@@ -391,6 +504,25 @@ impl WorkspaceModel {
             self.collect_visible_placements(&mut visible);
             &visible
         });
+        if self.is_special_focused() {
+            let special_ws = &self.scratchpad.special.workspace;
+            if let Some(next) = self.next_in_workspace_stack_layout(special_ws, direction, false) {
+                return self.focus_window(next);
+            }
+            let special_only: Vec<TilePlacement> = placements
+                .iter()
+                .copied()
+                .filter(|p| self.is_in_special_workspace(p.window))
+                .collect();
+            let origin = self
+                .focused_window()
+                .and_then(|id| special_only.iter().find(|p| p.window == id))
+                .map_or_else(|| self.special_area(monitor), |p| p.rect);
+            if let Some(next) = neighbor(&special_only, monitor, origin, direction) {
+                return self.focus_window(next);
+            }
+            return Ok(());
+        }
         let (next, origin) = self.next_here(direction, placements);
         if let Some(next) = next {
             return self.focus_window(next);
@@ -513,6 +645,73 @@ impl WorkspaceModel {
         None
     }
 
+    fn next_in_workspace_stack_layout(
+        &self,
+        ws: &AuthoritativeWorkspace,
+        direction: Direction,
+        can_cross_monitor: bool,
+    ) -> Option<WindowId> {
+        if ws.fullscreen.is_some() {
+            return None;
+        }
+        let focused = ws.focused_window?;
+        let idx = ws.index_of(focused)?;
+        let monitor = self.focused_monitor;
+        let has_adj = can_cross_monitor && self.adjacent_monitor(monitor, direction).is_some();
+        match ws.mode {
+            LayoutMode::Monocle if ws.equal_tiles.len() > 1 => {
+                let len = ws.equal_tiles.len();
+                match direction {
+                    Direction::Right | Direction::Down => {
+                        if idx + 1 < len {
+                            Some(ws.equal_tiles[idx + 1].id)
+                        } else if has_adj {
+                            None
+                        } else {
+                            Some(ws.equal_tiles[0].id)
+                        }
+                    }
+                    Direction::Left | Direction::Up => {
+                        if idx > 0 {
+                            Some(ws.equal_tiles[idx - 1].id)
+                        } else if has_adj {
+                            None
+                        } else {
+                            Some(ws.equal_tiles[len - 1].id)
+                        }
+                    }
+                }
+            }
+            LayoutMode::Deck if ws.equal_tiles.len() >= 3 && idx >= 1 => {
+                let deck = &ws.equal_tiles[1..];
+                let pos = idx - 1;
+                let len = deck.len();
+                match direction {
+                    Direction::Down => {
+                        if pos + 1 < len {
+                            Some(deck[pos + 1].id)
+                        } else if has_adj {
+                            None
+                        } else {
+                            Some(deck[0].id)
+                        }
+                    }
+                    Direction::Up => {
+                        if pos > 0 {
+                            Some(deck[pos - 1].id)
+                        } else if has_adj {
+                            None
+                        } else {
+                            Some(deck[len - 1].id)
+                        }
+                    }
+                    Direction::Left | Direction::Right => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn next_in_monocle(&self, direction: Direction) -> Option<WindowId> {
         let monitor = self.focused_monitor;
         let mon = &self.monitors[monitor];
@@ -548,6 +747,44 @@ impl WorkspaceModel {
         }
     }
 
+    fn next_in_deck(&self, direction: Direction) -> Option<WindowId> {
+        let monitor = self.focused_monitor;
+        let mon = &self.monitors[monitor];
+        let ws = &mon.workspaces[mon.active_workspace];
+        if ws.mode != LayoutMode::Deck || ws.fullscreen.is_some() || ws.equal_tiles.len() < 3 {
+            return None;
+        }
+        let focused = ws.focused_window?;
+        let idx = ws.index_of(focused)?;
+        if idx == 0 {
+            return None;
+        }
+        let deck = &ws.equal_tiles[1..];
+        let pos = idx - 1;
+        let len = deck.len();
+        match direction {
+            Direction::Down => {
+                if pos + 1 < len {
+                    Some(deck[pos + 1].id)
+                } else if self.adjacent_monitor(monitor, direction).is_some() {
+                    None
+                } else {
+                    Some(deck[0].id)
+                }
+            }
+            Direction::Up => {
+                if pos > 0 {
+                    Some(deck[pos - 1].id)
+                } else if self.adjacent_monitor(monitor, direction).is_some() {
+                    None
+                } else {
+                    Some(deck[len - 1].id)
+                }
+            }
+            Direction::Left | Direction::Right => None,
+        }
+    }
+
     /// The next window in this direction on the focused display, and where the way to it begins.
     fn next_here(
         &self,
@@ -562,6 +799,7 @@ impl WorkspaceModel {
             .float_neighbor(direction, placements)
             .or_else(|| self.next_on_strip(direction))
             .or_else(|| self.next_in_monocle(direction))
+            .or_else(|| self.next_in_deck(direction))
             .or_else(|| neighbor(placements, monitor, origin, direction));
         (next, origin)
     }
@@ -640,6 +878,20 @@ impl WorkspaceModel {
                 ws.set_focus(Some(window));
                 self.focused_monitor = dest;
             }
+        } else if ws.mode == LayoutMode::Deck {
+            let target = closest_slot(&slots, x, y);
+            if target != from
+                && let Some(a_idx) = ws.index_of(slots[from].window)
+                && let Some(b_idx) = ws.index_of(slots[target].window)
+            {
+                let a = ws.equal_tiles[a_idx].id;
+                let b = ws.equal_tiles[b_idx].id;
+                ws.equal_tiles[a_idx].id = b;
+                ws.equal_tiles[b_idx].id = a;
+                let _ = ws.dwindle.swap(a, b);
+                ws.set_focus(Some(window));
+                let _ = ws.dwindle.set_focus(window);
+            }
         } else if let Some(direction) = edge {
             ws.promote(&mut slots, from, direction);
         } else {
@@ -681,7 +933,10 @@ impl WorkspaceModel {
             self.put_on_strip(window, dest, shown, (x, y), joins);
             return Ok(());
         }
-        if self.monitors[dest].workspaces[dest_ws_idx].mode == LayoutMode::Monocle {
+        if matches!(
+            self.monitors[dest].workspaces[dest_ws_idx].mode,
+            LayoutMode::Monocle | LayoutMode::Deck
+        ) {
             return Ok(());
         }
         let mut slots = self.fitted_slots(dest);
@@ -753,7 +1008,7 @@ impl WorkspaceModel {
 
     /// Only a flat row/column can fold adjacent swaps into a single insertion.
     pub(crate) fn linear_slot(&self) -> Option<(SplitAxis, usize, usize)> {
-        if self.paused || self.dragging_window.is_some() {
+        if self.paused || self.dragging_window.is_some() || self.is_special_focused() {
             return None;
         }
         let mon = &self.monitors[self.focused_monitor];
@@ -812,10 +1067,11 @@ impl WorkspaceModel {
         match managed.mode {
             WindowMode::Tiling => {}
             WindowMode::NativeFullscreen { .. } => return Ok(()),
+            WindowMode::Fullscreen { .. } if self.is_special_focused() => return Ok(()),
             _ => {
                 // In the style of Niri, one key does both: step toward the edge, and from there
                 // to the next display. Setting 100% preserves exact single-step edge snapping.
-                let stays = !self.monitors[monitor].options.is_niri();
+                let stays = !self.monitors[monitor].options.is_niri() || self.is_special_focused();
                 let moved = promote
                     && if self.size_config.floating_move_step.is_full_percent() {
                         self.float_to_edge(focused, direction)
@@ -823,6 +1079,9 @@ impl WorkspaceModel {
                         self.step_float(focused, direction)
                     };
                 if promote && (moved || stays) {
+                    return Ok(());
+                }
+                if self.is_special_focused() {
                     return Ok(());
                 }
                 if let Some(adj) = self.adjacent_monitor(monitor, direction) {
@@ -835,12 +1094,38 @@ impl WorkspaceModel {
                 return Ok(());
             }
         }
+        if self.is_special_focused() {
+            return self.move_or_swap_in_special(focused, monitor, direction, promote);
+        }
         if self.move_on_focused_strip(direction) {
             return Ok(());
         }
         {
             let mon = &mut self.monitors[monitor];
             let ws = &mut mon.workspaces[mon.active_workspace];
+            if ws.mode == LayoutMode::Deck
+                && ws.fullscreen.is_none()
+                && ws.equal_tiles.len() >= 2
+                && let Some(idx) = ws.index_of(focused)
+            {
+                let swap_with = match (idx, direction) {
+                    (0, Direction::Right) => ws.deck_active().and_then(|id| ws.index_of(id)),
+                    (i, Direction::Left) if i >= 1 => Some(0),
+                    (i, Direction::Down) if i >= 1 && i + 1 < ws.equal_tiles.len() => Some(i + 1),
+                    (i, Direction::Up) if i > 1 => Some(i - 1),
+                    _ => None,
+                };
+                if let Some(other) = swap_with {
+                    let a = ws.equal_tiles[idx].id;
+                    let b = ws.equal_tiles[other].id;
+                    ws.equal_tiles[idx].id = b;
+                    ws.equal_tiles[other].id = a;
+                    let _ = ws.dwindle.swap(a, b);
+                    ws.set_focus(Some(focused));
+                    let _ = ws.dwindle.set_focus(focused);
+                    return Ok(());
+                }
+            }
             if ws.mode == LayoutMode::Monocle
                 && ws.fullscreen.is_none()
                 && ws.equal_tiles.len() > 1
@@ -890,6 +1175,104 @@ impl WorkspaceModel {
             if !spans_edge {
                 let mon = &mut self.monitors[monitor];
                 mon.workspaces[mon.active_workspace].promote(&mut slots, from, direction);
+            }
+        }
+        Ok(())
+    }
+
+    fn move_or_swap_in_special(
+        &mut self,
+        focused: WindowId,
+        monitor: usize,
+        direction: Direction,
+        promote: bool,
+    ) -> Result<(), ModelError> {
+        let area = self.special_area(monitor);
+        let gap = self.monitors[monitor].inner_gap_px;
+        let ws_idx = self.monitors[monitor].active_workspace;
+        {
+            let ws = &mut self.scratchpad.special.workspace;
+            if ws.scrolls() && ws.fullscreen.is_none() && ws.move_on_strip(direction) {
+                return Ok(());
+            }
+            if ws.mode == LayoutMode::Deck && ws.fullscreen.is_none() {
+                if ws.equal_tiles.len() >= 2
+                    && let Some(idx) = ws.index_of(focused)
+                {
+                    let swap_with = match (idx, direction) {
+                        (0, Direction::Right) => ws.deck_active().and_then(|id| ws.index_of(id)),
+                        (i, Direction::Left) if i >= 1 => Some(0),
+                        (i, Direction::Down) if i >= 1 && i + 1 < ws.equal_tiles.len() => {
+                            Some(i + 1)
+                        }
+                        (i, Direction::Up) if i > 1 => Some(i - 1),
+                        _ => None,
+                    };
+                    if let Some(other) = swap_with {
+                        let a = ws.equal_tiles[idx].id;
+                        let b = ws.equal_tiles[other].id;
+                        ws.equal_tiles[idx].id = b;
+                        ws.equal_tiles[other].id = a;
+                        let _ = ws.dwindle.swap(a, b);
+                        ws.set_focus(Some(focused));
+                        let _ = ws.dwindle.set_focus(focused);
+                    }
+                }
+                return Ok(());
+            }
+            if ws.mode == LayoutMode::Monocle && ws.fullscreen.is_none() {
+                if ws.equal_tiles.len() > 1
+                    && let Some(idx) = ws.index_of(focused)
+                {
+                    let len = ws.equal_tiles.len();
+                    let swap_with = match direction {
+                        Direction::Right | Direction::Down if idx + 1 < len => Some(idx + 1),
+                        Direction::Left | Direction::Up if idx > 0 => Some(idx - 1),
+                        _ => None,
+                    };
+                    if let Some(other) = swap_with {
+                        let a = ws.equal_tiles[idx].id;
+                        let b = ws.equal_tiles[other].id;
+                        ws.equal_tiles[idx].id = b;
+                        ws.equal_tiles[other].id = a;
+                        let _ = ws.dwindle.swap(a, b);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let mut slots = Vec::new();
+        self.scratchpad.special.workspace.emit_tiles(
+            &self.windows,
+            (monitor, ws_idx),
+            area,
+            gap,
+            &mut slots,
+        );
+        self.fit_native_minima(&mut slots, &self.scratchpad.special.workspace);
+        let Ok(from) = slot_of(&slots, focused) else {
+            return Ok(());
+        };
+        let rect = slots[from].rect;
+        let is_strip = self.scratchpad.special.workspace.scrolls()
+            && self.scratchpad.special.workspace.fullscreen.is_none();
+        let next = neighbor(&slots, monitor, rect, direction).filter(|_| !is_strip);
+        if let Some(other) = next {
+            let to = slot_of(&slots, other)?;
+            self.scratchpad
+                .special
+                .workspace
+                .rearrange(&mut slots, from, SlotChange::Swap(to));
+        } else if promote && slots.len() > 1 && !is_strip {
+            let spans_edge = match direction {
+                Direction::Up | Direction::Down => rect.width == area.width,
+                Direction::Left | Direction::Right => rect.height == area.height,
+            };
+            if !spans_edge {
+                self.scratchpad
+                    .special
+                    .workspace
+                    .promote(&mut slots, from, direction);
             }
         }
         Ok(())
@@ -983,7 +1366,16 @@ impl WorkspaceModel {
         let mut migrated = 0usize;
         let mut needed_minimized_ws: Vec<u8> = Vec::new();
         let mut highest_migrated_ws = 0usize;
+        let scratchpad_managed: HashSet<WindowId> = self
+            .windows
+            .keys()
+            .copied()
+            .filter(|&id| self.is_stashed_scratchpad(id) || self.is_in_special_workspace(id))
+            .collect();
         for win in self.windows.values_mut() {
+            if scratchpad_managed.contains(&win.id) {
+                continue;
+            }
             if win.monitor == removed_idx {
                 highest_migrated_ws = highest_migrated_ws.max(usize::from(win.workspace));
                 if matches!(win.mode, WindowMode::Minimized { .. }) {
@@ -1087,6 +1479,12 @@ impl WorkspaceModel {
             }
         }
 
+        self.migrate_scratchpads_on_monitor_remove(
+            removed_idx,
+            fallback_idx,
+            removed.usable_rect,
+            fallback_usable,
+        );
         if self.focused_monitor == removed_idx {
             self.focused_monitor = fallback_idx;
         } else if self.focused_monitor > removed_idx {

@@ -154,6 +154,9 @@ static class SettingsSmoke
             !new Document("[app]\n\"always_run_as_admin\" = true").CanEdit &&
             !new Document("app.always_run_as_admin = true").CanEdit &&
             !new Document("app = { always_run_as_admin = true }").CanEdit &&
+            !new Document("scratchpad = { special_mode = \"deck\" }").CanEdit &&
+            !new Document("[scratchpad]\n\"special_mode\" = \"deck\"").CanEdit &&
+            new Document("[scratchpad]\nspecial_mode = \"deck\"").CanEdit &&
             new Document("[app]\nalways_run_as_admin = true").CanEdit &&
             new Document("[appearance]\nupdates = false").CanEdit &&
             new Document("[updates]\ncheck_on_startup = false").CanEdit &&
@@ -501,6 +504,8 @@ static class SettingsSmoke
             Find<NumericUpDown>(f, "reserved_top_logical_px").Value = 40;
             Find<NumericUpDown>(f, "reserved_bottom_logical_px").Value = 12;
             var layout = Find<ComboBox>(f, "default_mode");
+            layout.SelectedIndex = layout.FindStringExact("Deck");
+            Check(doc.Get("layout","default_mode","") == "deck", "deck layout option writes deck default_mode");
             layout.SelectedIndex = layout.FindStringExact("Monocle");
             Check(doc.Get("layout","default_mode","") == "monocle", "monocle layout option writes monocle default_mode");
             var layoutPreview = (PictureBox)typeof(Settings).GetField("preview", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(f);
@@ -815,6 +820,36 @@ static class SettingsSmoke
                     "scrolling tiled preset placeholder reflects custom layout.column_widths");
             }
             File.Delete(customWidthsPath);
+
+            string sizeNormPath = Path.Combine(Path.GetDirectoryName(path), "size-norm.toml");
+            File.WriteAllText(sizeNormPath, "[scratchpad]\n");
+            try
+            {
+                string firstText, secondText;
+                using (var sz = new Settings(sizeNormPath))
+                {
+                    sz.Navigate(0);
+                    var sw = Find<TextBox>(sz, "special_width");
+                    var sh = Find<TextBox>(sz, "special_height");
+                    var szDoc = (Document)field.GetValue(sz);
+                    sw.Text = "+80";
+                    sh.Text = "8e1";
+                    Check(szDoc.Get("scratchpad", "special_width", "") == "80%" &&
+                        szDoc.Get("scratchpad", "special_height", "") == "80%",
+                        "OptionalSizeAmount normalizes TOML numeric inputs like +80 and 8e1 to percentage strings");
+                    firstText = szDoc.Text;
+                    sw.Text = "8_0.5";
+                    sh.Text = "600px";
+                    Check(szDoc.Get("scratchpad", "special_width", "") == "80.5%" &&
+                        szDoc.Get("scratchpad", "special_height", "") == "600px",
+                        "OptionalSizeAmount preserves underscore numeric percentages and pixel strings");
+                    secondText = szDoc.Text;
+                }
+                System.Threading.SynchronizationContext.SetSynchronizationContext(null);
+                ConfigStore.Validate(sizeNormPath, "[scratchpad]\n", firstText, false).GetAwaiter().GetResult();
+                ConfigStore.Validate(sizeNormPath, "[scratchpad]\n", secondText, false).GetAwaiter().GetResult();
+            }
+            finally { if (File.Exists(sizeNormPath)) File.Delete(sizeNormPath); }
 
             // About page stays accessible even when a TOML file is too complex for the form editor,
             // and Start with Windows reads the persisted always_run_as_admin setting even from complex TOML.

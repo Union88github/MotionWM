@@ -30,6 +30,18 @@ pub(crate) struct Session {
     focused: String,
     screens: Vec<Screen>,
     identities: HashMap<WindowId, Identity>,
+    #[serde(default)]
+    scratchpads: scratchpad::ScratchpadState,
+    #[serde(default)]
+    scratchpad_modes: HashMap<WindowId, WindowMode>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    scratchpad_areas: HashMap<WindowId, Rect>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    named_scratchpad_names: std::collections::BTreeMap<u16, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    special_monitor_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned_from_tiling: Vec<WindowId>,
 }
 
 #[derive(Default)]
@@ -43,6 +55,15 @@ impl Session {
         model: &WorkspaceModel,
         keys: &[String],
         identities: HashMap<WindowId, Identity>,
+    ) -> Self {
+        Self::capture_inner(model, keys, identities, false)
+    }
+
+    fn capture_inner(
+        model: &WorkspaceModel,
+        keys: &[String],
+        identities: HashMap<WindowId, Identity>,
+        include_minimized: bool,
     ) -> Self {
         let screens = model
             .monitors
@@ -61,11 +82,56 @@ impl Session {
                     .collect(),
             })
             .collect();
+        let scratchpad_modes = model
+            .all_windows()
+            .filter(|w| {
+                (include_minimized || !matches!(w.mode, WindowMode::Minimized { .. }))
+                    && (model.is_stashed_scratchpad(w.id) || model.is_in_special_workspace(w.id))
+            })
+            .map(|w| (w.id, w.mode))
+            .collect();
+        let scratchpad_areas = model
+            .all_windows()
+            .filter(|w| {
+                (include_minimized || !matches!(w.mode, WindowMode::Minimized { .. }))
+                    && (model.is_stashed_scratchpad(w.id) || model.is_in_special_workspace(w.id))
+            })
+            .filter_map(|w| {
+                let area = if model.is_in_special_workspace(w.id) {
+                    model.special_area(w.monitor)
+                } else {
+                    model.monitors.get(w.monitor)?.usable_rect
+                };
+                (!area.is_empty()).then_some((w.id, area))
+            })
+            .collect();
+        let named_scratchpad_names = model
+            .scratchpad
+            .named
+            .keys()
+            .filter_map(|&slot| {
+                model
+                    .scratchpad_rules
+                    .get(usize::from(slot))
+                    .map(|rule| (slot, rule.name.clone()))
+            })
+            .collect();
+        let special_monitor_key = model
+            .scratchpad
+            .special
+            .open_on
+            .and_then(|idx| keys.get(idx).cloned());
         Self {
             version: 1,
             focused: keys[model.focused_monitor].clone(),
             screens,
             identities,
+            scratchpads: model.scratchpad.clone(),
+            scratchpad_modes,
+            scratchpad_areas,
+            named_scratchpad_names,
+            special_monitor_key,
+            pinned_from_tiling: model.pinned_from_tiling.clone(),
         }
     }
 
@@ -138,6 +204,26 @@ impl Session {
                 *ws = AuthoritativeWorkspace::with_mode(ws.mode);
             }
         }
+        let mut detached_pins: HashMap<WindowId, (WindowMode, Rect)> = HashMap::new();
+        for screen in &detached {
+            for (&old_id, &mode) in &screen.modes {
+                if mode.is_active_pin()
+                    && let Some(&live_id) = ids.get(&old_id)
+                {
+                    detached_pins.insert(live_id, (mode, screen.area));
+                }
+            }
+        }
+        let fallback_unnamed_shown = self.scratchpads.unnamed_shown.clone();
+        let fallback_unnamed_order = self.scratchpads.unnamed_order.clone();
+        let fallback_named: Vec<_> = self
+            .scratchpads
+            .named
+            .iter()
+            .filter(|(_, state)| !state.hidden)
+            .map(|(&slot, &state)| (slot, self.named_scratchpad_names.get(&slot).cloned(), state))
+            .collect();
+        let fallback_pinned_from_tiling = self.pinned_from_tiling.clone();
         if !self.populate(&mut next, keys, model, &ids, true) {
             return false;
         }
@@ -151,20 +237,35 @@ impl Session {
             .copied()
             .collect();
         extra.sort_by_key(|w| w.id);
-        for w in extra {
+        for mut w in extra {
             let index = w.monitor;
-            next.append_unmatched(
-                w,
-                index,
-                if routed.contains(&w.id) {
-                    w.workspace
-                } else {
-                    next.active_workspace(index).unwrap()
-                },
-                model.monitors[index].usable_rect,
-                false,
-            );
+            let mut src_area = model.monitors[index].usable_rect;
+            let mut above = false;
+            if let Some(&(saved_mode, saved_area)) = detached_pins.get(&w.id) {
+                w.mode = saved_mode;
+                w.min_size = None;
+                if !saved_area.is_empty() {
+                    src_area = saved_area;
+                }
+                above = true;
+            }
+            let target_ws = if w.mode.is_active_pin() {
+                next.active_workspace(index).unwrap()
+            } else if routed.contains(&w.id) {
+                w.workspace
+            } else {
+                next.active_workspace(index).unwrap()
+            };
+            next.append_unmatched(w, index, target_ws, src_area, above);
         }
+        restore_fallback_scratchpads(
+            &mut next,
+            &ids,
+            &fallback_unnamed_shown,
+            &fallback_unnamed_order,
+            &fallback_named,
+            &fallback_pinned_from_tiling,
+        );
         for index in 0..next.monitor_count() {
             next.collapse_trailing_empty(index);
         }
@@ -384,6 +485,203 @@ impl Session {
         if let Some(index) = keys.iter().position(|k| k == &self.focused) {
             next.focused_monitor = index;
         }
+        // Restore scratchpads and special workspace membership when matching live windows exist.
+        let focus_mon = next.focused_monitor;
+        let focus_usable = next.monitors[focus_mon].usable_rect;
+        let active_ws = (next.monitors[focus_mon].active_workspace + 1) as u8;
+        let mut restored_sp = scratchpad::ScratchpadState::default();
+        for old in self.scratchpads.unnamed_stash {
+            if let Some(&id) = ids.get(&old)
+                && !next.windows.contains_key(&id)
+                && let Some(mut win) = live.window(id).copied()
+            {
+                if let Some(&mode) = self.scratchpad_modes.get(&old) {
+                    win.mode = mode;
+                }
+                if let Some(&src_area) = self.scratchpad_areas.get(&old)
+                    && src_area != focus_usable
+                {
+                    win.mode.relocate_float(src_area, focus_usable);
+                }
+                win.monitor = focus_mon;
+                win.workspace = active_ws;
+                next.windows.insert(id, win);
+                restored_sp.unnamed_stash.push(id);
+            }
+        }
+        for old in self.scratchpads.unnamed_shown {
+            if let Some(&id) = ids.get(&old)
+                && next.windows.contains_key(&id)
+            {
+                restored_sp.unnamed_shown.push(id);
+            }
+        }
+        for old in self.scratchpads.unnamed_order {
+            if let Some(&id) = ids.get(&old)
+                && (restored_sp.unnamed_stash.contains(&id)
+                    || restored_sp.unnamed_shown.contains(&id))
+                && !restored_sp.unnamed_order.contains(&id)
+            {
+                restored_sp.unnamed_order.push(id);
+            }
+        }
+        for (slot, mut state) in self.scratchpads.named {
+            let Some(&id) = ids.get(&state.window) else {
+                continue;
+            };
+            let target_slot = self
+                .named_scratchpad_names
+                .get(&slot)
+                .and_then(|name| {
+                    next.scratchpad_rules
+                        .iter()
+                        .position(|r| r.name.eq_ignore_ascii_case(name))
+                        .map(|idx| idx as u16)
+                })
+                .or_else(|| {
+                    (!self.named_scratchpad_names.contains_key(&slot)
+                        && (next.scratchpad_rules.is_empty()
+                            || usize::from(slot) < next.scratchpad_rules.len()))
+                    .then_some(slot)
+                });
+            if state.hidden {
+                if !next.windows.contains_key(&id)
+                    && let Some(mut win) = live.window(id).copied()
+                {
+                    if let Some(&mode) = self.scratchpad_modes.get(&state.window) {
+                        win.mode = mode;
+                    }
+                    if let Some(&src_area) = self.scratchpad_areas.get(&state.window)
+                        && src_area != focus_usable
+                    {
+                        win.mode.relocate_float(src_area, focus_usable);
+                        if let Some(saved_rect) = state.saved_rect {
+                            state.saved_rect = Some(float_destination(
+                                src_area,
+                                focus_usable,
+                                saved_rect,
+                                saved_rect,
+                            ));
+                        }
+                    }
+                    win.monitor = focus_mon;
+                    win.workspace = active_ws;
+                    next.windows.insert(id, win);
+                    if let Some(resolved_slot) = target_slot {
+                        state.window = id;
+                        restored_sp.named.insert(resolved_slot, state);
+                    } else if !restored_sp.unnamed_stash.contains(&id) {
+                        restored_sp.unnamed_stash.push(id);
+                    }
+                }
+            } else if next.windows.contains_key(&id)
+                && let Some(resolved_slot) = target_slot
+            {
+                state.window = id;
+                restored_sp.named.insert(resolved_slot, state);
+            }
+        }
+        let mut sp_ws = self.scratchpads.special.workspace;
+        let sp_mon = match &self.special_monitor_key {
+            Some(key) => keys
+                .iter()
+                .position(|k| k == key)
+                .or_else(|| self.scratchpads.special.open_on.map(|_| focus_mon)),
+            None => self
+                .scratchpads
+                .special
+                .open_on
+                .filter(|&m| m < next.monitors.len()),
+        };
+        let target_sp_mon = sp_mon.unwrap_or(focus_mon);
+        let target_sp_area = next.special_area(target_sp_mon);
+        let target_sp_ws = (next.monitors[target_sp_mon].active_workspace + 1) as u8;
+        let mut sp_remap = HashMap::new();
+        let sp_min_source: &[WindowId] = if restart {
+            &[]
+        } else {
+            &self.scratchpads.special.minimized
+        };
+        let sp_members: Vec<WindowId> = sp_ws
+            .equal_tiles
+            .iter()
+            .map(|t| t.id)
+            .chain(sp_ws.stacks.iter().flat_map(|s| s.iter().skip(1).copied()))
+            .chain(sp_ws.floating.iter().copied())
+            .chain(sp_ws.fullscreen)
+            .chain(sp_min_source.iter().copied())
+            .collect();
+        for old in sp_members {
+            if let Some(&id) = ids.get(&old)
+                && !next.windows.contains_key(&id)
+                && let Some(mut win) = live.window(id).copied()
+            {
+                if let Some(&mode) = self.scratchpad_modes.get(&old) {
+                    win.mode = mode;
+                }
+                if let Some(&src_area) = self.scratchpad_areas.get(&old)
+                    && src_area != target_sp_area
+                {
+                    win.mode.relocate_float(src_area, target_sp_area);
+                }
+                win.monitor = target_sp_mon;
+                win.workspace = target_sp_ws;
+                next.windows.insert(id, win);
+                sp_remap.insert(old, id);
+            }
+        }
+        if !sp_remap.is_empty() {
+            sp_ws.keep_tiles(|tile| {
+                let Some(&id) = sp_remap.get(&tile.id) else {
+                    return false;
+                };
+                tile.id = id;
+                tile.weight = tile.weight.max(MIN_TILE_WEIGHT);
+                true
+            });
+            sp_ws.stacks.clear();
+            sp_ws.floating = sp_ws
+                .floating
+                .iter()
+                .filter_map(|w| sp_remap.get(w).copied())
+                .collect();
+            sp_ws.fullscreen = sp_ws.fullscreen.and_then(|w| sp_remap.get(&w).copied());
+            let above = std::mem::take(&mut sp_ws.above_fullscreen);
+            if sp_ws.fullscreen.is_some() {
+                sp_ws.above_fullscreen = above
+                    .iter()
+                    .filter_map(|w| sp_remap.get(w).copied())
+                    .collect();
+            }
+            sp_ws.focused_window = sp_ws.focused_window.and_then(|w| sp_remap.get(&w).copied());
+            sp_ws.recent_focus = sp_ws
+                .recent_focus
+                .iter()
+                .filter_map(|w| sp_remap.get(w).copied())
+                .collect();
+            sp_ws.dwindle.remap(&sp_remap);
+            sp_ws.ensure_focus();
+            let sp_min: Vec<WindowId> = sp_min_source
+                .iter()
+                .filter_map(|w| sp_remap.get(w).copied())
+                .collect();
+            let has_visible = !sp_ws.equal_tiles.is_empty()
+                || !sp_ws.floating.is_empty()
+                || sp_ws.fullscreen.is_some();
+            restored_sp.special = scratchpad::SpecialWorkspaceState {
+                open_on: sp_mon,
+                focused: sp_mon.is_some() && has_visible && self.scratchpads.special.focused,
+                workspace: sp_ws,
+                minimized: sp_min,
+            };
+        }
+        next.scratchpad = restored_sp;
+        next.pinned_from_tiling = self
+            .pinned_from_tiling
+            .into_iter()
+            .filter_map(|old| ids.get(&old).copied())
+            .filter(|&id| next.has_pinned_state(id))
+            .collect();
         true
     }
 }
@@ -397,7 +695,7 @@ impl Disconnected {
         keys: &[String],
     ) -> Option<WorkspaceModel> {
         let primary = next.focused_monitor;
-        let mut layout = Session::capture(old, old_keys, HashMap::new());
+        let mut layout = Session::capture_inner(old, old_keys, HashMap::new(), true);
         let ids = old.all_windows().map(|w| (w.id, w.id)).collect();
         // Stage the new cache until the complete display set passes validation.
         let mut cached = self.screens.clone();
@@ -406,6 +704,9 @@ impl Disconnected {
                 let Some(w) = old.window(*id) else {
                     return false;
                 };
+                if old.is_stashed_scratchpad(*id) || old.is_in_special_workspace(*id) {
+                    return false;
+                }
                 self.fallback.get(id).is_some_and(|(key, workspace, mode)| {
                     *key == old_keys[w.monitor]
                         && *workspace == w.workspace
@@ -449,10 +750,39 @@ impl Disconnected {
             if w.mode.has_float() && home.spec.dpi != next.monitors[index].spec.dpi {
                 w.min_size = None;
             }
+            let active_pin = w.mode.is_active_pin();
+            let fallback_ws = if active_pin {
+                next.active_workspace(index).unwrap()
+            } else {
+                w.workspace
+            };
             let ws = home.workspaces.get(usize::from(w.workspace - 1));
-            let above = ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
-            next.append_unmatched(w, index, w.workspace, home.usable_rect, above);
+            let above = active_pin || ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
+            next.append_unmatched(w, index, fallback_ws, home.usable_rect, above);
         }
+        // Preserve shown unnamed and named scratchpad memberships for surviving windows that
+        // landed via fallback placement from a disconnected monitor.
+        let fallback_named: Vec<_> = old
+            .scratchpad
+            .named
+            .iter()
+            .filter(|(_, state)| !state.hidden)
+            .map(|(&slot, &state)| {
+                let name = old
+                    .scratchpad_rules
+                    .get(usize::from(slot))
+                    .map(|r| r.name.clone());
+                (slot, name, state)
+            })
+            .collect();
+        restore_fallback_scratchpads(
+            &mut next,
+            &ids,
+            &old.scratchpad.unnamed_shown,
+            &old.scratchpad.unnamed_order,
+            &fallback_named,
+            &old.pinned_from_tiling,
+        );
         if let Some(focused) = old.focused_window()
             && let Some(win) = next.window(focused).copied()
             && !matches!(win.mode, WindowMode::Minimized { .. })
@@ -461,9 +791,11 @@ impl Disconnected {
             let mon = &mut next.monitors[win.monitor];
             mon.active_workspace = usize::from(win.workspace - 1);
             let ws = &mut mon.workspaces[mon.active_workspace];
-            ws.select_member(focused);
-            let shown = Some(focused).filter(|&w| ws.shows(w));
-            ws.set_focus(shown.or(ws.fullscreen));
+            if !next.scratchpad.is_in_special(focused) {
+                ws.select_member(focused);
+                let shown = Some(focused).filter(|&w| ws.shows(w));
+                ws.set_focus(shown.or(ws.fullscreen));
+            }
         }
         next.paused = old.paused;
         next.generation = old.generation + 1;
@@ -511,7 +843,7 @@ impl WorkspaceModel {
                 previous: NativeFullscreenPrevious::Floating { .. },
             } => {
                 ws.floating.push(win.id);
-                if above_fullscreen {
+                if above_fullscreen && ws.fullscreen.is_some() {
                     ws.above_fullscreen.push(win.id);
                 }
             }
@@ -545,6 +877,91 @@ impl WorkspaceModel {
         ws.set_focus(target.or(Some(win.id)));
         ws.ensure_focus();
         self.windows.insert(win.id, win);
+    }
+}
+
+fn restore_fallback_scratchpads(
+    next: &mut WorkspaceModel,
+    ids: &HashMap<WindowId, WindowId>,
+    unnamed_shown: &[WindowId],
+    unnamed_order: &[WindowId],
+    named: &[(u16, Option<String>, scratchpad::NamedSlotState)],
+    pinned_from_tiling: &[WindowId],
+) {
+    for &old in unnamed_shown {
+        if let Some(&id) = ids.get(&old)
+            && next.windows.contains_key(&id)
+            && !next.scratchpad.unnamed_shown.contains(&id)
+        {
+            next.scratchpad.unnamed_shown.push(id);
+        }
+    }
+    let mut rebuilt_order = Vec::new();
+    for &old in unnamed_order {
+        if let Some(&id) = ids.get(&old)
+            && (next.scratchpad.unnamed_stash.contains(&id)
+                || next.scratchpad.unnamed_shown.contains(&id))
+            && !rebuilt_order.contains(&id)
+        {
+            rebuilt_order.push(id);
+        }
+    }
+    for &id in next
+        .scratchpad
+        .unnamed_shown
+        .iter()
+        .chain(&next.scratchpad.unnamed_stash)
+    {
+        if !rebuilt_order.contains(&id) {
+            rebuilt_order.push(id);
+        }
+    }
+    next.scratchpad.unnamed_order = rebuilt_order;
+    for (slot, name, state) in named {
+        let Some(&id) = ids.get(&state.window) else {
+            continue;
+        };
+        let target_slot = name
+            .as_deref()
+            .and_then(|rule_name| {
+                next.scratchpad_rules
+                    .iter()
+                    .position(|r| r.name.eq_ignore_ascii_case(rule_name))
+                    .map(|idx| idx as u16)
+            })
+            .or_else(|| {
+                (name.is_none()
+                    && (next.scratchpad_rules.is_empty()
+                        || usize::from(*slot) < next.scratchpad_rules.len()))
+                .then_some(*slot)
+            });
+        let Some(resolved_slot) = target_slot else {
+            continue;
+        };
+        if !next.scratchpad.named.contains_key(&resolved_slot)
+            && let Some(win) = next.windows.get(&id)
+        {
+            let saved_rect = match win.mode {
+                WindowMode::Floating { rect, .. } => Some(rect),
+                _ => state.saved_rect,
+            };
+            next.scratchpad.named.insert(
+                resolved_slot,
+                scratchpad::NamedSlotState {
+                    window: id,
+                    hidden: false,
+                    saved_rect,
+                },
+            );
+        }
+    }
+    for &old in pinned_from_tiling {
+        if let Some(&id) = ids.get(&old)
+            && next.has_pinned_state(id)
+            && !next.pinned_from_tiling.contains(&id)
+        {
+            next.pinned_from_tiling.push(id);
+        }
     }
 }
 
@@ -1093,5 +1510,448 @@ mod tests {
             migrated.mode,
             WindowMode::Floating { rect, .. } if rect.width == custom.width && rect.height == custom.height
         ));
+    }
+
+    #[test]
+    fn session_round_trips_pinned_scratchpads_and_special_workspace() {
+        let mut original = screens();
+        for id in 1..=5 {
+            open(&mut original, id, 1, 1, None);
+        }
+        // 2 = pinned, 3 = unnamed stashed scratchpad, 4 = named scratchpad (hidden), 5 = special workspace.
+        original.focus_window(WindowId(2)).unwrap();
+        original.toggle_pin().unwrap();
+        original.focus_window(WindowId(3)).unwrap();
+        original.move_to_scratchpad().unwrap();
+        original
+            .bind_named_scratchpad(0, WindowId(4), false)
+            .unwrap();
+        original.focus_window(WindowId(5)).unwrap();
+        original.move_to_special_workspace().unwrap();
+        original.toggle_special_workspace().unwrap();
+
+        let captured = Session::capture(&original, &keys(), ids(&original));
+        let json = serde_json::to_vec(&captured).unwrap();
+        let loaded: Session = serde_json::from_slice(&json).unwrap();
+
+        // Rediscover windows with reversed IDs to prove identity remapping works end-to-end.
+        let mut fresh = screens();
+        for id in (1..=5).rev() {
+            fresh
+                .open_window(
+                    WindowId(10 + id),
+                    original.window(WindowId(id)).unwrap().handle,
+                    Some(1),
+                    Some(1),
+                    None,
+                )
+                .unwrap();
+        }
+        let live = ids(&fresh);
+        assert!(loaded.restore(&mut fresh, &keys(), live, &[], &mut Disconnected::default()));
+
+        assert!(fresh.is_pinned(WindowId(12)));
+        assert!(fresh.is_stashed_scratchpad(WindowId(13)));
+        assert_eq!(fresh.scratchpad_window(0), Some(WindowId(14)));
+        assert!(fresh.is_stashed_scratchpad(WindowId(14)));
+        assert!(fresh.is_in_special_workspace(WindowId(15)));
+        assert_eq!(fresh.special_workspace_open_monitor(), Some(1));
+
+        // Unpinning a restored window originally pinned from tiling returns it to tiling.
+        fresh.focus_window(WindowId(12)).unwrap();
+        fresh.toggle_pin().unwrap();
+        assert!(!fresh.is_pinned(WindowId(12)));
+        assert_eq!(fresh.window(WindowId(12)).unwrap().mode, WindowMode::Tiling);
+    }
+
+    #[test]
+    fn session_restore_remaps_named_scratchpads_special_key_and_disconnected_monitor_rects() {
+        let cfg1 = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [[scratchpads]]
+            name = "term"
+            process_equals = "wt"
+            centered = false
+
+            [[scratchpads]]
+            name = "music"
+            process_equals = "spotify"
+            centered = false
+            "#,
+        )
+        .unwrap();
+        let mut original = screens();
+        original.follow_config(None, &cfg1, true);
+        // Monitor 0 is "portrait" (x=-1080..0), monitor 1 is "main" (x=0..2880).
+        open(&mut original, 1, 0, 1, Some(Rect::new(-900, 120, 400, 300)));
+        open(&mut original, 2, 0, 1, Some(Rect::new(-860, 150, 420, 310)));
+        open(&mut original, 3, 0, 1, None);
+        original
+            .bind_named_scratchpad(0, WindowId(1), false)
+            .unwrap();
+        original.focus_window(WindowId(2)).unwrap();
+        original.move_to_scratchpad().unwrap();
+        original.focus_window(WindowId(3)).unwrap();
+        original.move_to_special_workspace().unwrap();
+        original.toggle_special_workspace().unwrap();
+        assert_eq!(original.special_workspace_open_monitor(), Some(0));
+
+        let captured = Session::capture(&original, &keys(), ids(&original));
+        let json = serde_json::to_vec(&captured).unwrap();
+        let loaded: Session = serde_json::from_slice(&json).unwrap();
+
+        // Swap monitor order [main, portrait] and swap rule order [music, term] on restore.
+        let cfg2 = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [[scratchpads]]
+            name = "music"
+            process_equals = "spotify"
+            centered = false
+
+            [[scratchpads]]
+            name = "term"
+            process_equals = "wt"
+            centered = false
+            "#,
+        )
+        .unwrap();
+        let mut swapped = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 2880, 1800, 168),
+                spec("portrait", -1080, 1080, 1920, 120),
+            ],
+            0,
+        )
+        .unwrap();
+        swapped.follow_config(None, &cfg2, true);
+        for id in 1..=3 {
+            swapped
+                .open_window(
+                    WindowId(20 + id),
+                    original.window(WindowId(id)).unwrap().handle,
+                    Some(0),
+                    Some(1),
+                    None,
+                )
+                .unwrap();
+        }
+        let swapped_keys = vec!["main".to_owned(), "portrait".to_owned()];
+        let live = ids(&swapped);
+        assert!(loaded.restore(
+            &mut swapped,
+            &swapped_keys,
+            live,
+            &[],
+            &mut Disconnected::default()
+        ));
+        // Special workspace stays on display key "portrait" (now index 1), and "term" remaps to slot 1.
+        assert_eq!(swapped.special_workspace_open_monitor(), Some(1));
+        assert_eq!(swapped.scratchpad_window(1), Some(WindowId(21)));
+
+        // Now restore with "portrait" disconnected (only "main" connected): stashed scratchpad 22
+        // and named scratchpad 21 must relocate from "portrait" (x < 0) onto "main" (x >= 0).
+        let loaded_disc: Session = serde_json::from_slice(&json).unwrap();
+        let mut single = WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        single.follow_config(None, &cfg2, true);
+        for id in 1..=3 {
+            single
+                .open_window(
+                    WindowId(30 + id),
+                    original.window(WindowId(id)).unwrap().handle,
+                    Some(0),
+                    Some(1),
+                    None,
+                )
+                .unwrap();
+        }
+        let single_keys = vec!["main".to_owned()];
+        let live_single = ids(&single);
+        assert!(loaded_disc.restore(
+            &mut single,
+            &single_keys,
+            live_single,
+            &[],
+            &mut Disconnected::default()
+        ));
+        assert_eq!(single.special_workspace_open_monitor(), Some(0));
+        if let WindowMode::Floating { rect, .. } = single.window(WindowId(32)).unwrap().mode {
+            assert!(
+                rect.x >= 0,
+                "restored stashed scratchpad should relocate onto connected display, got {rect:?}"
+            );
+        } else {
+            panic!("expected floating mode on restored scratchpad");
+        }
+        if let WindowMode::Floating { rect, .. } = single.window(WindowId(31)).unwrap().mode {
+            assert!(
+                rect.x >= 0,
+                "restored named scratchpad should relocate onto connected display, got {rect:?}"
+            );
+        } else {
+            panic!("expected floating mode on restored named scratchpad");
+        }
+    }
+
+    #[test]
+    fn reconcile_preserves_shown_scratchpads_special_minimized_and_normal_focus() {
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [[scratchpads]]
+            name = "term"
+            process_equals = "wt"
+            "#,
+        )
+        .unwrap();
+        let mut model = screens();
+        model.follow_config(None, &cfg, true);
+
+        // Monitor 0 ("portrait") will disconnect: put a shown unnamed scratchpad (1) and a shown
+        // named scratchpad (2) on it.
+        open(&mut model, 1, 0, 1, Some(Rect::new(-900, 100, 400, 300)));
+        model.focus_window(WindowId(1)).unwrap();
+        model.move_to_scratchpad().unwrap();
+        model.toggle_scratchpad(None).unwrap();
+        assert_eq!(model.focused_window(), Some(WindowId(1)));
+
+        open(&mut model, 2, 0, 1, Some(Rect::new(-850, 150, 420, 320)));
+        model.bind_named_scratchpad(0, WindowId(2), true).unwrap();
+
+        // Monitor 1 ("main") stays connected: normal tile (10), special tile (11), and minimized
+        // special window (12), with focus on special tile (11).
+        open(&mut model, 10, 1, 1, None);
+        open(&mut model, 11, 1, 1, None);
+        open(&mut model, 12, 1, 1, None);
+        model.focus_window(WindowId(11)).unwrap();
+        model.move_to_special_workspace().unwrap();
+        model.focus_window(WindowId(12)).unwrap();
+        model.move_to_special_workspace().unwrap();
+        model.toggle_special_workspace().unwrap();
+        model.focus_window(WindowId(12)).unwrap();
+        model.minimize_window(WindowId(12)).unwrap();
+        model.focus_window(WindowId(11)).unwrap();
+        assert_eq!(model.focused_window(), Some(WindowId(11)));
+
+        // Disk JSON omits special.minimized (consistent with startup discovery skipping minimized windows).
+        let wire = serde_json::to_value(Session::capture(&model, &keys(), ids(&model))).unwrap();
+        assert!(
+            wire["scratchpads"]["special"].get("minimized").is_none(),
+            "special.minimized must not serialize to disk session.json"
+        );
+
+        // Live display hotplug disconnecting "portrait" keeps shown scratchpads, special.minimized,
+        // and does not overwrite main WS 1 focus with special window 11.
+        let mut single = WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        single.follow_config(None, &cfg, true);
+        let mut cache = Disconnected::default();
+        let mut reconciled = cache
+            .reconcile(&model, &keys(), single, &["main".to_owned()])
+            .unwrap();
+        assert!(
+            reconciled.scratchpad.unnamed_shown.contains(&WindowId(1)),
+            "shown unnamed scratchpad from disconnected monitor must remain in unnamed_shown"
+        );
+        assert!(
+            reconciled.scratchpad.unnamed_order.contains(&WindowId(1)),
+            "shown unnamed scratchpad from disconnected monitor must remain in unnamed_order"
+        );
+        assert_eq!(
+            reconciled.scratchpad_window(0),
+            Some(WindowId(2)),
+            "shown named scratchpad from disconnected monitor must keep slot binding"
+        );
+        assert!(
+            reconciled
+                .scratchpad
+                .special
+                .minimized
+                .contains(&WindowId(12)),
+            "live hotplug reconcile must keep minimized special member in memory"
+        );
+
+        // Closing the last visible special window (11) must fall back to a live window on WS 1
+        // (10), never to the removed special window ID (11).
+        reconciled.close_window(Some(WindowId(11))).unwrap();
+        assert_ne!(reconciled.focused_window(), Some(WindowId(11)));
+        assert_eq!(reconciled.focused_window(), Some(WindowId(10)));
+    }
+
+    #[test]
+    fn round3_reconcile_and_restore_edge_cases() {
+        // 1. Live hotplug retains source area for minimized special floats (relocating custom size),
+        //    rebuilds unnamed_order in exact saved order, places fallback pins on active WS, and
+        //    excludes stashed floats from cached normal-workspace restoration on reconnect.
+        let niri_cfg = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [layout]
+            style = "niri"
+            "#,
+        )
+        .unwrap();
+        let mut model = screens();
+        model.follow_config(None, &niri_cfg, true);
+
+        // Put a floating pin (1) on disconnected monitor 0 ("portrait") WS 3, and a normal tile (2)
+        // on staying monitor 1 ("main") WS 1.
+        open(&mut model, 2, 1, 1, None);
+        model.switch_workspace(Some(0), 2).unwrap();
+        open(&mut model, 30, 0, 2, None);
+        model.switch_workspace(Some(0), 3).unwrap();
+        open(&mut model, 1, 0, 3, Some(Rect::new(-900, 200, 420, 310)));
+        model.focus_window(WindowId(1)).unwrap();
+        model.toggle_pin().unwrap();
+        assert!(model.is_pinned(WindowId(1)));
+
+        // Minimized special float (3) on portrait with custom size 340x220.
+        open(&mut model, 3, 0, 1, Some(Rect::new(-950, 240, 340, 220)));
+        model.focus_window(WindowId(3)).unwrap();
+        model.move_to_special_workspace().unwrap();
+        model.switch_workspace(Some(0), 1).unwrap();
+        model.toggle_special_workspace().unwrap();
+        model.focus_window(WindowId(3)).unwrap();
+        model.minimize_window(WindowId(3)).unwrap();
+
+        // Unnamed scratchpads in order [10, 11, 12, 13]: show 10 & 12 on portrait, stash 11 & 13.
+        for id in 10..=13 {
+            open(&mut model, id, 0, 1, Some(Rect::new(-800, 100, 360, 260)));
+            model.focus_window(WindowId(id)).unwrap();
+            model.move_to_scratchpad().unwrap();
+        }
+        // Pop 10, focus 30 (normal), pop 11, hide 11, pop 12 -> 10 & 12 shown, 11 & 13 stashed.
+        model.focus_window(WindowId(30)).unwrap();
+        model.toggle_scratchpad(None).unwrap(); // pops 10
+        model.focus_window(WindowId(30)).unwrap();
+        model.toggle_scratchpad(None).unwrap(); // pops 11
+        model.toggle_scratchpad(None).unwrap(); // hides 11 -> stash [12, 13, 11]
+        model.focus_window(WindowId(30)).unwrap();
+        model.toggle_scratchpad(None).unwrap(); // pops 12 -> shown [10, 12], stash [13, 11]
+        // Also an ordinary float (40) on portrait that we will stash while portrait is detached.
+        open(&mut model, 40, 0, 1, Some(Rect::new(-880, 300, 350, 250)));
+
+        // Disconnect "portrait" (keep only "main").
+        let mut single = WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        single.follow_config(None, &niri_cfg, true);
+        let mut cache = Disconnected::default();
+        let mut reconciled = cache
+            .reconcile(&model, &keys(), single, &["main".to_owned()])
+            .unwrap();
+
+        // Fallback floating pin (1) landed on main's active WS 1, stayed visible, and focusing it works.
+        assert_eq!(reconciled.window(WindowId(1)).unwrap().workspace, 1);
+        assert!(
+            visible(&reconciled)
+                .iter()
+                .any(|(id, _)| *id == WindowId(1))
+        );
+        reconciled.focus_window(WindowId(1)).unwrap();
+
+        // Saved traversal order [10, 11, 12, 13] preserved across fallback placement: cycling forward
+        // from 10 must select 11 (not 12).
+        assert_eq!(
+            reconciled.scratchpad.unnamed_order,
+            vec![WindowId(10), WindowId(11), WindowId(12), WindowId(13)]
+        );
+        reconciled.focus_window(WindowId(10)).unwrap();
+        reconciled.cycle_scratchpad(false).unwrap();
+        assert_eq!(reconciled.focused_window(), Some(WindowId(11)));
+
+        // Minimized special float (3) relocated its SavedFloat onto main and preserves 340x220 size!
+        if let WindowMode::Minimized {
+            floating: Some(saved),
+            ..
+        } = reconciled.window(WindowId(3)).unwrap().mode
+        {
+            assert!(
+                saved.rect.x >= 0,
+                "minimized special float must relocate onto connected display, got {:?}",
+                saved.rect
+            );
+            assert_eq!((saved.rect.width, saved.rect.height), (340, 220));
+        } else {
+            panic!("expected minimized floating mode on special window 3");
+        }
+
+        // Stash fallback float (40) while portrait is disconnected, then reconnect portrait ->
+        // 40 must remain stashed (not pulled back onto portrait's normal workspace).
+        reconciled.focus_window(WindowId(40)).unwrap();
+        reconciled.move_to_scratchpad().unwrap();
+        assert!(reconciled.is_stashed_scratchpad(WindowId(40)));
+        let mut back_model = screens();
+        back_model.follow_config(None, &niri_cfg, true);
+        let reconnected = cache
+            .reconcile(&reconciled, &["main".to_owned()], back_model, &keys())
+            .unwrap();
+        assert!(
+            reconnected.is_stashed_scratchpad(WindowId(40)),
+            "stashed fallback float must stay stashed after its original monitor reconnects"
+        );
+
+        // 2. Restart restore with absent monitor preserves pinned_from_tiling mode & unpin-to-tiling,
+        //    and remaps special workspace above_fullscreen IDs.
+        let mut orig = screens();
+        open(&mut orig, 50, 0, 1, None);
+        orig.focus_window(WindowId(50)).unwrap();
+        orig.toggle_pin().unwrap(); // pinned from tiling on "portrait"
+        open(&mut orig, 51, 1, 1, None);
+        open(&mut orig, 52, 1, 1, Some(Rect::new(200, 200, 400, 300)));
+        orig.focus_window(WindowId(51)).unwrap();
+        orig.move_to_special_workspace().unwrap();
+        orig.focus_window(WindowId(52)).unwrap();
+        orig.move_to_special_workspace().unwrap();
+        orig.toggle_special_workspace().unwrap();
+        orig.focus_window(WindowId(52)).unwrap();
+        orig.minimize_window(WindowId(52)).unwrap();
+        orig.focus_window(WindowId(51)).unwrap();
+        orig.toggle_fullscreen().unwrap();
+        orig.focus_window(WindowId(52)).unwrap(); // restores 52 above special fullscreen 51!
+        assert!(
+            orig.scratchpad
+                .special
+                .workspace
+                .above_fullscreen
+                .contains(&WindowId(52))
+        );
+
+        let saved_json = serde_json::to_vec(&Session::capture(&orig, &keys(), ids(&orig))).unwrap();
+        let loaded: Session = serde_json::from_slice(&saved_json).unwrap();
+        // Restart with only "main" connected and new live WindowIds (150, 151, 152).
+        let mut restarted = WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        for (old_id, new_id) in [(50, 150), (51, 151), (52, 152)] {
+            restarted
+                .open_window(
+                    WindowId(new_id),
+                    orig.window(WindowId(old_id)).unwrap().handle,
+                    Some(0),
+                    Some(1),
+                    None,
+                )
+                .unwrap();
+        }
+        let live_ids = ids(&restarted);
+        assert!(loaded.restore(
+            &mut restarted,
+            &["main".to_owned()],
+            live_ids,
+            &[],
+            &mut Disconnected::default()
+        ));
+        // Special above_fullscreen remapped from 52 -> 152 so 152 stays visible above special fullscreen 151.
+        assert_eq!(
+            restarted.scratchpad.special.workspace.above_fullscreen,
+            vec![WindowId(152)]
+        );
+        assert!(
+            visible(&restarted)
+                .iter()
+                .any(|(id, _)| *id == WindowId(152))
+        );
+        // Window 150 (pinned from tiling on absent "portrait") retained its pin and unpins to Tiling.
+        assert!(restarted.is_pinned(WindowId(150)));
+        restarted.focus_window(WindowId(150)).unwrap();
+        restarted.toggle_pin().unwrap();
+        assert!(!restarted.is_pinned(WindowId(150)));
+        assert_eq!(
+            restarted.window(WindowId(150)).unwrap().mode,
+            WindowMode::Tiling
+        );
     }
 }

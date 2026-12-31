@@ -54,6 +54,16 @@ pub enum CompatCommand {
         reverse: bool,
     },
     ToggleFloating,
+    TogglePin,
+    ToggleScratchpad {
+        name: Option<String>,
+    },
+    MoveToScratchpad,
+    CycleScratchpad {
+        reverse: bool,
+    },
+    ToggleSpecialWorkspace,
+    MoveToSpecialWorkspace,
     ToggleFullscreen,
     ToggleMinimized,
     TogglePause,
@@ -101,6 +111,7 @@ pub struct BarWindow {
     pub stack: Vec<String>,
     pub stack_bar_height: i32,
     pub is_visible: bool,
+    pub is_pinned: bool,
     pub state_type: &'static str,
     pub process_name: String,
     pub class_name: String,
@@ -141,6 +152,9 @@ pub struct BarStateSnapshot {
     pub paused: bool,
     pub custom_mode: Option<String>,
     pub in_resize_mode: bool,
+    pub scratchpad_count: usize,
+    pub special_workspace_open: Option<usize>,
+    pub special_workspace_count: usize,
     pub monitors: Vec<BarMonitor>,
 }
 
@@ -175,10 +189,13 @@ impl BarStateSnapshot {
 
                 let mut ws_windows = Vec::new();
                 for managed in model.all_windows() {
-                    if managed.monitor != m_idx || managed.workspace != ws_num {
+                    if managed.monitor != m_idx
+                        || managed.workspace != ws_num
+                        || model.is_scratchpad_hidden(managed.id)
+                    {
                         continue;
                     }
-                    let stack = model.stack_members(managed.id).unwrap_or_default();
+                    let stack = model.tab_members(managed.id);
                     let rect = visible
                         .iter()
                         .find(|p| p.window == stack.first().copied().unwrap_or(managed.id))
@@ -201,6 +218,7 @@ impl BarStateSnapshot {
                         has_focus: focused_win == Some(managed.id) && ws_has_focus,
                         stack_bar_height: model.stack_bar_height(managed.id),
                         is_visible: visible.iter().any(|p| p.window == managed.id),
+                        is_pinned: model.has_pinned_state(managed.id),
                         stack: stack.iter().map(|id| format!("win-{}", id.0)).collect(),
                         state_type,
                         process_name: meta
@@ -254,6 +272,9 @@ impl BarStateSnapshot {
             custom_mode: None,
             paused: model.is_paused(),
             in_resize_mode,
+            scratchpad_count: model.unnamed_scratchpad_count(),
+            special_workspace_open: model.special_workspace_open_monitor(),
+            special_workspace_count: model.special_workspace_count(),
             monitors,
         }
     }
@@ -261,6 +282,14 @@ impl BarStateSnapshot {
     pub fn monitors_json(&self) -> Value {
         let monitors: Vec<Value> = self.monitors.iter().map(monitor_to_json).collect();
         json!({ "monitors": monitors })
+    }
+
+    pub fn scratchpad_json(&self) -> Value {
+        json!({
+            "scratchpadCount": self.scratchpad_count,
+            "specialWorkspaceOpen": self.special_workspace_open.map(|m| format!("mon-{m}")),
+            "specialWorkspaceCount": self.special_workspace_count,
+        })
     }
 
     pub fn workspaces_json(&self) -> Value {
@@ -490,7 +519,7 @@ fn window_to_json(w: &BarWindow) -> Value {
         "displayState": if w.is_visible { "shown" } else { "hidden" },
         "activeDrag": Value::Null,
         "state": { "type": w.state_type },
-        "stack": w.stack, "isVisible":w.is_visible,"stackBarHeight":w.stack_bar_height,
+        "stack": w.stack, "isVisible":w.is_visible,"isPinned":w.is_pinned,"stackBarHeight":w.stack_bar_height,
         "isStackActive": w.stack.first().is_none_or(|id| id==&w.id),
         "processName": w.process_name,
         "className": w.class_name,
@@ -1221,6 +1250,7 @@ fn process_client_message(
                 ),
                 "tiling-direction" => client_ok(raw, snapshot().tiling_direction_json()),
                 "binding-modes" => client_ok(raw, snapshot().binding_modes_json()),
+                "scratchpad" => client_ok(raw, snapshot().scratchpad_json()),
                 "app-metadata" => client_ok(
                     raw,
                     json!({ "version": concat!("motionwm-", env!("CARGO_PKG_VERSION")) }),
@@ -1425,6 +1455,17 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["toggle-tiling-direction"] => Some(CompatCommand::ToggleTilingDirection),
         ["toggle-monocle"] => Some(Direct(M::ToggleMonocle)),
         ["toggle-floating"] => Some(CompatCommand::ToggleFloating),
+        ["toggle-pin"] => Some(CompatCommand::TogglePin),
+        ["toggle-scratchpad"] => Some(CompatCommand::ToggleScratchpad { name: None }),
+        ["toggle-scratchpad", name] => Some(CompatCommand::ToggleScratchpad {
+            name: Some((*name).to_owned()),
+        }),
+        ["move-to-scratchpad"] => Some(CompatCommand::MoveToScratchpad),
+        ["cycle-scratchpad", "next" | "previous"] => Some(CompatCommand::CycleScratchpad {
+            reverse: args[1] == "previous",
+        }),
+        ["toggle-special-workspace"] => Some(CompatCommand::ToggleSpecialWorkspace),
+        ["move-to-special-workspace"] => Some(CompatCommand::MoveToSpecialWorkspace),
         ["toggle-fullscreen"] => Some(CompatCommand::ToggleFullscreen),
         ["toggle-minimized"] => Some(CompatCommand::ToggleMinimized),
         ["wm-disable-binding-mode", "--name", name] => Some(CompatCommand::DisableBindingMode {

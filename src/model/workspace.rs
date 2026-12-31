@@ -154,12 +154,65 @@ impl WorkspaceModel {
     }
 
     pub fn stack_members(&self, id: WindowId) -> Option<&[WindowId]> {
+        if self.is_stashed_scratchpad(id) {
+            return None;
+        }
+        if self.is_in_special_workspace(id) {
+            return self
+                .scratchpad
+                .special
+                .workspace
+                .stacks
+                .iter()
+                .find(|s| s.contains(&id))
+                .map(Vec::as_slice);
+        }
         let w = self.window(id)?;
-        self.monitors[w.monitor].workspaces[usize::from(w.workspace - 1)]
+        self.monitors
+            .get(w.monitor)?
+            .workspaces
+            .get(usize::from(w.workspace - 1))?
             .stacks
             .iter()
             .find(|s| s.contains(&id))
             .map(Vec::as_slice)
+    }
+
+    /// Members shown in a clickable tab bar: explicit stacks first, then Deck secondary cards.
+    pub fn tab_members(&self, id: WindowId) -> Vec<WindowId> {
+        if self.is_stashed_scratchpad(id) {
+            return Vec::new();
+        }
+        if let Some(stack) = self.stack_members(id) {
+            return stack.to_vec();
+        }
+        let Some(w) = self.window(id) else {
+            return Vec::new();
+        };
+        if w.mode != WindowMode::Tiling {
+            return Vec::new();
+        }
+        let Some(mon) = self.monitors.get(w.monitor) else {
+            return Vec::new();
+        };
+        if !mon.options.deck_tabs() {
+            return Vec::new();
+        }
+        let ws = if self.is_in_special_workspace(id) {
+            &self.scratchpad.special.workspace
+        } else {
+            let Some(ws) = mon.workspaces.get(usize::from(w.workspace - 1)) else {
+                return Vec::new();
+            };
+            ws
+        };
+        if ws.mode == LayoutMode::Deck
+            && ws.equal_tiles.len() >= 3
+            && ws.equal_tiles[1..].iter().any(|t| t.id == id)
+        {
+            return ws.deck_members().unwrap_or_default();
+        }
+        Vec::new()
     }
 
     /// Groups the focused tile with its neighbor. Along a strip, it goes into the next column,
@@ -281,8 +334,28 @@ impl WorkspaceModel {
             self.focus_window(stack[next])?;
             return Ok(());
         }
-        let mon = &self.monitors[self.focused_monitor];
-        let ws = &mon.workspaces[mon.active_workspace];
+        let ws = if self.is_special_focused() {
+            &self.scratchpad.special.workspace
+        } else {
+            let mon = &self.monitors[self.focused_monitor];
+            &mon.workspaces[mon.active_workspace]
+        };
+        if ws.mode == LayoutMode::Deck && ws.fullscreen.is_none() && ws.equal_tiles.len() >= 3 {
+            let deck = &ws.equal_tiles[1..];
+            let cur = ws
+                .deck_active()
+                .and_then(|active| deck.iter().position(|t| t.id == active))
+                .unwrap_or(0);
+            let len = deck.len();
+            let next = if reverse {
+                (cur + len - 1) % len
+            } else {
+                (cur + 1) % len
+            };
+            let target = deck[next].id;
+            self.focus_window(target)?;
+            return Ok(());
+        }
         if ws.mode == LayoutMode::Monocle
             && ws.fullscreen.is_none()
             && ws.equal_tiles.len() > 1

@@ -28,7 +28,7 @@ namespace MotionWM.Desktop
             "View version details, startup behavior, administrator launch, and automatic updates."
         };
         static readonly string[] Layouts = { "equal_columns", "rows", "grid", "vertical_stack", "horizontal_stack",
-            "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling", "monocle" };
+            "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling", "deck", "monocle" };
         static readonly string[] Styles = { "hyprland", "niri" };
         static readonly string[] Directions = { "auto", "right", "down" };
         static readonly string[] Curves = { "hyprland", "glide", "ease_out", "balanced", "smooth", "linear" };
@@ -51,6 +51,11 @@ namespace MotionWM.Desktop
             { "layout.max_workspaces_per_monitor", "Maximum number of workspaces allowed on each display (1\u201310)." },
             { "layout.persistent_empty_workspaces", "Keep empty workspaces open instead of closing them when their last window leaves." },
             { "layout.smart_gaps", "Hide inner and outer gaps when only a single tiled window is open on a workspace." },
+            { "layout.deck_tabs", "Show clickable stack tabs above the right-hand card stack in the Deck layout." },
+            { "scratchpad.special_mode", "Tiling layout used inside the special overlay workspace." },
+            { "scratchpad.special_width", "Width of the centered special overlay workspace (% or px; default 88%)." },
+            { "scratchpad.special_height", "Height of the centered special overlay workspace (% or px; default 88%)." },
+            { "scratchpad.auto_hide_on_focus_loss", "Automatically stash popped-out scratchpad windows when focus moves to another window." },
             { "gaps.inner_logical_px", "Space between adjacent tiled windows in logical pixels (scales with display DPI)." },
             { "gaps.outer_logical_px", "Margin between tiled windows and the edges of the display in logical pixels (scales with display DPI)." },
             { "gaps.reserved_top_logical_px", "Extra top screen margin in logical pixels for non-IPC bars. Connected bars like Zebar are reserved automatically." },
@@ -569,6 +574,11 @@ namespace MotionWM.Desktop
                         Toggle("layout", "persistent_empty_workspaces", "Keep empty workspaces", true);
                     }
                     Toggle("layout", "smart_gaps", "Remove gaps around a single tile", false);
+                    Toggle("layout", "deck_tabs", "Show stack tabs in Deck layout", true);
+                    Choice("scratchpad", "special_mode", "Special workspace layout", Layouts, "equal_columns");
+                    OptionalSizeAmount("scratchpad", "special_width", "Special workspace width (% or px)", () => "88%");
+                    OptionalSizeAmount("scratchpad", "special_height", "Special workspace height (% or px)", () => "88%");
+                    Toggle("scratchpad", "auto_hide_on_focus_loss", "Auto-hide scratchpads on focus loss", false);
                     Number("gaps", "inner_logical_px", "Space between tiles (px)", 0, 128, 12);
                     Number("gaps", "outer_logical_px", "Space around the layout (px)", 0, 128, 8);
                     Number("gaps", "reserved_top_logical_px", "Reserved top margin for bar (px)", 0, 512, 0);
@@ -1017,7 +1027,7 @@ namespace MotionWM.Desktop
         void Choice(string section, string key, string label, string[] values, string fallback)
         {
             string value = document.Get(section, key, fallback);
-            if (key == "default_mode" && value == "columns") value = "equal_columns";
+            if ((key == "default_mode" || key == "special_mode") && value == "columns") value = "equal_columns";
             var field = new ComboBox { Name = key, DropDownStyle = ComboBoxStyle.DropDownList,
                 DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = Px(23) };
             foreach (var v in values)
@@ -1330,7 +1340,10 @@ namespace MotionWM.Desktop
 
         static string FormatSizeToken(string token)
         {
-            return IsPlainPositiveDecimal(token) ? token : Document.Quote(token);
+            if (IsPlainPositiveDecimal(token)) return token;
+            string normalized;
+            if (TryNormalizeTomlNumberToPercent(token, out normalized)) return Document.Quote(normalized);
+            return Document.Quote(token);
         }
 
         void OptionalToggle(string name, string label, bool initial, Action<bool> apply)
@@ -1594,6 +1607,24 @@ namespace MotionWM.Desktop
                 for (int i = 0; i < 3; i++) tile(0, i/3f, 1, 1/3f, i == 0);
             else if (mode == "grid")
                 for (int i = 0; i < 4; i++) tile((i%2)/2f, (i/2)/2f, .5f, .5f, i == 0);
+            else if (mode == "deck")
+            {
+                tile(0, 0, .5f, 1, true);
+                int peek = Math.Max(3, Px(4));
+                float dx = a.X + a.Width * .5f + gap / 2f;
+                float dw = a.Width * .5f - gap - peek * 2;
+                float dh = a.Height - gap - peek * 2;
+                using (var back = new SolidBrush(Color.FromArgb(45, 58, 80)))
+                using (var mid = new SolidBrush(Color.FromArgb(91, 115, 149)))
+                using (var edge = new Pen(Ink, Math.Max(1, Px(1))))
+                {
+                    e.Graphics.FillRectangle(back, dx + peek * 2, a.Y, dw, dh);
+                    e.Graphics.FillRectangle(mid, dx + peek, a.Y + peek, dw, dh);
+                    e.Graphics.DrawRectangle(edge, dx + peek, a.Y + peek, dw, dh);
+                    e.Graphics.FillRectangle(mid, dx, a.Y + peek * 2, dw, dh);
+                    e.Graphics.DrawRectangle(edge, dx, a.Y + peek * 2, dw, dh);
+                }
+            }
             else if (mode == "monocle")
             {
                 int peek = Math.Max(3, Px(4));
